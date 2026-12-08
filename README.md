@@ -19,7 +19,7 @@ For a Bluetooth trainer, install the app in a virtual environment. Ubuntu's syst
 
 The start screen lets you choose a trainer or demo, a course, and a workout. In a ride, **Space** pauses or resumes and **Q** finishes and saves. The view adapts to terminal size. An 80-column, 24-row terminal shows the 3D road, profile and interval chart, and a larger window adds virtual pacer tags and, from 96 columns, the sub-pixel route minimap. Colour terminals use 24-bit half-block pixel graphics when `COLORTERM=truecolor` is set (and 256-colour shading otherwise); set `NO_COLOR=1` for pure plain-ASCII monochrome.
 
-The Python edition uses Bleak's native Bluetooth backend on each OS. On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use a modern terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\spinlock`. Ubuntu is the tested platform. Tanner Kalisher's original Odin/Raylib Windows build and its bundled libraries remain on the `main` branch.
+The Python edition uses Bleak's native Bluetooth backend on each OS (BlueZ on Linux, CoreBluetooth on macOS, WinRT on Windows). On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use Windows Terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\spinlock`. Ubuntu is the tested platform; Tanner Kalisher's original Odin/Raylib Windows build lives upstream at [kalishert25/simple-power](https://github.com/kalishert25/simple-power).
 
 ## Connect and ride
 

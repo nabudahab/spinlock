@@ -1339,7 +1339,11 @@ class Terminal:
                 handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdout.fileno()))
                 flags = wintypes.DWORD()
                 if kernel.GetConsoleMode(handle, ctypes.byref(flags)):
-                    self.saved = (handle, flags.value)
+                    old_cp = kernel.GetConsoleOutputCP()
+                    self.saved = (handle, flags.value, old_cp)
+                    kernel.SetConsoleOutputCP(65001)
+                    if hasattr(sys.stdout, "reconfigure"):
+                        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
                     self.active = bool(kernel.SetConsoleMode(handle, flags.value | 4))
                 else:
                     self.active = False
@@ -1381,7 +1385,10 @@ class Terminal:
             if self.saved is not None:
                 if os.name == "nt":
                     import ctypes
-                    ctypes.windll.kernel32.SetConsoleMode(*self.saved)
+                    handle, flags, old_cp = self.saved
+                    ctypes.windll.kernel32.SetConsoleMode(handle, flags)
+                    if old_cp:
+                        ctypes.windll.kernel32.SetConsoleOutputCP(old_cp)
                 else:
                     import termios
                     termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.saved)
