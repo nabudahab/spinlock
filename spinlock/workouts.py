@@ -11,7 +11,7 @@ MAX_STEPS = 10000
 MAX_WATTS = 32767  # FTMS target power is signed 16-bit.
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Step:
     label: str
     duration: float
@@ -29,7 +29,7 @@ class Step:
                 raise ValueError("Power target out of range")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepView:
     label: str
     watts: int | None
@@ -38,7 +38,7 @@ class StepView:
     flat_road: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Workout:
     name: str
     steps: tuple[Step, ...]
@@ -103,7 +103,8 @@ def _zwo(path, ftp):
         raise ValueError("Only time-based workouts are supported")
     if root.find("ftpFemaleOverride") is not None or root.find("ftpMaleOverride") is not None:
         raise ValueError("Gender-specific ZWO FTP overrides are not supported")
-    ftp = float(root.findtext("ftpOverride", str(ftp)))
+    override = (root.findtext("ftpOverride") or "").strip()
+    ftp = float(override) if override else float(ftp)
     if not math.isfinite(ftp) or ftp <= 0:
         raise ValueError("Invalid ZWO FTP")
 
@@ -154,7 +155,7 @@ def _zwo(path, ftp):
 
 def _heart_rate_label(step):
     # FIT reserves 0–100 for %HRmax and offsets absolute BPM by 100.
-    zone = step.get("target_hr_zone", 0)
+    zone = step.get("target_hr_zone") or 0
     low = step.get("custom_target_heart_rate_low")
     high = step.get("custom_target_heart_rate_high")
     if zone > 0:
@@ -236,7 +237,7 @@ def _fit(path, ftp):
         elif target == "power":
             low = step.get("custom_target_power_low")
             high = step.get("custom_target_power_high")
-            if step.get("target_power_zone", 0) != 0 or low is None or high is None:
+            if (step.get("target_power_zone") or 0) != 0 or low is None or high is None:
                 raise ValueError("FIT power-zone target needs an explicit power range")
             steps.append(_constant(label, duration, _range_target(watts(low), watts(high))))
         else:
@@ -246,7 +247,7 @@ def _fit(path, ftp):
 
 def load_workout(name_or_path: str, ftp: int) -> Workout:
     """Load the built-in intervals or a FIT/ZWO file with FTP in watts."""
-    if not isinstance(ftp, int) or not 0 < ftp <= MAX_WATTS:
+    if isinstance(ftp, bool) or not isinstance(ftp, int) or not 0 < ftp <= MAX_WATTS:
         raise ValueError("FTP must be a positive number of watts")
     if name_or_path == "intervals":
         return _intervals(ftp)

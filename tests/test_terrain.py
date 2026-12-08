@@ -1,10 +1,23 @@
 import math
 import unittest
 
-from spinlock.terrain import advance, make_route
+from spinlock.terrain import COURSE_KM, advance, make_route
 
 
 class RouteTests(unittest.TestCase):
+    def test_negative_epsilon_wrap_does_not_crash(self):
+        for kind in ("kerber", "rolling"):
+            route = make_route(kind, 7)
+            with self.subTest(kind=kind):
+                p = route.at(-1e-16)
+                self.assertEqual(p, route.at(0))
+                self.assertGreaterEqual(route.gain_between(-1e-16, 50), 0)
+
+    def test_course_km_matches_bundled_lengths(self):
+        for slug, km in COURSE_KM.items():
+            with self.subTest(slug=slug):
+                self.assertAlmostEqual(make_route(slug, 0).length / 1000, km, places=1)
+
     def test_kerber_uses_real_climbing_loop(self):
         route = make_route("kerber", 1)
         self.assertAlmostEqual(route.length, 6522.8, places=1)

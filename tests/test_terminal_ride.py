@@ -11,8 +11,8 @@ from xml.etree import ElementTree as ET
 from spinlock.__main__ import RideControl, main, preflight, ride_loop
 from spinlock.bluetooth import TrainerError
 from spinlock.ride import GpxLog, Ride
-from spinlock.screen import render
-from spinlock.terrain import make_route
+from spinlock.screen import _RoadView, render
+from spinlock.terrain import Route, make_route
 from spinlock.workouts import Step, Workout, load_workout
 
 NS = {"g": "http://www.topografix.com/GPX/1/1",
@@ -44,6 +44,24 @@ class TerminalRideTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 self.assertEqual(main(args), 1)
             self.assertEqual(path.read_bytes(), original)
+
+    def test_road_projection_shows_slopes_and_hides_the_far_side_of_a_crest(self):
+        def profile(crest, finish):
+            route = Route("Hill", [(0, 40, -87, 0), (60, 40.00054, -87, crest),
+                                   (600, 40.0054, -87, finish)])
+            return _RoadView(route, 0, 32)
+
+        flat = profile(0, 0)
+        uphill = profile(4.8, 48)
+        downhill = profile(-4.8, -48)
+        self.assertLessEqual(uphill.top, flat.top - 5)
+        self.assertGreaterEqual(downhill.top, flat.top + 5)
+        crest = profile(4.8, -40)
+        self.assertLess(crest.depths[-1], 65)
+        self.assertGreater(crest.project(150)[1], crest.clip_bottom(150))
+        rows = list(crest.rows())
+        self.assertEqual([y for y, _, _ in rows], list(range(crest.top, 32)))
+        self.assertEqual(rows[-1], (31, 1.0, 0.0))
 
     def test_layouts_and_missing_telemetry(self):
         route = make_route("kerber", 1)
@@ -82,6 +100,30 @@ class TerminalRideTests(unittest.TestCase):
         free = render(make_route("rolling", 7), Ride(distance=900, watts=220, speed=11.0), None, "LIVE / SIM", False, 100, 30)
         self.assertIn("FREE RIDE", free)
         self.assertLess(len(free.splitlines()), 30)
+
+        # ASCII bridge railing and steep climbs must never overwrite the title header on row 0.
+        city = make_route("urban-sprawl", 0)
+        bridge_ascii = render(city, Ride(distance=5100, speed=8.0, watts=200), None, "DEMO / SIM", False, 90, 26)
+        self.assertTrue(bridge_ascii.splitlines()[0].startswith(" SPINLOCK"))
+        steep = Route("Wall", [(0, 40, -87, 0), (200, 40.002, -87, 60)])
+        steep_ascii = render(steep, Ride(distance=0, speed=3.0, watts=250), None, "DEMO / SIM", False, 80, 20)
+        self.assertTrue(steep_ascii.splitlines()[0].startswith(" SPINLOCK"))
+
+        # Z4 yellow zone badge uses dark PANEL ink for legibility, not white-on-yellow.
+        z4_frame = render(route, Ride(elapsed=10, distance=100, speed=8.0, watts=200, cadence=90, hr=150),
+                          None, "DEMO / SIM", False, 120, 36, "rgb", ftp=200)
+        self.assertIn("\x1b[38;2;13;17;26;48;2;248;206;56m[Z4]", z4_frame)
+
+        # Ramp workout starting at 0 W still infers FTP from end_watts rather than falling back to 200 W.
+        ramp = Workout("Ramp", (Step("Ramp", 60, 0, 400),))
+        ramp_frame = render(route, Ride(elapsed=30, distance=100, speed=8.0, watts=200), ramp, "DEMO / ERG",
+                            False, 120, 36, "rgb", target=200)
+        self.assertIn("Z1 REC", ramp_frame)  # 200 / 400 = 0.50 -> Z1 (not Z4 at fallback 200)
+
+    def test_cli_rejects_invalid_ftp_without_workout(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["--demo", "--ftp", "0", "--duration", "1", "--fast"]), 1)
+            self.assertEqual(main(["--demo", "--ftp", "-100", "--duration", "1", "--fast"]), 1)
 
     def test_imported_zwo_runs_to_last_interval(self):
         with tempfile.TemporaryDirectory() as tmp:

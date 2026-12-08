@@ -8,8 +8,9 @@ from xml.sax.saxutils import escape
 from .terrain import advance
 
 
-@dataclass
+@dataclass(slots=True)
 class Ride:
+    """Mutable live ride telemetry and accumulated distance/climb."""
     elapsed: float = 0
     distance: float = 0
     gain: float = 0
@@ -19,6 +20,7 @@ class Ride:
     hr: int | None = None
 
     def tick(self, route, mass, seconds, telemetry):
+        """Advance physics and route counters by *seconds* using latest (W, rpm, bpm)."""
         self.watts, self.cadence, self.hr = telemetry
         grade = route.at(self.distance).grade
         self.speed, traveled = advance(self.speed, self.watts or 0, grade, mass, seconds)
@@ -28,6 +30,9 @@ class Ride:
 
 
 class DemoSensors:
+    """First-order physiological lag model for simulated demo rides."""
+    __slots__ = ("power", "pulse")
+
     def __init__(self):
         self.power = 120.0
         self.pulse = 105.0
@@ -44,7 +49,8 @@ def utc_stamp(when):
 
 
 class GpxLog:
-    """Keep the closing tags on disk between samples, even during a ride."""
+    """Crash-safe GPX 1.1 writer that rewrites closing tags after every sample."""
+    __slots__ = ("path", "start", "name", "file", "count", "new_segment")
     footer = b'</trkseg></trk></gpx>\n'
 
     def __init__(self, path: Path, name: str, demo: bool, start: datetime):
@@ -57,6 +63,7 @@ class GpxLog:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Exclusive create ("xb") guarantees we never overwrite an existing ride file.
         self.file = self.path.open("xb")
         try:
             self.file.write((
@@ -69,10 +76,13 @@ class GpxLog:
             self._close_xml()
         except BaseException:
             self.file.close()
+            self.file = None
+            self.path.unlink(missing_ok=True)
             raise
         return self
 
     def _close_xml(self):
+        # Write closing tags and rewind before them so the file stays valid XML if killed mid-ride.
         next_point = self.file.tell()
         self.file.write(self.footer)
         self.file.flush()
@@ -101,6 +111,8 @@ class GpxLog:
         self.new_segment = False
 
     def __exit__(self, *exc):
-        self.file.close()
+        if self.file is not None:
+            self.file.close()
+            self.file = None
         if not self.count:
             self.path.unlink(missing_ok=True)

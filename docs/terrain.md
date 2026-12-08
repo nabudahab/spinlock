@@ -29,8 +29,30 @@ an approximation from the sampled track elevations, not a survey, and the
 total climb differs from the 2024 Strava estimate because of source elevation
 sampling and processing. This is not an exact Strava segment-boundary match.
 
-The terrain is bundled as an offline CSV; no live network access is needed.
+The terrain is bundled as offline gzip-compressed CSV tables; no live network access is needed.
 It is meant for indoor training, not real-world navigation.
+
+## Indiana courses
+
+The five additional tracks use the ordered longitude, latitude and elevation triples in the public Strava route embeds. Distances accumulate along the track in metres. The game sums positive elevation changes in the bundled profile, so its ascent can differ from Strava’s smoothed figure.
+
+| In Spinlock | Strava source | Course boundary |
+| --- | --- | --- |
+| Nicotine | [Attica](https://strava-embeds.com/route/3565193169081877366) | The two passes through Division Road and South 700 West meet at 40.41650, −87.03620. The lap follows the planner track from 9.71 to 67.71 km in its original direction. |
+| Urban Sprawl | [Downtown Loop](https://strava-embeds.com/route/3565191658576774006) | Full loop from East State Street through campus and downtown Lafayette. |
+| Sugar Crash | [IU RR](https://strava-embeds.com/route/3565193169083629430) | Full circuit near Hindustan, north of Bloomington. |
+| Advanced | [Advanced](https://strava-embeds.com/route/3565191658576801654) | Full loop from Advance through Jamestown and Ladoga. |
+| Excommunicated | [Windmill Century](https://strava-embeds.com/route/3565231571977385498) | All 167.68 km of the sampled source track, plus a 315 m campus connection back to the start. |
+
+Nicotine’s replacement planner route measures 77.37 km from Purdue West. Starting at the junction yields a 58.00 km lap and removes the repeated approach. The planner and the original activity use different distance origins.
+
+Excommunicated’s published endpoint lies 221 m from its start. The game follows the access road and campus streets for the closing connection and interpolates elevation between the source endpoints on that short section. [OpenStreetMap bicycle routing for the connection](https://routing.openstreetmap.de/routed-bike/route/v1/driving/-86.92872,40.42284;-86.93057,40.42424?overview=full&geometries=geojson)
+
+### Roadside scenery
+
+What stands beside each course comes from two bundled gzip-compressed tables, `roadsides.csv.gz` and `landmarks.csv.gz`. They are built from land cover, crop maps, building footprints, OpenStreetMap, the U.S. Wind Turbine Database and notes from image-reading scouts who worked through straightened aerial sheets of every kilometre. [Scenery data, how it is built, and attribution](scenery.md)
+
+The renderer draws them as pixel art: crop rows that converge on the horizon, standing corn, forest edges that close into a tunnel on the Kerber and Sugar Crash climbs, white board fences, farmsteads with bins and machine sheds in their scouted colours, pole lines, kerbed streets of storefronts, the Purdue Bell Tower, Hovde Hall, the Memorial Union, the Tippecanoe County Courthouse, Triple XXX, the black railroad truss beside the Columbia Street bridge, and the turbines of the Benton and White County wind farms. Street-name blades, town boards and creek markers name the places a local rider would know. Trees, crop rows, façades, cars and animals are original art placed by rule; colours and sightlines are approximations.
 
 ## Rolling countryside
 

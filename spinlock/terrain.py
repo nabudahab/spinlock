@@ -1,13 +1,34 @@
 """Offline virtual courses and lightweight road-cycling physics (SI units)."""
+from array import array
 from bisect import bisect_right
-from dataclasses import dataclass
 import csv
+from dataclasses import dataclass
 import math
-from pathlib import Path
 import random
 
+from .scenery import _wrap, load_scenery, open_data
 
-@dataclass(frozen=True)
+COURSES = {
+    "kerber": "Kerber Hill (West Lafayette)",
+    "rolling": "Random rolling roads",
+    "nicotine": "Nicotine",
+    "urban-sprawl": "Urban Sprawl",
+    "sugar-crash": "Sugar Crash",
+    "excommunicated": "Excommunicated",
+    "advanced": "Advanced",
+}
+# Display lap lengths (km) for the interactive menu so startup does not parse all 6 courses.
+COURSE_KM = {
+    "kerber": 6.5,
+    "nicotine": 58.0,
+    "urban-sprawl": 5.9,
+    "sugar-crash": 22.6,
+    "excommunicated": 168.0,
+    "advanced": 67.7,
+}
+
+
+@dataclass(frozen=True, slots=True)
 class Position:
     lat: float
     lon: float
@@ -15,34 +36,84 @@ class Position:
     grade: float
 
 
+class _PointsView:
+    """Zero-copy sequence view over Route's compact double arrays (dist, lat, lon, ele)."""
+    __slots__ = ("_d", "_lat", "_lon", "_ele")
+
+    def __init__(self, d, lat, lon, ele):
+        self._d, self._lat, self._lon, self._ele = d, lat, lon, ele
+
+    def __len__(self):
+        return len(self._d)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [(self._d[i], self._lat[i], self._lon[i], self._ele[i])
+                    for i in range(*index.indices(len(self._d)))]
+        return self._d[index], self._lat[index], self._lon[index], self._ele[index]
+
+
 class Route:
     """A continuous repeating course with piecewise-linear elevation and geometry."""
+    __slots__ = ("name", "scenery", "_distances", "_lats", "_lons", "_elevs", "_ascent",
+                 "_points", "length", "_render_cache")
 
-    def __init__(self, name: str, points: list[tuple[float, float, float, float]]):
+    def __init__(self, name: str, points):
         self.name = name
-        self._points = points
-        self._distances = [point[0] for point in points]
-        self.length = self._distances[-1]
-        self._ascent = [0.0]
-        for a, b in zip(points, points[1:]):
-            self._ascent.append(self._ascent[-1] + max(0.0, b[3] - a[3]))
+        self.scenery = None
+        self._render_cache = {}
+        dists = array("d")
+        lats = array("d")
+        lons = array("d")
+        elevs = array("d")
+        ascent = array("d", (0.0,))
+        prev_ele = None
+        total_gain = 0.0
+        for d, lat, lon, ele in points:
+            dists.append(d)
+            lats.append(lat)
+            lons.append(lon)
+            elevs.append(ele)
+            if prev_ele is not None:
+                if ele > prev_ele:
+                    total_gain += ele - prev_ele
+                ascent.append(total_gain)
+            prev_ele = ele
+        if len(dists) < 2:
+            raise ValueError("Route must contain at least two points")
+        self._distances = dists
+        self._lats = lats
+        self._lons = lons
+        self._elevs = elevs
+        self._ascent = ascent
+        self._points = _PointsView(dists, lats, lons, elevs)
+        self.length = dists[-1]
 
     def _segment(self, distance: float):
-        index = bisect_right(self._distances, distance) - 1
-        a, b = self._points[index:index + 2]
-        fraction = (distance - a[0]) / (b[0] - a[0])
-        return index, a, b, fraction
+        dists = self._distances
+        # Clamp to the last valid segment index in case of floating-point boundary rounding.
+        index = min(max(0, bisect_right(dists, distance) - 1), len(dists) - 2)
+        d0 = dists[index]
+        span = dists[index + 1] - d0
+        return index, span, (distance - d0) / span if span else 0.0
 
     def at(self, distance: float) -> Position:
-        _, a, b, f = self._segment(distance % self.length)
-        lat, lon, elevation = (a[i] + (b[i] - a[i]) * f for i in (1, 2, 3))
+        i, span, f = self._segment(_wrap(distance, self.length))
+        j = i + 1
+        e0, e1 = self._elevs[i], self._elevs[j]
+        lat = self._lats[i] + (self._lats[j] - self._lats[i]) * f
+        lon = self._lons[i] + (self._lons[j] - self._lons[i]) * f
         # Distance is measured along the map; grade is rise over run.
-        return Position(lat, lon, elevation, (b[3] - a[3]) / (b[0] - a[0]))
+        return Position(lat, lon, e0 + (e1 - e0) * f, (e1 - e0) / span if span else 0.0)
 
     def _ascent_at(self, distance: float) -> float:
         laps, offset = divmod(distance, self.length)
-        index, a, b, f = self._segment(offset)
-        return laps * self._ascent[-1] + self._ascent[index] + max(0.0, b[3] - a[3]) * f
+        if offset >= self.length:
+            laps += 1.0
+            offset = 0.0
+        i, _, f = self._segment(offset)
+        rise = self._elevs[i + 1] - self._elevs[i]
+        return laps * self._ascent[-1] + self._ascent[i] + (rise * f if rise > 0.0 else 0.0)
 
     def gain_between(self, start: float, end: float) -> float:
         if end <= start:
@@ -51,12 +122,17 @@ class Route:
 
 
 def make_route(kind: str, seed: int) -> Route:
-    if kind == "kerber":
-        with (Path(__file__).parent / "data" / "kerber.csv").open(newline="") as file:
-            points = [tuple(map(float, row)) for row in list(csv.reader(file))[1:]]
-        return Route("Kerber Hill (West Lafayette)", points)
+    """Load one of the bundled Indiana courses or synthesize a seeded rolling circuit."""
+    if kind in COURSES and kind != "rolling":
+        with open_data(kind) as file:
+            rows = csv.reader(file)
+            next(rows, None)
+            route = Route(COURSES[kind], ((float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in rows))
+        route.scenery = load_scenery(kind, route.length)
+        return route
     if kind != "rolling":
         raise ValueError(f"Unknown route: {kind}")
+
     rng = random.Random(seed)
     center_lat, center_lon = 40.38, -87.03
     radius = rng.uniform(1400, 2200)
@@ -70,31 +146,29 @@ def make_route(kind: str, seed: int) -> Route:
         vertices.append((r * math.cos(angle), aspect * r * math.sin(angle)))
 
     def interpolate(a, b, f):
-        return tuple(x + (y - x) * f for x, y in zip(a, b))
+        return a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f
 
     # Vary corner radius, retaining long straight links typical of country roads.
     corners = []
     for i, vertex in enumerate(vertices):
         trim = rng.uniform(0.12, 0.30)
-        entry = interpolate(vertex, vertices[i - 1], trim)
-        exit = interpolate(vertex, vertices[(i + 1) % count], trim)
-        corners.append((entry, vertex, exit))
+        corners.append((interpolate(vertex, vertices[i - 1], trim),
+                        vertex,
+                        interpolate(vertex, vertices[(i + 1) % count], trim)))
 
     trace = []
-    for i, (entry, vertex, exit) in enumerate(corners):
-        steps = math.ceil((math.dist(entry, vertex) + math.dist(vertex, exit)) / 30)
+    for i, (entry, vertex, exit_pt) in enumerate(corners):
+        steps = math.ceil((math.dist(entry, vertex) + math.dist(vertex, exit_pt)) / 30)
         for j in range(steps):
             f = j / steps
-            trace.append(interpolate(interpolate(entry, vertex, f),
-                                     interpolate(vertex, exit, f), f))
+            trace.append(interpolate(interpolate(entry, vertex, f), interpolate(vertex, exit_pt, f), f))
         next_entry = corners[(i + 1) % count][0]
-        steps = math.ceil(math.dist(exit, next_entry) / 40)
-        trace.extend(interpolate(exit, next_entry, j / steps) for j in range(steps))
+        steps = math.ceil(math.dist(exit_pt, next_entry) / 40)
+        trace.extend(interpolate(exit_pt, next_entry, j / steps) for j in range(steps))
     trace.append(trace[0])
 
-    coords = [(center_lat + y / 111_195,
-               center_lon + x / (111_195 * math.cos(math.radians(center_lat))))
-              for x, y in trace]
+    lon_scale = 111_195 * math.cos(math.radians(center_lat))
+    coords = [(center_lat + y / 111_195, center_lon + x / lon_scale) for x, y in trace]
     distances = [0.0]
     for (lat_a, lon_a), (lat_b, lon_b) in zip(coords, coords[1:]):
         # Equirectangular ground distance is accurate over these short segments.
@@ -104,8 +178,7 @@ def make_route(kind: str, seed: int) -> Route:
     length = distances[-1]
 
     # Periodic hills follow physical distance, not the map's angular parameter.
-    hills = [(n, rng.uniform(5, 20) / math.sqrt(n), rng.uniform(0, math.tau))
-             for n in (2, 3, 5, 8)]
+    hills = [(n, rng.uniform(5, 20) / math.sqrt(n), rng.uniform(0, math.tau)) for n in (2, 3, 5, 8)]
     scale = min(1.0, 0.09 * length / (math.tau * sum(n * a for n, a, _ in hills)))
     points = []
     for distance, (lat, lon) in zip(distances[:-1], coords[:-1]):
@@ -125,7 +198,7 @@ def advance(speed_mps: float, power_w: float, grade: float, mass_kg: float,
     if dt <= 0:
         return speed, 0.0
 
-    # Force balance: drivetrain power, rolling resistance, gravity and aero drag.
+    # Force balance: drivetrain power (97% eff), rolling resistance (Crr=0.004), gravity and aero drag (CdA=0.32).
     angle = math.atan(grade)
     resistance = mass_kg * 9.80665 * (math.sin(angle) + 0.004 * math.cos(angle))
     drag = 0.5 * 1.225 * 0.32
@@ -135,7 +208,7 @@ def advance(speed_mps: float, power_w: float, grade: float, mass_kg: float,
     step = dt / steps
     distance = 0.0
     for _ in range(steps):
-        acceleration = (power / max(speed, 1.5) - resistance - drag * speed**2) / mass_kg
+        acceleration = (power / max(speed, 1.5) - resistance - drag * speed * speed) / mass_kg
         next_speed = max(0.0, speed + acceleration * step)
         moving_time = min(step, -speed / acceleration) if acceleration < 0 else step
         distance += (speed + next_speed) * 0.5 * moving_time

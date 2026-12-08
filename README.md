@@ -1,6 +1,6 @@
 # Spinlock
 
-Ride Kerber Hill or a new rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). The perspective road bends with apex curbs, passes multi-tone trees, sunlit alpine peaks, volumetric clouds, virtual pacer cyclists, lap banners and translucent glowing workout interval arches. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
+Ride six Indiana courses or a seeded rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). Indiana courses follow local fields, woods, towns and river crossings in pixel art. Virtual pacers, lap banners and workout interval arches share the road. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
 
 ![Kerber Hill climb in the terminal](docs/ride.png)
 
@@ -36,11 +36,22 @@ The app reads FTMS Indoor Bike Data for power and cadence and records heart rate
 
 On a free ride, an FTMS trainer with simulation support changes resistance with the grade. A telemetry-only trainer can ride the virtual course and displays **METERS ONLY**. ERG intervals require FTMS target-power support. The app checks all targets against the trainer's power range before the workout, uses its advertised watt increments, waits for command acknowledgements and stops the session on control loss. The watt target takes priority over grade during a power block, while terrain continues to affect virtual speed and climbing.
 
-## Kerber Hill and the rolling routes
+## Courses
 
-The **6.52 km Kerber circuit** follows Division Road in the uphill direction used in Purdue's 2024 race. From the valley to the summit, the sampled track rises about 47 m over 1.63 km. The whole lap gains about 69 m, with a steepest sampled uphill grade near 9%. This is a reconstruction from the race course. Exact Strava segment endpoints remain unverified.
+Choose a course in the start screen or pass its key to `--route`. Distances and climbing are per lap, measured from the bundled track.
 
-Seeded countryside routes combine straight farm-road stretches, bends and rolling profiles. Every route loops continuously, and descents count toward distance while the ascent counter sums only uphill travel. [Terrain data and route sources](docs/terrain.md)
+| Course | Key | Distance | Climbing | On the ride |
+| --- | --- | ---: | ---: | --- |
+| Urban Sprawl | `urban-sprawl` | 5.92 km | 46 m | Purdue Bell Tower, two Wabash crossings and the downtown courthouse |
+| Kerber Hill | `kerber` | 6.52 km | 69 m | Wooded Division Road climb, crest turn and open farm roads |
+| Sugar Crash | `sugar-crash` | 22.63 km | 282 m | Wooded ridges near Hindustan and the Anderson Road valley |
+| Nicotine | `nicotine` | 58.00 km | 386 m | Attica loop from Division Road and South 700 West |
+| Advanced | `advanced` | 67.68 km | 321 m | Farm roads between Advance, Jamestown and Ladoga |
+| Excommunicated | `excommunicated` | 168.00 km | 703 m | West Lafayette and the Benton and White County wind farms |
+
+    python3 -m spinlock --demo --route nicotine
+
+For a generated countryside circuit, choose `rolling` and optionally supply a seed. Every course supports continuous laps. [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
 
 ## JOIN workouts
 

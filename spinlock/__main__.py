@@ -11,8 +11,8 @@ import sys
 from .bluetooth import Trainer, TrainerError, scan_devices
 from .ride import DemoSensors, GpxLog, Ride
 from .screen import Terminal, clean, clock
-from .terrain import make_route
-from .workouts import load_workout
+from .terrain import COURSE_KM, COURSES, make_route
+from .workouts import MAX_WATTS, load_workout
 
 
 def options():
@@ -22,7 +22,7 @@ def options():
     mode.add_argument("--trainer", metavar="NAME_OR_ADDRESS", help="connect to this FTMS smart trainer")
     mode.add_argument("--scan", action="store_true", help="list nearby Bluetooth devices and exit")
     p.add_argument("--hr", metavar="NAME_OR_ADDRESS", help="pair a separate heart-rate monitor")
-    p.add_argument("--route", choices=("kerber", "rolling"), default="kerber", help="course (default: kerber)")
+    p.add_argument("--route", choices=tuple(COURSES), default="kerber", help="course (default: kerber)")
     p.add_argument("--seed", type=int, help="reproduce a generated rolling route")
     p.add_argument("--workout", metavar="INTERVALS_OR_FILE", help="intervals, a JOIN .fit file, or a .zwo file")
     p.add_argument("--ftp", type=int, help="functional threshold power in watts, for workout targets")
@@ -41,7 +41,7 @@ def garage(args):
   {d}.--------------------------------------------------.{r}
   {d}|{r}     {o}__o{r}       {o}SPINLOCK{r}       {d}//{r}  {c}TERMINAL WORLD{r}  {d}|{r}
   {d}|{r}   {o}_ \\<_{r}       {d}=================================={r} {d}|{r}
-  {d}|{r}  {o}(_)/(_){r}      {d}Kerber Hill  |  ERG  |  JOIN FIT{r}   {d}|{r}
+  {d}|{r}  {o}(_)/(_){r}      {d}Indiana Roads | ERG | JOIN FIT{r}     {d}|{r}
   {d}'--------------------------------------------------'{r}
 
     {o}[1]{r}  Pair a Bluetooth trainer
@@ -54,10 +54,15 @@ def garage(args):
     if choice not in ("1", "2"):
         raise ValueError("Choose 1 for a trainer or 2 for a demo.")
     args.demo = choice == "2"
-    course = input("Course   [1] Kerber Hill   [2] Random rolling roads   [1] > ").strip()
-    if course not in ("", "1", "2"):
-        raise ValueError("Choose 1 or 2 for the course.")
-    args.route = "rolling" if course == "2" else "kerber"
+    courses = list(COURSES)
+    for number, key in enumerate(courses, 1):
+        km = COURSE_KM.get(key)
+        detail = f"   {km:.1f} km" if km is not None else ""
+        print(f"  [{number}] {COURSES[key]}{detail}")
+    course = input("Course number [1] > ").strip() or "1"
+    if course not in {str(n) for n in range(1, len(courses) + 1)}:
+        raise ValueError(f"Choose a course from 1 to {len(courses)}.")
+    args.route = courses[int(course) - 1]
     workout = input("Workout  [Enter] Free ride   [i] Intervals   or FIT/ZWO file path > ").strip()
     args.workout = "intervals" if workout.lower() == "i" else workout or None
     return True
@@ -102,6 +107,9 @@ def preflight(workout, trainer):
 
 
 class RideControl:
+    """Rate-limits BLE target writes to <=1 Hz while applying mode/step changes immediately."""
+    __slots__ = ("trainer", "last", "last_change", "step_index")
+
     def __init__(self, trainer):
         self.trainer = trainer
         self.last = None
@@ -227,11 +235,16 @@ async def run(args):
         raise ValueError("--mass must be a positive, finite rider-plus-bike mass in kg.")
     if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
         raise ValueError("--duration must be a positive, finite number of seconds.")
+    if args.ftp is not None and not 0 < args.ftp <= MAX_WATTS:
+        raise ValueError("--ftp must be a positive number of watts.")
     if args.workout and args.ftp is None:
         if args.demo:
             args.ftp = 200
         elif sys.stdin.isatty():
-            args.ftp = int(input("FTP in watts (use your JOIN FTP) > "))
+            raw_ftp = input("FTP in watts (use your JOIN FTP) > ").strip()
+            if not raw_ftp.isdecimal():
+                raise ValueError("FTP must be a positive whole number of watts.")
+            args.ftp = int(raw_ftp)
         else:
             raise ValueError("Supply --ftp in watts for a live workout.")
     workout = load_workout(args.workout, args.ftp) if args.workout else None

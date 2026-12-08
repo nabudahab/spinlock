@@ -77,6 +77,10 @@ class WorkoutTests(unittest.TestCase):
         workout = load_workout(self.zwo('<SteadyState Duration="30" Power="1.25"/>',
                                        "<ftpOverride>100</ftpOverride>"), 250)
         self.assertEqual(workout.at(0).watts, 125)
+        fallback = load_workout(self.zwo('<SteadyState Duration="30" Power="1.0"/>', "<ftpOverride/>"), 240)
+        self.assertEqual(fallback.at(0).watts, 240)
+        with self.assertRaises(ValueError):
+            load_workout("intervals", True)
 
     def test_bad_zwo(self):
         for body in ('<SteadyState Duration="30" Zone="3"/>',

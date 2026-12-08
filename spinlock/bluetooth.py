@@ -17,24 +17,47 @@ def _uuid(number):
     return f"0000{number:04x}-0000-1000-8000-00805f9b34fb"
 
 
-FTMS = _uuid(0x1826)
-HEART_RATE = _uuid(0x180D)
-BIKE_DATA = _uuid(0x2AD2)
-FEATURE = _uuid(0x2ACC)
-CONTROL = _uuid(0x2AD9)
-STATUS = _uuid(0x2ADA)
-POWER_RANGE = _uuid(0x2AD8)
-HR_DATA = _uuid(0x2A37)
+FTMS = _uuid(0x1826)         # Fitness Machine Service
+HEART_RATE = _uuid(0x180D)   # Heart Rate Service
+BIKE_DATA = _uuid(0x2AD2)    # Indoor Bike Data characteristic
+FEATURE = _uuid(0x2ACC)      # Fitness Machine Feature bitmask
+CONTROL = _uuid(0x2AD9)      # Fitness Machine Control Point (write/indicate)
+STATUS = _uuid(0x2ADA)       # Fitness Machine Status notifications
+POWER_RANGE = _uuid(0x2AD8)  # Supported Power Range (min, max, increment)
+HR_DATA = _uuid(0x2A37)      # Heart Rate Measurement characteristic
 IO_TIMEOUT = 8.0
 SCAN_TIMEOUT = 5.0
 STALE_AFTER = 5.0
+
+# FTMS Control Point opcodes (Bluetooth SIG FTMS 1.0.1, Table 4.15)
+_OP_REQUEST_CONTROL = b"\x00"
+_OP_SET_POWER = 0x05
+_OP_START_RESUME = b"\x07"
+_OP_STOP = b"\x08\x01"
+_OP_PAUSE = b"\x08\x02"
+_OP_SET_SIMULATION = 0x11
+_OP_RESPONSE = 0x80
+_STATUS_CONTROL_LOST = 0xFF
+# FTMS Indoor Bike Data optional fields: (flag_bit, byte_size, field_name_or_None).
+_BIKE_FIELDS = (
+    (1, 2, None), (2, 2, "cadence"), (3, 2, None),
+    (4, 3, None), (5, 2, None), (6, 2, "power"), (7, 2, None),
+    (8, 5, None), (9, 1, "hr"), (10, 1, None), (11, 2, None),
+    (12, 2, None),
+)
+_FTMS_ERRORS = {
+    2: "not supported",
+    3: "invalid parameter",
+    4: "operation failed",
+    5: "control not permitted",
+}
 
 
 class TrainerError(RuntimeError):
     """Bluetooth transport or FTMS operation failed."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Device:
     name: str
     address: str
@@ -89,16 +112,13 @@ def _select(devices, selector):
 
 def parse_bike_data(data):
     """Decode fields present in one Indoor Bike Data notification (including split records)."""
+    if len(data) < 2:
+        raise ValueError("Truncated indoor bike data")
     flags, = struct.unpack_from("<H", data)
+    # Bit 0 == 0 means instantaneous speed (uint16) is present right after flags.
     offset = 2 if flags & 1 else 4
     result = {}
-    fields = (
-        (1, 2, None), (2, 2, "cadence"), (3, 2, None),
-        (4, 3, None), (5, 2, None), (6, 2, "power"), (7, 2, None),
-        (8, 5, None), (9, 1, "hr"), (10, 1, None), (11, 2, None),
-        (12, 2, None),
-    )
-    for bit, size, name in fields:
+    for bit, size, name in _BIKE_FIELDS:
         if not flags & (1 << bit):
             continue
         if offset + size > len(data):
@@ -124,6 +144,13 @@ def parse_heart_rate(data):
 
 
 class Trainer:
+    """Async BLE context manager for an FTMS trainer and optional external HR strap."""
+    __slots__ = (
+        "selector", "hr_selector", "_client", "_hr_client", "_samples",
+        "_pending", "_lock", "_owns_control", "_running", "_mode",
+        "_power_range", "can_simulate", "control_issue", "control_lost",
+    )
+
     def __init__(self, trainer: str, heart_rate: str | None = None):
         self.selector = trainer
         self.hr_selector = heart_rate
@@ -174,14 +201,20 @@ class Trainer:
         now = time.monotonic()
         self._samples.update((name, (value, now)) for name, value in values.items())
 
-    def _hr_notification(self, _, data):
+    def _store_hr(self, key, data):
         try:
-            self._samples["strap"] = (parse_heart_rate(data), time.monotonic())
+            self._samples[key] = (parse_heart_rate(data), time.monotonic())
         except ValueError:
             pass
 
+    def _hr_notification(self, _, data):
+        self._store_hr("strap", data)
+
+    def _heart_rate_from_trainer(self, _, data):
+        self._store_hr("hr", data)
+
     def _reply(self, _, data):
-        if len(data) >= 3 and data[0] == 0x80 and self._pending is not None:
+        if len(data) >= 3 and data[0] == _OP_RESPONSE and self._pending is not None:
             opcode, future = self._pending
             if data[1] == opcode and not future.done():
                 future.set_result(data[2])
@@ -197,7 +230,7 @@ class Trainer:
                 future.set_exception(TrainerError("Trainer disconnected during control operation."))
 
     def _status(self, _, data):
-        if data and data[0] == 0xFF:
+        if data and data[0] == _STATUS_CONTROL_LOST:
             self.control_lost = True
             self._owns_control = False
             self._running = False
@@ -241,12 +274,6 @@ class Trainer:
             await self._close()
             raise
 
-    def _heart_rate_from_trainer(self, _, data):
-        try:
-            self._samples["hr"] = (parse_heart_rate(data), time.monotonic())
-        except ValueError:
-            pass
-
     async def _setup_control(self):
         services = self._client.services
         if not services.get_characteristic(FEATURE) or not services.get_characteristic(CONTROL):
@@ -288,8 +315,7 @@ class Trainer:
                                f"FTMS write 0x{opcode:02x}")
                 result = await asyncio.wait_for(future, IO_TIMEOUT)
                 if result != 1:
-                    description = {2: "not supported", 3: "invalid parameter", 4: "operation failed",
-                                   5: "control not permitted"}.get(result, f"code {result}")
+                    description = _FTMS_ERRORS.get(result, f"code {result}")
                     if result == 5:
                         if self._owns_control and self._mode:
                             self.control_lost = True
@@ -308,7 +334,7 @@ class Trainer:
         if self.control_lost:
             raise TrainerError("Trainer control permission lost.")
         if not self._owns_control:
-            await self._command(b"\x00")
+            await self._command(_OP_REQUEST_CONTROL)
             if self.control_lost:
                 raise TrainerError("Trainer control permission lost.")
             self._owns_control = True
@@ -333,16 +359,16 @@ class Trainer:
         if target != watts:
             minimum, _, step = self._power_range
             raise TrainerError(f"Target power must use {step} W increments from {minimum} W.")
-        await self._set_target(struct.pack("<Bh", 0x05, target), "erg")
+        await self._set_target(struct.pack("<Bh", _OP_SET_POWER, target), "erg")
 
     async def set_grade(self, grade_fraction):
         if not self.can_simulate:
             raise TrainerError(self.control_issue or "Trainer does not support simulation control.")
         if not math.isfinite(grade_fraction) or not -3.2768 <= grade_fraction <= 3.2767:
             raise TrainerError("Grade outside FTMS representable range.")
+        # FTMS grade unit is 0.01% (1e-4); crr=40 -> 0.0040, cw=51 -> 0.51 kg/m, wind=0.
         grade = round(grade_fraction * 10_000)
-        # No wind; standard road rolling and wind coefficients.
-        await self._set_target(struct.pack("<BhhBB", 0x11, 0, grade, 40, 51), "sim")
+        await self._set_target(struct.pack("<BhhBB", _OP_SET_SIMULATION, 0, grade, 40, 51), "sim")
 
     async def pause(self):
         if self._mode and not self.connected:
@@ -350,7 +376,7 @@ class Trainer:
         if self._mode and not self._owns_control:
             raise TrainerError(self.control_issue or "Trainer control permission lost.")
         if self._owns_control and self._running:
-            await self._command(b"\x08\x02")
+            await self._command(_OP_PAUSE)
             self._running = False
 
     async def resume(self):
@@ -359,7 +385,7 @@ class Trainer:
         if self._mode and not self._owns_control:
             raise TrainerError(self.control_issue or "Trainer control permission lost.")
         if self._mode and self._owns_control and not self._running:
-            await self._command(b"\x07")
+            await self._command(_OP_START_RESUME)
             self._running = True
 
     def _neutral(self):
@@ -367,14 +393,14 @@ class Trainer:
             minimum, maximum, step = self._power_range
             safe = minimum + min((maximum - minimum) // step,
                                  math.ceil(max(0, -minimum) / step)) * step
-            return struct.pack("<Bh", 0x05, safe)
+            return struct.pack("<Bh", _OP_SET_POWER, safe)
         if self._mode == "sim":
-            return struct.pack("<BhhBB", 0x11, 0, 0, 0, 0)
+            return struct.pack("<BhhBB", _OP_SET_SIMULATION, 0, 0, 0, 0)
         return None
 
     async def _release_load(self):
         errors = []
-        for command in (self._neutral(), b"\x08\x01"):
+        for command in (self._neutral(), _OP_STOP):
             if command is not None:
                 try:
                     await self._command(command)

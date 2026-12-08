@@ -81,6 +81,8 @@ class ParseTests(unittest.TestCase):
             bt.parse_bike_data(packet[:-1])
         with self.assertRaises(ValueError):
             bt.parse_bike_data(b"\x00\x00")
+        with self.assertRaises(ValueError):
+            bt.parse_bike_data(b"\x00")
 
     def test_hr_8_16_bit_and_contact(self):
         self.assertEqual(bt.parse_heart_rate(b"\x00\x8f"), 143)
