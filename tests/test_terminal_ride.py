@@ -1,0 +1,124 @@
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from xml.etree import ElementTree as ET
+
+from simple_power.__main__ import RideControl, main, preflight, ride_loop
+from simple_power.bluetooth import TrainerError
+from simple_power.ride import GpxLog, Ride
+from simple_power.screen import render
+from simple_power.terrain import make_route
+from simple_power.workouts import Step, Workout, load_workout
+
+NS = {"g": "http://www.topografix.com/GPX/1/1",
+      "hr": "http://www.garmin.com/xmlschemas/TrackPointExtension/v1"}
+
+
+class TerminalRideTests(unittest.TestCase):
+    def test_demo_records_timed_activity_with_elevation_and_sensors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ride.gpx"
+            args = ["--demo", "--route", "kerber", "--workout", "intervals", "--ftp", "210",
+                    "--fast", "--output", str(path)]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(args), 0)
+            root = ET.parse(path)
+            samples = root.findall(".//g:trkpt", NS)
+            self.assertEqual(len(samples), 1801)
+            stamps = [datetime.fromisoformat(p.findtext("g:time", namespaces=NS).replace("Z", "+00:00"))
+                      for p in samples]
+            self.assertEqual((stamps[-1]-stamps[0]).total_seconds(), 1800)
+            self.assertTrue(all(a < b for a, b in zip(stamps, stamps[1:])))
+            elevations = [float(p.findtext("g:ele", namespaces=NS)) for p in samples]
+            self.assertGreater(max(elevations)-min(elevations), 40)
+            powers = {int(p.text) for p in root.findall(".//g:power", NS)}
+            self.assertGreater(max(powers)-min(powers), 90)
+            self.assertEqual(len(root.findall(".//hr:hr", NS)), 1801)
+            self.assertEqual(len(root.findall(".//hr:cad", NS)), 1801)
+            original = path.read_bytes()
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 1)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_layouts_and_missing_telemetry(self):
+        route = make_route("kerber", 1)
+        workout = load_workout("intervals", 200)
+        for width, height in [(28, 8), (60, 17), (80, 24), (160, 48)]:
+            with self.subTest(width=width):
+                image = render(route, Ride(), workout, "DEMO / ERG", False, width, height, target=110)
+                lines = image.splitlines()
+                self.assertTrue(image.isascii())
+                self.assertLess(len(lines), height)
+                self.assertLess(max(map(len, lines)), width)
+                self.assertIn("--", image)
+                self.assertIn("pause", image)
+        self.assertIn("PROFILE", image)
+        self.assertIn("110 W", image)
+        self.assertIn("(_)/(_)", image)
+
+    def test_imported_zwo_runs_to_last_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workout = Path(tmp) / "ride.zwo"
+            workout.write_text('<workout_file><name>JOIN &amp; friends</name><workout>'
+                               '<IntervalsT Repeat="2" OnDuration="5" OffDuration="3" '
+                               'OnPower="1.05" OffPower="0.6"/></workout></workout_file>')
+            gpx = Path(tmp) / "export.gpx"
+            with redirect_stdout(io.StringIO()):
+                status = main(["--demo", "--workout", str(workout), "--fast", "--output", str(gpx)])
+            self.assertEqual(status, 0)
+            self.assertEqual(len(ET.parse(gpx).findall(".//g:trkpt", NS)), 17)
+            self.assertIn("JOIN & friends", ET.parse(gpx).findtext(".//g:name", namespaces=NS))
+
+
+class ControllerTests(unittest.IsolatedAsyncioTestCase):
+    def device(self):
+        return SimpleNamespace(connected=True, control_lost=False, can_erg=True, can_simulate=True,
+                               telemetry=lambda: (190, 82, None), supported_power=lambda w: round(w/5)*5,
+                               set_power=AsyncMock(), set_grade=AsyncMock(), free_ride=AsyncMock(), pause=AsyncMock())
+
+    async def test_control_modes_and_interval_boundaries(self):
+        trainer = self.device()
+        ctl = RideControl(trainer)
+        w = Workout("Mixed", (Step("Effort", 2, 201, 201), Step("Free", 2, None, None)))
+        self.assertEqual(await ctl.apply(w.at(0), 0.03, 0), ("ERG", 200))
+        await ctl.apply(w.at(1), -0.01, 1)
+        trainer.set_power.assert_awaited_once_with(200)
+        trainer.set_grade.assert_not_awaited()
+        self.assertEqual(await ctl.apply(w.at(2), -0.01, 2), ("SLOPE", -0.01))
+        trainer.set_grade.assert_awaited_once_with(-0.01)
+        flat = Workout("Flat", (Step("No incline", 4, None, None, flat_road=True),))
+        self.assertEqual(await ctl.apply(flat.at(2), 0.08, 2.5), ("SLOPE", 0.0))
+        self.assertEqual(trainer.set_grade.await_args.args, (0.0,))
+        trainer.can_simulate = False
+        self.assertEqual(await ctl.apply(w.at(3), 0.03, 3), ("METERS ONLY", None))
+        trainer.free_ride.assert_awaited_once()
+
+    async def test_unsupported_erg_fails_before_sending_load(self):
+        trainer = self.device()
+        trainer.can_erg = False
+        trainer.control_issue = "ERG unavailable"
+        with self.assertRaisesRegex(TrainerError, "ERG unavailable"):
+            preflight(load_workout("intervals", 200), trainer)
+        trainer.set_power.assert_not_awaited()
+
+    async def test_pause_resume_records_segments_and_missing_hr(self):
+        trainer = self.device()
+        keys = iter(["", " ", " ", "", "q"])
+        screen = SimpleNamespace(draw=lambda *a, **kw: None, key=lambda: next(keys))
+        # Wall time/recording are exercised separately by the PTY smoke check.
+        args = SimpleNamespace(fast=True, duration=6, mass=80)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ride.gpx"
+            with GpxLog(path, "Test", False, datetime.now(timezone.utc)) as log:
+                await ride_loop(args, make_route("kerber", 0), None, trainer, log, Ride(), screen)
+                ET.parse(path)  # GPX is readable before the writer closes.
+            trainer.pause.assert_awaited_once()
+            self.assertEqual(trainer.set_grade.await_count, 2)
+            tree = ET.parse(path)
+            self.assertEqual(len(tree.findall(".//g:trkseg", NS)), 2)
+            self.assertEqual(tree.findall(".//hr:hr", NS), [])

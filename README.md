@@ -1,0 +1,65 @@
+# Simple Power Terminal
+
+Ride Kerber Hill or a new rolling circuit from an ASCII cycling cockpit. The road scrolls as you pedal, the elevation profile shows the whole lap, and the interval strip marks your current block and its target.
+
+## Start on Ubuntu
+
+From this checkout, you can try the simulator immediately with Python 3.10 or newer.
+
+    python3 -m simple_power --demo --route kerber --workout intervals
+
+For a Bluetooth trainer, install the app in a virtual environment. Ubuntu's system packages are available with the first command if needed.
+
+    sudo apt install python3-venv bluez
+    python3 -m venv .venv
+    .venv/bin/python -m pip install -e .
+    .venv/bin/simple-power
+
+The start screen lets you choose a trainer or demo, a course, and a workout. In a ride, **Space** pauses or resumes and **Q** finishes and saves. The dashboard adapts to terminal size. An 80-column, 24-row terminal shows the animated road, full profile and workout strip. Set the environment variable NO_COLOR for monochrome.
+
+The Python edition uses Bleak's native Bluetooth backend on each OS. On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use a modern terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\simple-power`. Ubuntu is the tested platform. The original Odin/Raylib Windows build and its bundled libraries are available on the local `main` branch.
+
+## Connect and ride
+
+Wake the trainer and strap first. On Ubuntu the Bluetooth adapter must be powered and BlueZ running. Close any app holding control of the trainer. After activating the virtual environment with `source .venv/bin/activate`, you can also launch directly.
+
+    simple-power --scan
+    simple-power --trainer "Trainer name" --hr "Strap name" --route kerber
+    simple-power --trainer "Trainer name" --route rolling --seed 425 --mass 83
+    simple-power --trainer "Trainer name" --workout intervals --ftp 230
+
+Use the exact advertised name or the address shown by the scan. Supply your combined rider and bike mass in kilograms for the speed model. Every new rolling ride draws a fresh seed. The route title includes the seed for riding it again.
+
+The app reads FTMS Indoor Bike Data for power and cadence and records heart rate from the trainer or a separate Bluetooth Heart Rate Service monitor. Virtual speed is computed from measured power, grade, mass, drag and rolling resistance. Old sensor readings expire after five seconds and appear as dashes.
+
+On a free ride, an FTMS trainer with simulation support changes resistance with the grade. A telemetry-only trainer can ride the virtual course and displays **METERS ONLY**. ERG intervals require FTMS target-power support. The app checks all targets against the trainer's power range before the workout, uses its advertised watt increments, waits for command acknowledgements and stops the session on control loss. The watt target takes priority over grade during a power block, while terrain continues to affect virtual speed and climbing.
+
+## Kerber Hill and the rolling routes
+
+The **6.52 km Kerber circuit** follows Division Road in the uphill direction used in Purdue's 2024 race. From the valley to the summit, the sampled track rises about 47 m over 1.63 km. The whole lap gains about 69 m, with a steepest sampled uphill grade near 9%. This is a reconstruction from the race course. Exact Strava segment endpoints remain unverified.
+
+Seeded countryside routes combine straight farm-road stretches, bends and rolling profiles. Every route loops continuously, and descents count toward distance while the ascent counter sums only uphill travel. [Terrain data and route sources](docs/terrain.md)
+
+## JOIN workouts
+
+In JOIN, download a cycling workout as a **FIT file**. If you already have a **ZWO file**, the same command accepts it. Set your FTP to the value used in JOIN when riding percentage-based targets. [JOIN's file export instructions](https://help.join.cc/hc/en-150/articles/24484847420177-Exporting-to-non-listed-Devices-Apps)
+
+    simple-power --trainer "Trainer name" --hr "Strap name" --workout ~/Downloads/workout.fit --ftp 230
+    simple-power --demo --workout ~/Downloads/workout.zwo --ftp 230
+
+Time-based FIT workouts support repeated blocks, open riding, power targets in watts or percent FTP and guided heart-rate targets. For a power range the ERG target is its midpoint. An HR block shows its prescribed bpm range, percent of maximum HR or zone while you pace yourself. ZWO supports warmups, ramps, cooldowns, steady efforts, repeated intervals and free riding. A free block marked FlatRoad uses zero trainer grade. Unsupported steps such as distance- or lap-button-ended intervals produce an error before riding.
+
+The built-in **intervals** workout is 30 minutes, including a five-minute warmup, four three-minute work/two-minute recovery pairs and a five-minute cooldown. A power workout ends automatically at the last block. Use `--demo --fast --workout FILE --ftp WATTS` to replay an import without waiting in real time.
+
+## Ride files
+
+The recorder saves timestamped GPX files in `exports/` with the virtual coordinates and elevation, sensor power, cadence and heart rate. A pause creates a separate track segment. Missing measurements are omitted. Use `--output path/to/new.gpx` to pick a destination. An existing file is protected from overwrite.
+
+For a real trainer session, use Strava's file upload. Check the activity classification, since Strava controls eligibility for Virtual Ride. If it appears as an outdoor ride, tag it **Indoor** to remove it from outdoor segment leaderboards. Simulator recordings have a **Demo** title and simulated sensor readings. [Strava's GPX extensions](https://developers.strava.com/docs/uploads/) · [Strava's virtual trainer guidance](https://support.strava.com/en-us/articles/15401857-virtual-trainer-activities-on-strava)
+
+## Verify locally
+
+    .venv/bin/python -m unittest discover -s tests -v
+    .venv/bin/simple-power --demo --route rolling --seed 425 --duration 120 --fast
+
+Protocol tests use a mock FTMS trainer and HR strap. FIT tests decode binary workout files encoded with Garmin's SDK.

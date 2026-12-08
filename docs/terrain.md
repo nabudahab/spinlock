@@ -1,0 +1,59 @@
+# Virtual route and cycling physics
+
+## Kerber Hill, West Lafayette
+
+The bundled Kerber circuit follows the real Division Road climb and the nearby
+Kerber Road / North 725 West loop, in the ascent direction used for Purdue's
+2024 road race.
+
+- [Purdue Cycling Club 2024 Technical Guide, pp. 6–7](https://static1.squarespace.com/static/575b7b93c6fc08a912726ad7/t/6606df785b01584533c08f60/1711726459384/2024_PCC_TechGuide_v2-0_03-29-2024.pdf)
+  describes a roughly four-mile lap and about 195 ft of elevation gain,
+  finishing atop Kerber Hill after climbing Division Road.
+- [Purdue Cycling Club 2026 Technical Guide, pp. 7–8](https://static1.squarespace.com/static/575b7b93c6fc08a912726ad7/t/69d9328b36760b71f99b43cd/1775841931999/2026%2BPCC%2BTech%2BGuide%2B2.0.pdf)
+  confirms the same roads and the opposite race direction in 2026.
+- [2026 road race route](https://ridewithgps.com/routes/54364293) — Purdue's
+  linked course, with geometry and elevation available in the public
+  [route JSON](https://ridewithgps.com/routes/54364293.json). The loop in this
+  app reverses that route's northern portion, dropping the longer Wabash
+  River loop between the two visits to the Division Road / North 725 West
+  junction (published distances 4398.9 and 17911.8 m).
+
+The result is a 6.52 km (4.05 mi) repeating loop with about 69 m (227 ft) of
+gain from the raw source elevations. The app starts at the Division Road
+junction so the climb comes early. The climb rises from about 159 m near
+the valley to 206 m over 1.63 km including the easier lower approach; its
+steepest sampled stretch is about 9%. Coordinates and elevation are linearly
+interpolated, duplicated course points are removed, and the two nearly
+identical endpoints at the original race start are unified. The grade is
+an approximation from the sampled track elevations, not a survey, and the
+total climb differs from the 2024 Strava estimate because of source elevation
+sampling and processing. This is not an exact Strava segment-boundary match.
+
+The terrain is bundled as an offline CSV; no live network access is needed.
+It is meant for indoor training, not real-world navigation.
+
+## Rolling countryside
+
+Each seed generates a synthetic closed circuit, usually around 7–17 km.
+The plan view is inspired by the long straight farm-road links and occasional
+bends in Purdue's actual course above: randomized waypoints are connected by
+straight links and rounded using quadratic curves with varying corner radii.
+Distances are accumulated from the resulting latitude/longitude geometry
+using a local equirectangular approximation instead of assigning an
+independent circuit length. Periodic sinusoidal elevation terms follow this
+physical distance, with a theoretical maximum grade of 9% to keep rolling
+routes plausible. A given seed always produces the same route.
+
+This is procedural geometry inspired by road layouts, not actual mapped
+roads; the coordinates may cross buildings, rivers, or private land.
+
+
+## Physics
+
+The speed model balances drivetrain power (97% efficiency), rolling
+resistance (coefficient 0.004), gradient gravity and aerodynamic drag
+(CdA 0.32 m² and air density 1.225 kg/m³), with numerical steps of at most
+0.1 seconds. Use total rider-plus-bike mass. Power at near-zero speed is
+converted to finite wheel force; negative power is treated as zero and the
+bike cannot move backwards. It models no wind, braking, shifting or corner
+speed constraints; it is a simulation, not a calibrated performance model.

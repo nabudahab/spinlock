@@ -1,0 +1,283 @@
+"""Launch the terminal or run a ride directly with command-line options."""
+import argparse
+import asyncio
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta, timezone
+import math
+from pathlib import Path
+import secrets
+import sys
+
+from .bluetooth import Trainer, TrainerError, scan_devices
+from .ride import DemoSensors, GpxLog, Ride
+from .screen import Terminal, clean, clock
+from .terrain import make_route
+from .workouts import load_workout
+
+
+def options():
+    p = argparse.ArgumentParser(prog="simple-power", description="An ASCII cycling computer for indoor rides.")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--demo", action="store_true", help="ride with simulated trainer and HR data")
+    mode.add_argument("--trainer", metavar="NAME_OR_ADDRESS", help="connect to this FTMS smart trainer")
+    mode.add_argument("--scan", action="store_true", help="list nearby Bluetooth devices and exit")
+    p.add_argument("--hr", metavar="NAME_OR_ADDRESS", help="pair a separate heart-rate monitor")
+    p.add_argument("--route", choices=("kerber", "rolling"), default="kerber", help="course (default: kerber)")
+    p.add_argument("--seed", type=int, help="reproduce a generated rolling route")
+    p.add_argument("--workout", metavar="INTERVALS_OR_FILE", help="intervals, a JOIN .fit file, or a .zwo file")
+    p.add_argument("--ftp", type=int, help="functional threshold power in watts, for workout targets")
+    p.add_argument("--mass", type=float, default=83, help="rider plus bike mass in kg (default: 83)")
+    p.add_argument("--output", type=Path, help="new GPX path (default: timestamped file in exports/)")
+    p.add_argument("--duration", type=float, help="finish after this many active seconds")
+    p.add_argument("--fast", action="store_true", help="run a finite demo without waiting in real time")
+    return p
+
+
+def garage(args):
+    print(r"""
+      __o       SIMPLE POWER
+    _ \<_       =============================
+   (_)/(_)      I N D O O R   C Y C L I N G
+
+    [1]  Pair a Bluetooth trainer
+    [2]  Ride a simulated demo
+    [q]  Exit
+""")
+    choice = input("Start [1/2/q] > ").strip().lower()
+    if choice in ("q", ""):
+        return False
+    if choice not in ("1", "2"):
+        raise ValueError("Choose 1 for a trainer or 2 for a demo.")
+    args.demo = choice == "2"
+    course = input("Course   [1] Kerber Hill   [2] Random rolling roads   [1] > ").strip()
+    if course not in ("", "1", "2"):
+        raise ValueError("Choose 1 or 2 for the course.")
+    args.route = "rolling" if course == "2" else "kerber"
+    workout = input("Workout  [Enter] Free ride   [i] Intervals   or FIT/ZWO file path > ").strip()
+    args.workout = "intervals" if workout.lower() == "i" else workout or None
+    return True
+
+
+def device_list(devices):
+    for i, dev in enumerate(devices, 1):
+        role = ", ".join(dev.roles) if dev.roles else "unknown services"
+        print(f"  [{i:2}]  {clean(dev.name)}  |  {role}  |  {clean(dev.address)}")
+
+
+async def choose_devices(args):
+    print("Scanning for trainers and heart-rate monitors...", flush=True)
+    devices = await scan_devices()
+    if not devices:
+        raise TrainerError("No Bluetooth advertisements found. Wake the trainer and check Bluetooth is on.")
+    device_list(devices)
+
+    def select(prompt, optional=False):
+        entry = input(prompt).strip()
+        if optional and not entry:
+            return None
+        if not entry.isdecimal() or not 1 <= int(entry) <= len(devices):
+            raise ValueError("Choose a device number from the list.")
+        return devices[int(entry)-1].address
+
+    args.trainer = select("Trainer number > ")
+    if args.hr is None:
+        args.hr = select("HR strap number [Enter for trainer HR] > ", optional=True)
+
+
+def preflight(workout, trainer):
+    if not trainer or not workout:
+        return
+    for step in workout.steps:
+        if step.start_watts is None:
+            continue
+        if not trainer.can_erg:
+            raise TrainerError(trainer.control_issue or "This trainer does not support ERG target power.")
+        for endpoint in (step.start_watts, step.end_watts):
+            trainer.supported_power(round(endpoint))
+
+
+class RideControl:
+    def __init__(self, trainer):
+        self.trainer = trainer
+        self.last = None
+        self.last_change = -math.inf
+        self.step_index = None
+
+    async def apply(self, step, grade, elapsed):
+        trainer = self.trainer
+        if step and step.watts is not None:
+            watts = trainer.supported_power(step.watts) if trainer else step.watts
+            command = ("ERG", watts)
+        elif not trainer or trainer.can_simulate:
+            command = ("SLOPE", 0.0 if step and step.flat_road else round(grade, 3))
+        else:
+            command = ("METERS ONLY", None)
+
+        index = step.index if step else None
+        if command != self.last:
+            # Ramps and the road can vary every frame. Limit BLE writes to one per
+            # second, except at interval/mode boundaries which take effect immediately.
+            boundary = self.last is None or self.last[0] != command[0] or self.step_index != index
+            if boundary or elapsed - self.last_change >= 1:
+                if trainer:
+                    if command[0] == "ERG":
+                        await trainer.set_power(command[1])
+                    elif command[0] == "SLOPE":
+                        await trainer.set_grade(command[1])
+                    else:
+                        await trainer.free_ride()
+                self.last = command
+                self.last_change = elapsed
+        self.step_index = index
+        return self.last
+
+
+async def ride_loop(args, route, workout, trainer, log, ride, screen):
+    control = RideControl(trainer)
+    sensors = DemoSensors() if not trainer else None
+    get_time = asyncio.get_running_loop().time
+    paused = False
+    end = min(args.duration or math.inf, workout.duration if workout else math.inf)
+    start_clock = get_time()
+    previous_tick = start_clock
+    last_sample = -math.inf
+    last_time = None
+
+    def record(now):
+        nonlocal last_sample, last_time
+        stamp = log.start + timedelta(seconds=ride.elapsed if args.fast else now - start_clock)
+        if last_time is None or (stamp - last_time).total_seconds() >= 0.001:
+            log.append(stamp, route.at(ride.distance), ride)
+            last_time = stamp
+        last_sample = ride.elapsed
+
+    def draw(mode, target):
+        source = "DEMO" if sensors else "LIVE"
+        screen.draw(route, ride, workout, f"{source} / {mode}", paused, target=target)
+
+    try:
+        while True:
+            if trainer and (not trainer.connected or trainer.control_lost):
+                raise TrainerError("Trainer disconnected or control was lost. Ride stopped.")
+            key = screen.key().lower()
+            if key in ("q", "\x03"):
+                break
+            if key in (" ", "p"):
+                if not paused:
+                    if trainer:
+                        await trainer.pause()
+                    ride.speed = 0
+                    paused = True
+                else:
+                    # Reapply this block's target before the device resumes.
+                    control.last = None
+                    paused = False
+                    log.new_segment = True
+                previous_tick = get_time()
+            if paused:
+                draw("PAUSED", control.last[1] if control.last and control.last[0] == "ERG" else None)
+                await asyncio.sleep(0.12)
+                continue
+
+            step = workout.at(ride.elapsed) if workout else None
+            grade = route.at(ride.distance).grade
+            mode, setting = await control.apply(step, grade, ride.elapsed)
+            target = setting if mode == "ERG" else None
+            if last_time is None:
+                previous_tick = get_time()
+                telemetry = trainer.telemetry() if trainer else sensors.read(0, 0, target, grade)
+                ride.watts, ride.cadence, ride.hr = telemetry
+                record(previous_tick)
+            draw(mode, target)
+            # Wake precisely on the next interval boundary for sub-second imports.
+            until_boundary = min(end - ride.elapsed, step.remaining if step else math.inf)
+            delay = min(0.25, until_boundary)
+            await asyncio.sleep(0 if args.fast else delay)
+            now = get_time()
+            dt = delay if args.fast else min(now - previous_tick, until_boundary)
+            previous_tick = now
+            telemetry = trainer.telemetry() if trainer else sensors.read(ride.elapsed, dt, target, grade)
+            ride.tick(route, args.mass, dt, telemetry)
+            if ride.elapsed - last_sample >= 1:
+                record(now)
+            if ride.elapsed >= end:
+                break
+    finally:
+        if last_time is not None and ride.elapsed > last_sample + 0.001:
+            record(previous_tick)
+
+
+async def run(args):
+    if args.scan:
+        devices = await scan_devices()
+        device_list(devices)
+        if not devices:
+            print("No devices found. Wake the trainer and rescan.")
+        return
+    if args.demo and args.hr:
+        raise ValueError("--hr is a live trainer option.")
+    if args.fast and (not args.demo or not (args.duration or args.workout)):
+        raise ValueError("--fast requires --demo with --duration or --workout.")
+    if not math.isfinite(args.mass) or args.mass <= 0:
+        raise ValueError("--mass must be a positive, finite rider-plus-bike mass in kg.")
+    if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+        raise ValueError("--duration must be a positive, finite number of seconds.")
+    if args.workout and args.ftp is None:
+        if args.demo:
+            args.ftp = 200
+        elif sys.stdin.isatty():
+            args.ftp = int(input("FTP in watts (use your JOIN FTP) > "))
+        else:
+            raise ValueError("Supply --ftp in watts for a live workout.")
+    workout = load_workout(args.workout, args.ftp) if args.workout else None
+    seed = args.seed if args.seed is not None else secrets.randbelow(1_000_000)
+    route = make_route(args.route, seed)
+    if not args.demo and not args.trainer:
+        if sys.stdin.isatty():
+            await choose_devices(args)
+        else:
+            raise ValueError("Select --trainer NAME_OR_ADDRESS from --scan, or use --demo.")
+    if not args.demo:
+        print(f"Connecting to {clean(args.trainer)}...", flush=True)
+    ride = Ride()
+    log = None
+    try:
+        async with AsyncExitStack() as stack:
+            trainer = None if args.demo else await stack.enter_async_context(Trainer(args.trainer, args.hr))
+            preflight(workout, trainer)
+            start = datetime.now(timezone.utc)
+            prefix = "demo" if args.demo else "ride"
+            path = args.output or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx"
+            name = route.name + (f" / {workout.name}" if workout else "")
+            log = stack.enter_context(GpxLog(path, name, args.demo, start))
+            print(f"{clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}", flush=True)
+            screen = stack.enter_context(Terminal(enabled=not args.fast))
+            await ride_loop(args, route, workout, trainer, log, ride, screen)
+    finally:
+        if log and log.count:
+            print(f"Saved {log.path}  |  {clock(ride.elapsed)} active  |  "
+                  f"{ride.distance/1000:.2f} km  |  {ride.gain:.0f} m climbed")
+
+
+def main(argv=None):
+    parser = options()
+    argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(argv)
+    try:
+        if not argv:
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                parser.print_help()
+                return 0
+            if not garage(args):
+                return 0
+        asyncio.run(run(args))
+    except (ValueError, RuntimeError, OSError, EOFError) as exc:
+        print(f"Simple Power: {clean(exc)}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

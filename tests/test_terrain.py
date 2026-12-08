@@ -1,0 +1,104 @@
+import math
+import unittest
+
+from simple_power.terrain import advance, make_route
+
+
+class RouteTests(unittest.TestCase):
+    def test_kerber_uses_real_climbing_loop(self):
+        route = make_route("kerber", 1)
+        self.assertAlmostEqual(route.length, 6522.8, places=1)
+        base = route.at(0)
+        self.assertAlmostEqual(base.lat, 40.4172)
+        self.assertAlmostEqual(base.lon, -87.04159)
+        top = route.at(1632.6)
+        self.assertAlmostEqual(top.elevation, 206.4)
+        self.assertGreater(base.elevation + 50, top.elevation)
+        self.assertGreater(top.elevation - base.elevation, 45)
+        self.assertGreater(route.at(1500).grade, 0.05)
+        self.assertGreater(route.gain_between(0, route.length), 55)
+        self.assertLess(route.gain_between(0, route.length), 80)
+
+    def test_routes_join_and_gain_across_laps(self):
+        for kind in ("kerber", "rolling"):
+            route = make_route(kind, 12)
+            length = route.length
+            with self.subTest(kind=kind):
+                self.assertEqual(route.at(0), route.at(length))
+                self.assertAlmostEqual(route.at(length - 0.001).elevation,
+                                       route.at(0).elevation, places=3)
+                whole_gain = route.gain_between(0, length)
+                self.assertGreater(whole_gain, 0)
+                self.assertAlmostEqual(route.gain_between(0, length * 3), whole_gain * 3)
+                self.assertAlmostEqual(route.gain_between(length - 100, length + 200),
+                                       route.gain_between(length - 100, length)
+                                       + route.gain_between(0, 200))
+                self.assertEqual(route.gain_between(100, 100), 0)
+
+    def test_rolling_is_reproducible_and_varied(self):
+        a, b, c = (make_route("rolling", seed) for seed in (1, 1, 2))
+        self.assertEqual(a.at(500), b.at(500))
+        self.assertNotEqual(a.at(500), c.at(500))
+        grades = [a.at(d).grade for d in range(0, int(a.length), 40)]
+        self.assertGreater(max(grades), 0.015)
+        self.assertLess(min(grades), -0.015)
+        self.assertLess(max(map(abs, grades)), 0.12)
+
+
+    def test_rolling_geometry_contains_straights_and_turns(self):
+        for seed in (1, 2, 42):
+            route = make_route("rolling", seed)
+            samples = [route.at(d) for d in range(0, int(route.length), 25)]
+            bearings = [
+                math.atan2((b.lon - a.lon) * math.cos(math.radians(a.lat)),
+                           b.lat - a.lat)
+                for a, b in zip(samples, samples[1:])
+            ]
+            turns = [abs(math.remainder(b - a, math.tau))
+                     for a, b in zip(bearings, bearings[1:])]
+            # A circle has constant turn rate; a road has both straights and bends.
+            self.assertGreater(sum(t < 0.001 for t in turns), len(turns) / 3)
+            self.assertGreater(max(turns), 0.1)
+
+            # Independent haversine estimate confirms exported distance's scale.
+            samples = [route.at(d) for d in range(0, int(route.length), 5)] + [route.at(0)]
+            length = 0.0
+            for a, b in zip(samples, samples[1:]):
+                lat1, lat2 = math.radians(a.lat), math.radians(b.lat)
+                dlon = math.radians(b.lon - a.lon)
+                h = math.sin((lat2 - lat1) / 2)**2
+                h += math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2)**2
+                length += 2 * 6_371_000 * math.asin(math.sqrt(h))
+            self.assertAlmostEqual(length / route.length, 1.0, places=3)
+
+
+class PhysicsTests(unittest.TestCase):
+    def test_launch_and_coasting_from_rest(self):
+        self.assertEqual(advance(0, 0, 0, 85, 1), (0, 0))
+        self.assertEqual(advance(0, 0, 0.08, 85, 1), (0, 0))
+        speed, distance = advance(0, 200, 0, 85, 1)
+        self.assertGreater(speed, 0.5)
+        self.assertGreater(distance, 0.1)
+        speed, distance = advance(0, 0, -0.05, 85, 1)
+        self.assertGreater(speed, 0)
+        self.assertGreater(distance, 0)
+
+    def test_uphill_and_downhill(self):
+        flat, _ = advance(6, 200, 0, 85, 10)
+        up, _ = advance(6, 200, 0.05, 85, 10)
+        down, _ = advance(6, 200, -0.05, 85, 10)
+        self.assertLess(up, flat)
+        self.assertLess(flat, down)
+
+    def test_long_steps_stay_stable(self):
+        speed, distance = advance(0, 220, 0, 85, 120)
+        self.assertTrue(math.isfinite(distance))
+        self.assertGreater(speed, 8)
+        self.assertLess(speed, 12)
+        speed, distance = advance(5, 0, 0.05, 85, 100)
+        self.assertEqual(speed, 0)
+        self.assertLess(distance, 30)
+
+
+if __name__ == "__main__":
+    unittest.main()
