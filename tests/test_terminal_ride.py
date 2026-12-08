@@ -64,15 +64,21 @@ class TerminalRideTests(unittest.TestCase):
         self.assertIn("./#::\\.", image)
         self.assertIn(" __ ", image)
         for depth, prefix in (("rgb", "\x1b[38;2;"), ("256", "\x1b[38;5;")):
-            shaded = render(route, Ride(watts=250, cadence=90, hr=150), workout, "LIVE / ERG", True, 120, 40,
-                            depth, target=110, ftp=200)
+            shaded = render(route, Ride(elapsed=311, distance=1380, speed=3.1, watts=250, cadence=90, hr=150),
+                            workout, "LIVE / ERG", True, 120, 40, depth, target=110, ftp=200)
             self.assertIn(prefix, shaded)
             self.assertIn("PAUSED", shaded)
-        # Approaching an interval boundary projects a Zwift-style overhead arch.
+            self.assertIn("▀", shaded)
+            self.assertIn("╭", shaded)
+        # Approaching an interval boundary projects a Zwift-style overhead arch (both ASCII and HD).
         arch_frame = render(route, Ride(elapsed=290, distance=1120, speed=7.5, watts=125, cadence=88, hr=132),
                             workout, "DEMO / ERG", False, 110, 34, target=121, ftp=220)
         self.assertIn("WORK", arch_frame)
         self.assertIn("ON TARGET", arch_frame)
+        hd_arch = render(route, Ride(elapsed=290, distance=1120, speed=7.5, watts=125, cadence=88, hr=132),
+                         workout, "DEMO / ERG", False, 120, 36, "rgb", target=121, ftp=200)
+        self.assertIn("WORK 190W", hd_arch)
+        self.assertIn("ON TARGET", hd_arch)
         free = render(make_route("rolling", 7), Ride(distance=900, watts=220, speed=11.0), None, "LIVE / SIM", False, 100, 30)
         self.assertIn("FREE RIDE", free)
         self.assertLess(len(free.splitlines()), 30)

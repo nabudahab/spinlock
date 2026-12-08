@@ -1,6 +1,6 @@
 # Simple Power Terminal
 
-Ride Kerber Hill or a new rolling circuit from a behind-the-rider ASCII world. The perspective road bends with apex curbs, pitches with upcoming hills, and passes multi-tone trees, sunlit alpine peaks, clouds, lap banners and glowing workout interval arches. Framed Zwift-style HUD panels show illuminated power digits, ERG target compliance, heart rate, cadence, speed, grade and a live route minimap. Below, the gradient-coloured elevation profile and power-zone interval chart track your progress.
+Ride Kerber Hill or a new rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). The perspective road bends with apex curbs, passes multi-tone trees, sunlit alpine peaks, volumetric clouds, virtual pacer cyclists, lap banners and translucent glowing workout interval arches. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
 
 ![Kerber Hill climb in the terminal](docs/ride.png)
 
@@ -17,7 +17,7 @@ For a Bluetooth trainer, install the app in a virtual environment. Ubuntu's syst
     .venv/bin/python -m pip install -e .
     .venv/bin/simple-power
 
-The start screen lets you choose a trainer or demo, a course, and a workout. In a ride, **Space** pauses or resumes and **Q** finishes and saves. The view adapts to terminal size. An 80-column, 24-row terminal shows the road, profile and interval chart, and a larger window adds scenery and, from 96 columns, the route map. Every glyph is plain ASCII. Shading uses 24-bit colour when the terminal sets COLORTERM=truecolor and 256 colours otherwise. Set the environment variable NO_COLOR for monochrome.
+The start screen lets you choose a trainer or demo, a course, and a workout. In a ride, **Space** pauses or resumes and **Q** finishes and saves. The view adapts to terminal size. An 80-column, 24-row terminal shows the 3D road, profile and interval chart, and a larger window adds virtual pacer tags and, from 96 columns, the sub-pixel route minimap. Colour terminals use 24-bit half-block pixel graphics when `COLORTERM=truecolor` is set (and 256-colour shading otherwise); set `NO_COLOR=1` for pure plain-ASCII monochrome.
 
 The Python edition uses Bleak's native Bluetooth backend on each OS. On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use a modern terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\simple-power`. Ubuntu is the tested platform. The original Odin/Raylib Windows build and its bundled libraries are available on the local `main` branch.
 
