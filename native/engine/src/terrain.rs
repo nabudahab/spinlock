@@ -1,0 +1,218 @@
+//! Courses: the bundled tracks, the seeded rolling circuit and the speed model (`terrain.py`).
+
+use std::path::Path;
+
+use crate::pymath::{bisect_right, divmod_py, fmax, radians};
+use crate::pyrandom::PyRandom;
+use crate::gzip::read_table;
+use crate::scenery::{load_scenery, wrap, Scenery};
+
+pub const COURSES: &[(&str, &str)] = &[
+    ("kerber", "Kerber Hill (West Lafayette)"),
+    ("rolling", "Random rolling roads"),
+    ("nicotine", "Nicotine"),
+    ("urban-sprawl", "Urban Sprawl"),
+    ("sugar-crash", "Sugar Crash"),
+    ("excommunicated", "Excommunicated"),
+    ("advanced", "Advanced"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub lat: f64,
+    pub lon: f64,
+    pub elevation: f64,
+    pub grade: f64,
+}
+
+/// A continuous repeating course with piecewise-linear elevation and geometry.
+pub struct Route {
+    pub name: String,
+    pub scenery: Option<Scenery>,
+    pub points: Vec<[f64; 4]>,
+    distances: Vec<f64>,
+    pub length: f64,
+    ascent: Vec<f64>,
+}
+
+impl Route {
+    pub fn new(name: &str, points: Vec<[f64; 4]>) -> Result<Route, String> {
+        if points.len() < 2 {
+            return Err("a route needs at least two points".into());
+        }
+        let distances: Vec<f64> = points.iter().map(|p| p[0]).collect();
+        let length = *distances.last().unwrap();
+        if !(length > 0.0) {
+            return Err("a route needs a positive length".into());
+        }
+        let mut ascent = vec![0.0];
+        for w in points.windows(2) {
+            let last = *ascent.last().unwrap();
+            ascent.push(last + fmax(0.0, w[1][3] - w[0][3]));
+        }
+        Ok(Route { name: name.to_string(), scenery: None, points, distances, length, ascent })
+    }
+
+    /// The segment holding `distance` (clamped to the last one), its length and the fraction along it.
+    fn segment(&self, distance: f64) -> (usize, f64, f64) {
+        let index = bisect_right(&self.distances, distance).saturating_sub(1).min(self.points.len() - 2);
+        let d0 = self.distances[index];
+        let span = self.distances[index + 1] - d0;
+        (index, span, if span != 0.0 { (distance - d0) / span } else { 0.0 })
+    }
+
+    pub fn at(&self, distance: f64) -> Position {
+        let (i, span, f) = self.segment(wrap(distance, self.length));
+        let (a, b) = (&self.points[i], &self.points[i + 1]);
+        let (e0, e1) = (a[3], b[3]);
+        Position {
+            lat: a[1] + (b[1] - a[1]) * f,
+            lon: a[2] + (b[2] - a[2]) * f,
+            elevation: e0 + (e1 - e0) * f,
+            grade: if span != 0.0 { (e1 - e0) / span } else { 0.0 },
+        }
+    }
+
+    fn ascent_at(&self, distance: f64) -> f64 {
+        let (mut laps, mut offset) = divmod_py(distance, self.length);
+        if offset >= self.length {
+            laps += 1.0;
+            offset = 0.0;
+        }
+        let (i, _, f) = self.segment(offset);
+        let rise = self.points[i + 1][3] - self.points[i][3];
+        laps * self.ascent[self.ascent.len() - 1] + self.ascent[i] + if rise > 0.0 { rise * f } else { 0.0 }
+    }
+
+    pub fn gain_between(&self, start: f64, end: f64) -> f64 {
+        if end <= start {
+            return 0.0;
+        }
+        self.ascent_at(end) - self.ascent_at(start)
+    }
+}
+
+/// `terrain.make_route`: a bundled course with its scenery, or the seeded rolling circuit.
+pub fn make_route(data: &Path, kind: &str, seed: i64) -> Result<Route, String> {
+    if kind != "rolling" {
+        let name = COURSES.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n).ok_or(format!("Unknown route: {kind}"))?;
+        let text = read_table(data, kind)?;
+        let mut points = Vec::new();
+        for line in text.lines().skip(1) {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let mut p = [0.0; 4];
+            for (i, field) in line.split(',').take(4).enumerate() {
+                p[i] = field.trim().parse::<f64>().map_err(|e| format!("{kind}.csv: {e}"))?;
+            }
+            points.push(p);
+        }
+        let mut route = Route::new(name, points)?;
+        route.scenery = Some(load_scenery(data, kind, route.length)?);
+        return Ok(route);
+    }
+    rolling(seed)
+}
+
+fn lerp2(a: (f64, f64), b: (f64, f64), f: f64) -> (f64, f64) {
+    (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+}
+
+fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
+    crate::pymath_hypot::hypot(a.0 - b.0, a.1 - b.1)
+}
+
+/// The generated countryside circuit, from Python's Mersenne Twister so a seed rides the same.
+pub fn rolling(seed: i64) -> Result<Route, String> {
+    let mut rng = PyRandom::new(seed);
+    let (center_lat, center_lon) = (40.38, -87.03);
+    let radius = rng.uniform(1400.0, 2200.0);
+    let aspect = rng.uniform(0.75, 1.2);
+    let count = rng.randint(7, 11) as usize;
+    let rotation = rng.uniform(0.0, std::f64::consts::TAU);
+    let mut vertices = Vec::with_capacity(count);
+    for i in 0..count {
+        let angle = rotation + std::f64::consts::TAU * (i as f64 + rng.uniform(-0.25, 0.25)) / count as f64;
+        let r = radius * rng.uniform(0.75, 1.25);
+        vertices.push((r * angle.cos(), aspect * r * angle.sin()));
+    }
+    let mut corners = Vec::with_capacity(count);
+    for (i, &vertex) in vertices.iter().enumerate() {
+        let trim = rng.uniform(0.12, 0.30);
+        let prev = vertices[(i + count - 1) % count];
+        let entry = lerp2(vertex, prev, trim);
+        let exit = lerp2(vertex, vertices[(i + 1) % count], trim);
+        corners.push((entry, vertex, exit));
+    }
+    let mut trace = Vec::new();
+    for (i, &(entry, vertex, exit)) in corners.iter().enumerate() {
+        let steps = ((dist(entry, vertex) + dist(vertex, exit)) / 30.0).ceil() as usize;
+        for j in 0..steps {
+            let f = j as f64 / steps as f64;
+            trace.push(lerp2(lerp2(entry, vertex, f), lerp2(vertex, exit, f), f));
+        }
+        let next_entry = corners[(i + 1) % count].0;
+        let steps = (dist(exit, next_entry) / 40.0).ceil() as usize;
+        for j in 0..steps {
+            trace.push(lerp2(exit, next_entry, j as f64 / steps as f64));
+        }
+    }
+    trace.push(trace[0]);
+    let coords: Vec<(f64, f64)> = trace
+        .iter()
+        .map(|&(x, y)| (center_lat + y / 111_195.0, center_lon + x / (111_195.0 * radians(center_lat).cos())))
+        .collect();
+    let mut distances = vec![0.0];
+    for w in coords.windows(2) {
+        let ((lat_a, lon_a), (lat_b, lon_b)) = (w[0], w[1]);
+        let dy = (lat_b - lat_a) * 111_195.0;
+        let dx = (lon_b - lon_a) * 111_195.0 * radians((lat_a + lat_b) / 2.0).cos();
+        let last = *distances.last().unwrap();
+        distances.push(last + crate::pymath_hypot::hypot(dx, dy));
+    }
+    let length = *distances.last().unwrap();
+    let mut hills = Vec::new();
+    for n in [2.0f64, 3.0, 5.0, 8.0] {
+        let a = rng.uniform(5.0, 20.0) / n.sqrt();
+        let p = rng.uniform(0.0, std::f64::consts::TAU);
+        hills.push((n, a, p));
+    }
+    let weights: Vec<f64> = hills.iter().map(|&(n, a, _)| n * a).collect();
+    let total = crate::pymath::py_fsum_builtin(&weights);
+    let scale = (1.0f64).min(0.09 * length / (std::f64::consts::TAU * total));
+    let mut points = Vec::with_capacity(coords.len());
+    for (&distance, &(lat, lon)) in distances[..distances.len() - 1].iter().zip(&coords[..coords.len() - 1]) {
+        let t = std::f64::consts::TAU * distance / length;
+        let terms: Vec<f64> = hills.iter().map(|&(n, a, p)| a * (n * t + p).cos()).collect();
+        let elevation = 180.0 + scale * crate::pymath::py_fsum_builtin(&terms);
+        points.push([distance, lat, lon, elevation]);
+    }
+    let first = points[0];
+    points.push([length, first[1], first[2], first[3]]);
+    Route::new(&format!("Rolling countryside (seed {seed})"), points)
+}
+
+/// Integrate forward speed / distance; mass is rider + bike, grade a fraction (`terrain.advance`).
+pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64) -> (f64, f64) {
+    let mut speed = fmax(0.0, speed_mps);
+    if dt <= 0.0 {
+        return (speed, 0.0);
+    }
+    let angle = grade.atan();
+    let resistance = mass_kg * 9.80665 * (angle.sin() + 0.004 * angle.cos());
+    let drag = 0.5 * 1.225 * 0.32;
+    let power = fmax(0.0, power_w) * 0.97;
+    let steps = (dt / 0.1).ceil();
+    let step = dt / steps;
+    let mut distance = 0.0;
+    for _ in 0..steps as i64 {
+        let acceleration = (power / fmax(speed, 1.5) - resistance - drag * speed * speed) / mass_kg;
+        let next_speed = fmax(0.0, speed + acceleration * step);
+        let moving_time = if acceleration < 0.0 { step.min(-speed / acceleration) } else { step };
+        distance += (speed + next_speed) * 0.5 * moving_time;
+        speed = next_speed;
+    }
+    (speed, distance)
+}
