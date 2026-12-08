@@ -10,9 +10,22 @@ import ble "simpleble"
 CYCLING_POWER_SERVICE :: ble.UUID{
 	value = "00001818-0000-1000-8000-00805f9b34fb\x00"
 }
+
 FTMS_SERVICE :: ble.UUID{
 	value = "00001826-0000-1000-8000-00805f9b34fb\x00"
 }
+
+INDOOR_BIKE_CHARACTERISTIC :: ble.UUID{
+	value="00002ad2-0000-1000-8000-00805f9b34fb\x00"
+}
+
+ServiceKind :: enum {
+	NONE,
+	CYCLING_POWER_SERVICE,
+	FTMS_SERVICE,
+}
+
+
 
 scan_for_ble_devices :: proc(state: ^State) {
 
@@ -57,17 +70,19 @@ scan_for_ble_devices :: proc(state: ^State) {
       found_relevant_service := false
       services_count := ble.peripheral_services_count(device_handle);
 
-      look_for_services: for i in 0..<services_count {
+      for i in 0..<services_count {
       	service : ble.Service
         if ble.peripheral_services_get(device_handle, i, &service) == .SUCCESS {
+
          	switch service.uuid.value {
-        		case FTMS_SERVICE.value:
-          		fmt.println("Found FTMS service")
-	           	found_relevant_service = true;
-							break look_for_services
-            case:
-            	fmt.println("Found unknown service")
+        		case FTMS_SERVICE.value: 					found_relevant_service = true;
+        		case CYCLING_POWER_SERVICE.value: found_relevant_service = true;
    	      }
+
+          if found_relevant_service {
+          	break
+          }
+
         }
       }
 

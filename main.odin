@@ -94,8 +94,15 @@ State :: struct {
 	path_bounding_box: rl.Rectangle,
 }
 
+DeviceService :: enum {
+	NONE,
+	CYCLING_POWER_SERVICE,
+	FTMS_SERVICE,
+}
+
 DeviceView :: struct {
 	name: cstring,
+	service: DeviceService,
 	mac_address: cstring,
 	handle: ble.Peripheral,
 }
