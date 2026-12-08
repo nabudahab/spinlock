@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 
+from . import TAGLINE
 from .bluetooth import Trainer, TrainerError, scan_devices
 from .ride import DemoSensors, GpxLog, Ride
 from .screen import Terminal, clean, clock
@@ -16,7 +17,7 @@ from .workouts import MAX_WATTS, load_workout
 
 
 def options():
-    p = argparse.ArgumentParser(prog="spinlock", description="Spinlock: a terminal cycling world for indoor smart trainers.")
+    p = argparse.ArgumentParser(prog="spinlock", description=f"Spinlock: {TAGLINE}")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="ride with simulated trainer and HR data")
     mode.add_argument("--trainer", metavar="NAME_OR_ADDRESS", help="connect to this FTMS smart trainer")
@@ -42,6 +43,7 @@ def garage(args):
   {d}|{r}     {o}__o{r}       {o}SPINLOCK{r}       {d}//{r}  {c}TERMINAL WORLD{r}  {d}|{r}
   {d}|{r}   {o}_ \\<_{r}       {d}=================================={r} {d}|{r}
   {d}|{r}  {o}(_)/(_){r}      {d}Indiana Roads | ERG | JOIN FIT{r}     {d}|{r}
+  {d}|{r}  {TAGLINE:<46}  {d}|{r}
   {d}'--------------------------------------------------'{r}
 
     {o}[1]{r}  Pair a Bluetooth trainer

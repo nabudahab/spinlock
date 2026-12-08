@@ -1,4 +1,6 @@
-# Spinlock
+# <img src="assets/icon.png" width="64" height="64" alt="" /> Spinlock
+
+*a busy-waiting implementation for human beings*
 
 Ride six Indiana courses or a seeded rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). Indiana courses follow local fields, woods, towns and river crossings in pixel art. Virtual pacers, lap banners and workout interval arches share the road. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
 
@@ -23,7 +25,16 @@ The Python edition uses Bleak's native Bluetooth backend on each OS (BlueZ on Li
 
 ## Connect and ride
 
-Wake the trainer and strap first. On Ubuntu the Bluetooth adapter must be powered and BlueZ running. Close any app holding control of the trainer. After activating the virtual environment with `source .venv/bin/activate`, you can also launch directly.
+Spinlock connects directly to Bluetooth Low Energy (BLE) smart trainers that expose the Fitness Machine Service (FTMS), over the Generic Attribute Profile (GATT), using the operating system's Bluetooth backend via Bleak. FTMS specifies which GATT characteristics carry trainer telemetry and control; the standard Heart Rate Service supplies heart-rate measurements. No ANT+ dongle or intermediary training app is required.
+
+### Pair a trainer
+
+1. Wake the trainer by pedaling and put on your heart-rate strap if you have one. Turn on Bluetooth (and make sure BlueZ is running on Ubuntu).
+2. Close other apps that may already control the trainer.
+3. Launch `spinlock` and choose **Pair a Bluetooth trainer**, then select a course and workout.
+4. Enter the number beside your trainer at the `Trainer number >` prompt, then enter the number beside your HR monitor at `HR strap number [Enter for trainer HR] >`. Press Enter to use the trainer's heart-rate data instead, if available.
+
+After activating the virtual environment with `source .venv/bin/activate`, you can also scan and connect directly from the command line.
 
     spinlock --scan
     spinlock --trainer "Trainer name" --hr "Strap name" --route kerber
@@ -53,9 +64,21 @@ Choose a course in the start screen or pass its key to `--route`. Distances and 
 
 For a generated countryside circuit, choose `rolling` and optionally supply a seed. Every course supports continuous laps. [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
 
-## JOIN workouts
+## Workouts
 
-In JOIN, download a cycling workout as a **FIT file**. If you already have a **ZWO file**, the same command accepts it. Set your FTP to the value used in JOIN when riding percentage-based targets. [JOIN's file export instructions](https://help.join.cc/hc/en-150/articles/24484847420177-Exporting-to-non-listed-Devices-Apps)
+Spinlock offers three ways to ride:
+
+- **Free ride:** choose a course and ride without a prescribed workout.
+- **Built-in intervals:** select `i` in the start screen or pass `--workout intervals`.
+- **Custom structured workouts:** import a cycling workout as a `.fit` or `.zwo` file. Create or schedule the workout in an external training app; Spinlock does not currently include a workout editor.
+
+### Import a workout from JOIN
+
+1. Choose your planned cycling workout in JOIN and export it as a **FIT workout file**. See [JOIN's file export instructions](https://help.join.cc/hc/en-150/articles/24484847420177-Exporting-to-non-listed-Devices-Apps).
+2. Launch Spinlock, choose the Bluetooth trainer mode and a course, then enter the full path to the downloaded file at the workout prompt.
+3. Enter the same functional threshold power (FTP) in watts that you use in JOIN, so percentage-based power targets match your training plan. Select your trainer and optional heart-rate strap when the scan results appear.
+
+No JOIN account connection or cloud sync is required: Spinlock reads the downloaded file locally. You can also import a ZWO workout created in another workout editor, or skip the menu with the following commands:
 
     spinlock --trainer "Trainer name" --hr "Strap name" --workout ~/Downloads/workout.fit --ftp 230
     spinlock --demo --workout ~/Downloads/workout.zwo --ftp 230
