@@ -59,7 +59,23 @@ class TerminalRideTests(unittest.TestCase):
                 self.assertIn("pause", image)
         self.assertIn("PROFILE", image)
         self.assertIn("110 W", image)
-        self.assertIn("(_)/(_)", image)
+        self.assertIn("POWER", image)
+        self.assertIn("GRADE", image)
+        self.assertIn("./#::\\.", image)
+        self.assertIn(" __ ", image)
+        for depth, prefix in (("rgb", "\x1b[38;2;"), ("256", "\x1b[38;5;")):
+            shaded = render(route, Ride(watts=250, cadence=90, hr=150), workout, "LIVE / ERG", True, 120, 40,
+                            depth, target=110, ftp=200)
+            self.assertIn(prefix, shaded)
+            self.assertIn("PAUSED", shaded)
+        # Approaching an interval boundary projects a Zwift-style overhead arch.
+        arch_frame = render(route, Ride(elapsed=290, distance=1120, speed=7.5, watts=125, cadence=88, hr=132),
+                            workout, "DEMO / ERG", False, 110, 34, target=121, ftp=220)
+        self.assertIn("WORK", arch_frame)
+        self.assertIn("ON TARGET", arch_frame)
+        free = render(make_route("rolling", 7), Ride(distance=900, watts=220, speed=11.0), None, "LIVE / SIM", False, 100, 30)
+        self.assertIn("FREE RIDE", free)
+        self.assertLess(len(free.splitlines()), 30)
 
     def test_imported_zwo_runs_to_last_interval(self):
         with tempfile.TemporaryDirectory() as tmp:

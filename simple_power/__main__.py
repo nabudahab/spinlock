@@ -34,14 +34,19 @@ def options():
 
 
 def garage(args):
-    print(r"""
-      __o       SIMPLE POWER
-    _ \<_       =============================
-   (_)/(_)      I N D O O R   C Y C L I N G
+    import os
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+    o, c, d, r = ("\x1b[38;5;208m", "\x1b[38;5;81m", "\x1b[38;5;246m", "\x1b[0m") if color else ("", "", "", "")
+    print(f"""
+  {d}.--------------------------------------------------.{r}
+  {d}|{r}     {o}__o{r}       {o}SIMPLE POWER{r}   {d}//{r}  {c}TERMINAL WORLD{r}  {d}|{r}
+  {d}|{r}   {o}_ \\<_{r}       {d}=================================={r} {d}|{r}
+  {d}|{r}  {o}(_)/(_){r}      {d}Kerber Hill  |  ERG  |  JOIN FIT{r}   {d}|{r}
+  {d}'--------------------------------------------------'{r}
 
-    [1]  Pair a Bluetooth trainer
-    [2]  Ride a simulated demo
-    [q]  Exit
+    {o}[1]{r}  Pair a Bluetooth trainer
+    {o}[2]{r}  Ride a simulated demo
+    {d}[q]{r}  Exit
 """)
     choice = input("Start [1/2/q] > ").strip().lower()
     if choice in ("q", ""):
@@ -191,7 +196,7 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen):
             draw(mode, target)
             # Wake precisely on the next interval boundary for sub-second imports.
             until_boundary = min(end - ride.elapsed, step.remaining if step else math.inf)
-            delay = min(0.25, until_boundary)
+            delay = min(0.25 if args.fast else 0.1, until_boundary)
             await asyncio.sleep(0 if args.fast else delay)
             now = get_time()
             dt = delay if args.fast else min(now - previous_tick, until_boundary)
@@ -251,7 +256,7 @@ async def run(args):
             name = route.name + (f" / {workout.name}" if workout else "")
             log = stack.enter_context(GpxLog(path, name, args.demo, start))
             print(f"{clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}", flush=True)
-            screen = stack.enter_context(Terminal(enabled=not args.fast))
+            screen = stack.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
             await ride_loop(args, route, workout, trainer, log, ride, screen)
     finally:
         if log and log.count:
