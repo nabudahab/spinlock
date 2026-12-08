@@ -24,6 +24,7 @@ native/
   python/spinlock_native/   ctypes loader with a drop-in render(); install() patches spinlock.screen
   tools/parity.py    Python vs Rust: painters, trees, colours, rolling routes, worlds, whole screens
   tools/bench.py     Python vs Rust frame times over the same frames
+  release/           one-file executables for friends: build.py, launcher.py, README.md
   engine/examples/worst.rs  finds unusually slow frames (cache rebuilds) in bench order
 ```
 
@@ -92,6 +93,23 @@ tool exits 1 on any difference. `--dump DIR` saves mismatching frames from both 
 
 Run the tool again whenever `sprites.py`, `world.py` or `screen.py` change. If a check reports a
 painter missing from the engine, port that painter to `engine/src/sprites.rs`.
+
+## Release
+
+`release/build.py` makes a one-file executable for the computer it runs on: the Python app, the
+course data and the engine library in a single program that needs neither Python nor Rust.
+`release/launcher.py` is its entry point; it uses the engine, or the Python renderer if the library
+won't load. `spinlock --engine-version` tells which.
+
+```sh
+python -m pip install pyinstaller .        # from the repository root
+python native/release/build.py             # -> build/release/spinlock-<version>-<os>-<arch>.tar.gz/.zip
+```
+
+PyInstaller does not cross-compile, so `.github/workflows/release.yml` builds on GitHub's Windows,
+macOS (Apple silicon and Intel) and Linux (x86_64 and arm64) machines and smoke-tests each build.
+Pushing a tag such as `v0.1.0` publishes the five archives as a GitHub release, with
+`release/README.md` (which is also inside every archive) as the notes.
 
 ## How it stays identical
 

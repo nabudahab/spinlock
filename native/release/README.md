@@ -1,0 +1,53 @@
+# Spinlock
+
+A terminal cycling world for Bluetooth smart trainers: ride Indiana courses or a rolling circuit
+in a 3D view drawn in your terminal, with ERG workouts, heart rate and GPX export. The download is
+one program with everything inside. You don't need Python or Rust.
+
+## Which file
+
+| Computer | Download |
+|---|---|
+| Windows 10 or 11 | `spinlock-…-windows-x86_64.zip` |
+| Mac with Apple silicon (M1 and later) | `spinlock-…-macos-arm64.tar.gz` |
+| Mac with an Intel processor | `spinlock-…-macos-x86_64.tar.gz` |
+| Linux PC | `spinlock-…-linux-x86_64.tar.gz` |
+| Raspberry Pi or other 64-bit ARM Linux | `spinlock-…-linux-arm64.tar.gz` |
+
+## Start
+
+**Windows.** Unzip the file, then double-click `spinlock.exe`, or run it from Windows Terminal for
+the best colours. Windows may say "Windows protected your PC" because the program isn't signed:
+click **More info**, then **Run anyway**.
+
+**macOS.** Double-click the download to unpack it, open Terminal, and run:
+
+    cd ~/Downloads/spinlock-*-macos-*
+    xattr -d com.apple.quarantine spinlock    # the program isn't signed by Apple
+    ./spinlock
+
+Allow Bluetooth access for Terminal when macOS asks (System Settings, Privacy & Security, Bluetooth).
+
+**Linux.** Unpack it and run it from a terminal. Bluetooth needs BlueZ, which most desktops have:
+
+    tar xzf spinlock-*-linux-*.tar.gz
+    ./spinlock-*/spinlock
+
+Started without options, Spinlock shows a start screen: pick your trainer (or the demo), a course
+and a workout. It takes a moment to start while it unpacks itself.
+
+## Ride
+
+In a ride, **Space** pauses and resumes, and **Q** finishes and saves your ride as a GPX file in an
+`exports` folder inside the folder you started it from. A bigger terminal window shows more, such as
+pacer names and, from 96 columns wide, a route map.
+
+You can also start directly:
+
+    spinlock --demo --route kerber --workout intervals     # try it without a trainer
+    spinlock --scan                                        # list nearby Bluetooth devices
+    spinlock --trainer "Trainer name" --hr "Strap name" --route nicotine
+    spinlock --trainer "Trainer name" --workout intervals --ftp 230
+
+Wake the trainer and heart-rate strap first, and close any other app connected to the trainer.
+`spinlock --help` lists every option. More at https://github.com/nabudahab/spinlock.
