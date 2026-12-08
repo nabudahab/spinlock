@@ -8,12 +8,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from xml.etree import ElementTree as ET
 
-from simple_power.__main__ import RideControl, main, preflight, ride_loop
-from simple_power.bluetooth import TrainerError
-from simple_power.ride import GpxLog, Ride
-from simple_power.screen import render
-from simple_power.terrain import make_route
-from simple_power.workouts import Step, Workout, load_workout
+from spinlock.__main__ import RideControl, main, preflight, ride_loop
+from spinlock.bluetooth import TrainerError
+from spinlock.ride import GpxLog, Ride
+from spinlock.screen import render
+from spinlock.terrain import make_route
+from spinlock.workouts import Step, Workout, load_workout
 
 NS = {"g": "http://www.topografix.com/GPX/1/1",
       "hr": "http://www.garmin.com/xmlschemas/TrackPointExtension/v1"}

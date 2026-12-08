@@ -3,17 +3,17 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "simple-power-terminal"
+name = "spinlock"
 version = "0.1.0"
-description = "An ASCII cycling computer for Bluetooth trainers and virtual roads"
+description = "A terminal cycling world for Bluetooth smart trainers, ERG workouts and virtual roads"
 requires-python = ">=3.10"
 dependencies = ["bleak>=3,<4", "garmin-fit-sdk>=21.200.0,<22"]
 
 [project.scripts]
-simple-power = "simple_power.__main__:main"
+spinlock = "spinlock.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["simple_power*"]
+include = ["spinlock*"]
 
 [tool.setuptools.package-data]
-simple_power = ["data/*"]
+spinlock = ["data/*"]

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from simple_power import bluetooth as bt
+from spinlock import bluetooth as bt
 
 
 class MockClient:
@@ -219,7 +219,7 @@ class LiveWorkoutFlow(unittest.IsolatedAsyncioTestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from xml.etree import ElementTree as ET
-        from simple_power.__main__ import options, run
+        from spinlock.__main__ import options, run
 
         class SensorClient(MockClient):
             async def start_notify(self, uuid, callback):

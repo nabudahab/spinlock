@@ -61,7 +61,7 @@ class GpxLog:
         try:
             self.file.write((
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1" creator="Simple Power Terminal" '
+                '<gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1" creator="Spinlock" '
                 'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">\n'
                 f'<metadata><time>{utc_stamp(self.start)}</time></metadata>\n'
                 f'<trk><name>{escape(self.name)}</name><type>cycling</type><trkseg>\n'

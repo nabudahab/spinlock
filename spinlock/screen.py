@@ -1110,7 +1110,7 @@ def _render_ascii_fallback(route, ride, workout, mode, paused, w, height, target
         left = clean(left)[:max(0, w - len(right) - 1)]
         c.put(0, y, left.ljust(w - len(right)) + right)
 
-    title = f" SIMPLE POWER  |  {state}  |  {route.name}  |  LAP {lap}" + (f"  |  {workout.name}" if workout else "")
+    title = f" SPINLOCK  |  {state}  |  {route.name}  |  LAP {lap}" + (f"  |  {workout.name}" if workout else "")
     bar(0, title, f" {timer} ")
 
     # Simple perspective ASCII road + horizon + rider
@@ -1213,7 +1213,7 @@ def render(route, ride, workout, mode, paused, width, height, color=False, targe
 
     if height < 17 or w < 57:
         rows = [
-            (f"SIMPLE POWER  {state}"[:max(0, w - len(timer) - 1)].ljust(w - len(timer)) + timer, ORANGE),
+            (f"SPINLOCK  {state}"[:max(0, w - len(timer) - 1)].ljust(w - len(timer)) + timer, ORANGE),
             (f"{route.name}  /  LAP {lap}", INK),
             (f"{val(ride.watts)} W   {val(ride.cadence)} rpm   {val(ride.hr)} bpm", zone),
             (f"{ride.speed * 3.6:.1f} km/h   {ride.distance / 1000:.2f} km", INK),
@@ -1243,13 +1243,13 @@ def render(route, ride, workout, mode, paused, width, height, color=False, targe
 
     # Top header bar (tighter separators on 80-col terminals; drop workout suffix if it wouldn't fit cleanly).
     sep = "  │  " if w >= 92 else " │ "
-    title = f" ▸ SIMPLE POWER{sep}{state}{sep}{clean(route.name)}{sep}LAP {lap}"
+    title = f" ▸ SPINLOCK{sep}{state}{sep}{clean(route.name)}{sep}LAP {lap}"
     if workout:
         extra = f"{sep}{clean(workout.name)}"
         if len(title) + len(extra) + len(timer) + 3 <= w:
             title += extra
     bar(0, title, f" {timer} ", INK, (15, 20, 32))
-    c.put(1, 0, "▸ SIMPLE POWER", ORANGE)
+    c.put(1, 0, "▸ SPINLOCK", ORANGE)
     c.put(w - len(timer) - 1, 0, timer, GOLD if paused else (255, 255, 255))
 
     # Full 2x-resolution true-color pixel world + glassmorphic Zwift HUD.

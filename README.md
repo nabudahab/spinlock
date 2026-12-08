@@ -1,6 +1,6 @@
-# Simple Power Terminal
+# Spinlock
 
-Ride Kerber Hill or a new rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). The perspective road bends with apex curbs, passes multi-tone trees, sunlit alpine peaks, volumetric clouds, virtual pacer cyclists, lap banners and translucent glowing workout interval arches. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
+Ride Kerber Hill or a new rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). The perspective road bends with apex curbs, passes multi-tone trees, sunlit alpine peaks, volumetric clouds, virtual pacer cyclists, lap banners and translucent glowing workout interval arches. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
 
 ![Kerber Hill climb in the terminal](docs/ride.png)
 
@@ -8,27 +8,27 @@ Ride Kerber Hill or a new rolling circuit from a behind-the-rider 3D terminal wo
 
 From this checkout, you can try the simulator immediately with Python 3.10 or newer.
 
-    python3 -m simple_power --demo --route kerber --workout intervals
+    python3 -m spinlock --demo --route kerber --workout intervals
 
 For a Bluetooth trainer, install the app in a virtual environment. Ubuntu's system packages are available with the first command if needed.
 
     sudo apt install python3-venv bluez
     python3 -m venv .venv
     .venv/bin/python -m pip install -e .
-    .venv/bin/simple-power
+    .venv/bin/spinlock
 
 The start screen lets you choose a trainer or demo, a course, and a workout. In a ride, **Space** pauses or resumes and **Q** finishes and saves. The view adapts to terminal size. An 80-column, 24-row terminal shows the 3D road, profile and interval chart, and a larger window adds virtual pacer tags and, from 96 columns, the sub-pixel route minimap. Colour terminals use 24-bit half-block pixel graphics when `COLORTERM=truecolor` is set (and 256-colour shading otherwise); set `NO_COLOR=1` for pure plain-ASCII monochrome.
 
-The Python edition uses Bleak's native Bluetooth backend on each OS. On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use a modern terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\simple-power`. Ubuntu is the tested platform. The original Odin/Raylib Windows build and its bundled libraries are available on the local `main` branch.
+The Python edition uses Bleak's native Bluetooth backend on each OS. On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use a modern terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\spinlock`. Ubuntu is the tested platform. Tanner Kalisher's original Odin/Raylib Windows build and its bundled libraries remain on the `main` branch.
 
 ## Connect and ride
 
 Wake the trainer and strap first. On Ubuntu the Bluetooth adapter must be powered and BlueZ running. Close any app holding control of the trainer. After activating the virtual environment with `source .venv/bin/activate`, you can also launch directly.
 
-    simple-power --scan
-    simple-power --trainer "Trainer name" --hr "Strap name" --route kerber
-    simple-power --trainer "Trainer name" --route rolling --seed 425 --mass 83
-    simple-power --trainer "Trainer name" --workout intervals --ftp 230
+    spinlock --scan
+    spinlock --trainer "Trainer name" --hr "Strap name" --route kerber
+    spinlock --trainer "Trainer name" --route rolling --seed 425 --mass 83
+    spinlock --trainer "Trainer name" --workout intervals --ftp 230
 
 Use the exact advertised name or the address shown by the scan. Supply your combined rider and bike mass in kilograms for the speed model. Every new rolling ride draws a fresh seed. The route title includes the seed for riding it again.
 
@@ -46,8 +46,8 @@ Seeded countryside routes combine straight farm-road stretches, bends and rollin
 
 In JOIN, download a cycling workout as a **FIT file**. If you already have a **ZWO file**, the same command accepts it. Set your FTP to the value used in JOIN when riding percentage-based targets. [JOIN's file export instructions](https://help.join.cc/hc/en-150/articles/24484847420177-Exporting-to-non-listed-Devices-Apps)
 
-    simple-power --trainer "Trainer name" --hr "Strap name" --workout ~/Downloads/workout.fit --ftp 230
-    simple-power --demo --workout ~/Downloads/workout.zwo --ftp 230
+    spinlock --trainer "Trainer name" --hr "Strap name" --workout ~/Downloads/workout.fit --ftp 230
+    spinlock --demo --workout ~/Downloads/workout.zwo --ftp 230
 
 Time-based FIT workouts support repeated blocks, open riding, power targets in watts or percent FTP and guided heart-rate targets. For a power range the ERG target is its midpoint. An HR block shows its prescribed bpm range, percent of maximum HR or zone while you pace yourself. ZWO supports warmups, ramps, cooldowns, steady efforts, repeated intervals and free riding. A free block marked FlatRoad uses zero trainer grade. Unsupported steps such as distance- or lap-button-ended intervals produce an error before riding.
 
@@ -62,6 +62,6 @@ For a real trainer session, use Strava's file upload. Check the activity classif
 ## Verify locally
 
     .venv/bin/python -m unittest discover -s tests -v
-    .venv/bin/simple-power --demo --route rolling --seed 425 --duration 120 --fast
+    .venv/bin/spinlock --demo --route rolling --seed 425 --duration 120 --fast
 
 Protocol tests use a mock FTMS trainer and HR strap. FIT tests decode binary workout files encoded with Garmin's SDK.

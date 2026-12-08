@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from simple_power.terrain import advance, make_route
+from spinlock.terrain import advance, make_route
 
 
 class RouteTests(unittest.TestCase):

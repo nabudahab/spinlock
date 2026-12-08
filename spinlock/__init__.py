@@ -1,0 +1,1 @@
+"""Spinlock terminal cycling world."""

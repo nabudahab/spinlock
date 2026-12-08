@@ -16,7 +16,7 @@ from .workouts import load_workout
 
 
 def options():
-    p = argparse.ArgumentParser(prog="simple-power", description="An ASCII cycling computer for indoor rides.")
+    p = argparse.ArgumentParser(prog="spinlock", description="Spinlock: a terminal cycling world for indoor smart trainers.")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="ride with simulated trainer and HR data")
     mode.add_argument("--trainer", metavar="NAME_OR_ADDRESS", help="connect to this FTMS smart trainer")
@@ -39,7 +39,7 @@ def garage(args):
     o, c, d, r = ("\x1b[38;5;208m", "\x1b[38;5;81m", "\x1b[38;5;246m", "\x1b[0m") if color else ("", "", "", "")
     print(f"""
   {d}.--------------------------------------------------.{r}
-  {d}|{r}     {o}__o{r}       {o}SIMPLE POWER{r}   {d}//{r}  {c}TERMINAL WORLD{r}  {d}|{r}
+  {d}|{r}     {o}__o{r}       {o}SPINLOCK{r}       {d}//{r}  {c}TERMINAL WORLD{r}  {d}|{r}
   {d}|{r}   {o}_ \\<_{r}       {d}=================================={r} {d}|{r}
   {d}|{r}  {o}(_)/(_){r}      {d}Kerber Hill  |  ERG  |  JOIN FIT{r}   {d}|{r}
   {d}'--------------------------------------------------'{r}
@@ -277,7 +277,7 @@ def main(argv=None):
                 return 0
         asyncio.run(run(args))
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
-        print(f"Simple Power: {clean(exc)}", file=sys.stderr)
+        print(f"Spinlock: {clean(exc)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

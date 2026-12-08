@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from simple_power.workouts import load_workout
+from spinlock.workouts import load_workout
 
 
 class WorkoutTests(unittest.TestCase):
