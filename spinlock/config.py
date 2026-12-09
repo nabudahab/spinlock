@@ -112,9 +112,15 @@ def load() -> Settings:
 
 
 def save(settings: Settings) -> Path:
-    """Write *settings* atomically, keeping any keys this version does not know about."""
+    """Write *settings* atomically, keeping any keys this version does not know about.
+
+    An unreadable file is replaced, so the GUI can always repair it.
+    """
     file = path()
-    data = _raw(file)
+    try:
+        data = _raw(file)
+    except ValueError:
+        data = {}
     data.update(asdict(settings))
     file.parent.mkdir(parents=True, exist_ok=True)
     temporary = file.with_name(file.name + ".tmp")

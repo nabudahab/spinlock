@@ -14,7 +14,7 @@ From a graphical session in this checkout, open the ride setup with:
 
 ![Kerber Hill in the graphical cycling display](docs/gui.png)
 
-Use the arrows to preview a course. Select **Sensors** to scan for a trainer or leave it on demo. Choose a workout and select **Start ride**. Select a separate heart-rate strap after the trainer if desired. The mouse and Tab/Enter operate the controls. F11 toggles fullscreen. During a ride, Space pauses or resumes. **Save for later** (Q) keeps the ride resumable. **Finish ride** (F) finalizes the GPX and clears its ride cache. To go straight into a ride or supply a heart-rate strap, FTP or workout file, use the usual ride options:
+Use the arrows to preview a course. Select **Sensors** to scan for a trainer or leave it on demo. Choose a workout and select **Start ride**. Select a separate heart-rate strap after the trainer if desired. The mouse and Tab/Enter operate the controls. F11 toggles fullscreen. During a ride, Space pauses or resumes, and S or the cog button pauses and opens **Settings**. **Save for later** (Q) keeps the ride resumable. **Finish** (F) finalizes the GPX and clears its ride cache. To go straight into a ride or supply a heart-rate strap, FTP or workout file, use the usual ride options:
 
     .venv/bin/python -m spinlock --gui --demo --route urban-sprawl --gui-stats
     .venv/bin/python -m spinlock --gui --trainer "Trainer name" --hr "Strap name" --workout intervals --ftp 230
@@ -28,6 +28,12 @@ On a fresh 64-bit Raspberry Pi OS checkout, install the runtime wheels and build
     native/tools/colab-pi.sh
 
 The script uses an authenticated Google Colab CLI (`colab` on PATH, or set `COLAB_CLI` to its executable). It sends the working source and tests to a dedicated standard-CPU session, runs the test suites, cross-compiles the ARM64 library, downloads it to `build/gui/` and stops the session. Account compute-unit rates and quotas apply. An installed Python package can use that library by setting `SPINLOCK_ENGINE` to its absolute path.
+
+### Settings
+
+Select **Settings** on the setup screen, or the cog during a ride, to set your rider weight, bike weight, FTP and CdA. Changes are saved at once to `config.json` in your user config folder: `~/.config/spinlock/` on Linux, `~/Library/Application Support/Spinlock/` on macOS and `%APPDATA%\Spinlock\` on Windows. The settings screen shows the exact path. `SPINLOCK_CONFIG_DIR` moves the folder. The file is plain JSON and safe to edit by hand.
+
+Rider plus bike weight is the mass in the speed model. CdA (drag area) is estimated from rider weight unless you enter your own: a hoods-position 0.32 m² at 75 kg, scaled with frontal area from Bassett et al. (1999) at an average height. Clear the CdA field to return to the estimate. The FTP you enter before a trainer workout is remembered. Weight and CdA changes made during a ride apply immediately. Workout targets keep the FTP the ride started with, though power-zone colours follow the new value. `--ftp`, `--mass` and `--cda` override the settings for one ride.
 
 ## Start on Ubuntu
 
@@ -64,7 +70,7 @@ After activating the virtual environment with `source .venv/bin/activate`, you c
     spinlock --trainer "Trainer name" --route rolling --seed 425 --mass 83
     spinlock --trainer "Trainer name" --workout intervals --ftp 230
 
-Use the exact advertised name or the address shown by the scan. Supply your combined rider and bike mass in kilograms for the speed model. Every new rolling ride draws a fresh seed. The route title includes the seed for riding it again.
+Use the exact advertised name or the address shown by the scan. Rider and bike weight come from [Settings](#settings); `--mass` overrides their combined total in kilograms for one ride. Every new rolling ride draws a fresh seed. The route title includes the seed for riding it again.
 
 The app reads FTMS Indoor Bike Data for power and cadence and records heart rate from the trainer or a separate Bluetooth Heart Rate Service monitor. Virtual speed is computed from measured power, grade, mass, drag and rolling resistance. Old sensor readings expire after five seconds and appear as dashes.
 
@@ -118,7 +124,7 @@ The recorder saves timestamped GPX files in `exports/` with the virtual coordina
 
 Beside each GPX file the recorder keeps a ride journal with the same name and a `.spin` suffix. It is a compact binary log, far smaller than the GPX, holding the course and seed, the workout steps in watts, FTP, mass, sensors and one 24-byte record per second. It is written as you ride and synced to disk every 30 seconds, so a crash, a closed window or a power cut loses at most the last few samples.
 
-To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The terminal garage offers **[3] Resume**. In the GUI, open **Saved rides** to browse the journals in `exports/`, newest first. Select a ride to resume it, finish it and export its GPX, or remove its cached journal. Removing a journal asks for confirmation and keeps any existing GPX. Add `--gui` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass and demo mode. `--trainer` and `--hr` can replace the saved sensors on a live ride, and `--duration` counts the additional active seconds. Finishing a ride or reaching the end of its workout removes the `.spin` file after the GPX is saved. Looking up saved rides also finalizes completed workouts left by older versions. An interrupted ride, a ride saved for later, or one stopped early by `--duration` keeps its journal.
+To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The terminal garage offers **[3] Resume**. In the GUI, open **Saved rides** to browse the journals in `exports/`, newest first. Select a ride to resume it, finish it and export its GPX, or remove its cached journal. Removing a journal asks for confirmation and keeps any existing GPX. Add `--gui` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass, CdA and demo mode. `--trainer` and `--hr` can replace the saved sensors on a live ride, and `--duration` counts the additional active seconds. Finishing a ride or reaching the end of its workout removes the `.spin` file after the GPX is saved. Looking up saved rides also finalizes completed workouts left by older versions. An interrupted ride, a ride saved for later, or one stopped early by `--duration` keeps its journal.
 
 For a real trainer session, use Strava's file upload. Check the activity classification, since Strava controls eligibility for Virtual Ride. If it appears as an outdoor ride, tag it **Indoor** to remove it from outdoor segment leaderboards. Simulator recordings have a **Demo** title and simulated sensor readings. [Strava's GPX extensions](https://developers.strava.com/docs/uploads/) · [Strava's virtual trainer guidance](https://support.strava.com/en-us/articles/15401857-virtual-trainer-activities-on-strava)
 

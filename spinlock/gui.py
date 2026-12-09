@@ -1,6 +1,7 @@
 """A small SDL cycling display. Both ride screens share the same ride loop."""
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
 from itertools import chain
 import os
 from pathlib import Path
@@ -178,11 +179,14 @@ class Window:
             self.engine.close()
         pg.quit()
 
-    def text(self, value, x, y, size=15, color=PAPER, right=False):
-        # The aliased SDL font stays sharp when enlarged with the scene.
+    def font(self, size):
         if size not in self.fonts:
             self.fonts[size] = pg.font.Font(None, size)
-        label = self.fonts[size].render(str(value), False, color)
+        return self.fonts[size]
+
+    def text(self, value, x, y, size=15, color=PAPER, right=False):
+        # The aliased SDL font stays sharp when enlarged with the scene.
+        label = self.font(size).render(str(value), False, color)
         self.page.blit(label, (x - label.get_width() if right else x, y))
         return label.get_width()
 
@@ -510,10 +514,11 @@ class Window:
     async def prompt(self, title, detail, value="", check=str, unit="", secret=False, button="Save"):
         """Edit one line of text. Returns check(text), or None if the user backs out.
 
-        *check* raises ValueError to keep the prompt open with its message. Ctrl+V pastes,
-        Ctrl+Backspace clears and Esc cancels.
+        *check* raises ValueError to keep the prompt open with its message. The current value
+        starts selected, so typing replaces it. Ctrl+V pastes, Ctrl+Backspace clears and Esc cancels.
         """
         value, problem = str(value), ""
+        selected = bool(value)
         pg.key.start_text_input()
         try:
             while not self.closed:
@@ -522,9 +527,11 @@ class Window:
                 box = pg.Rect(33, 300, W - 66, 58)
                 pg.draw.rect(self.page, DECK, box)
                 pg.draw.rect(self.page, ORANGE, box, 1)
-                shown = "*" * len(value) if secret else value
-                width = self.text(shown[-44:], box.x + 14, box.y + 15, 38, PAPER)
-                if int(time.monotonic() * 2) % 2 == 0:
+                shown = ("*" * len(value) if secret else value)[-44:]
+                if selected:
+                    pg.draw.rect(self.page, LINE, (box.x + 10, box.y + 10, self.font(38).size(shown)[0] + 8, 36))
+                width = self.text(shown, box.x + 14, box.y + 15, 38, PAPER)
+                if not selected and int(time.monotonic() * 2) % 2 == 0:
                     pg.draw.rect(self.page, ORANGE, (box.x + 16 + width, box.y + 13, 3, 32))
                 if unit:
                     self.text(unit, box.right - 14, box.y + 19, 25, MUTED, right=True)
@@ -540,8 +547,10 @@ class Window:
                         continue
                     if self.closed:
                         return None
+                    # Typing, pasting or deleting replaces a selected value.
                     if event.type == pg.TEXTINPUT:
-                        value += "".join(ch for ch in event.text if ch.isprintable())
+                        value = ("" if selected else value) + "".join(ch for ch in event.text if ch.isprintable())
+                        selected = False
                     elif event.type == pg.KEYDOWN:
                         ctrl = event.mod & (pg.KMOD_CTRL | pg.KMOD_META)
                         if event.key == pg.K_ESCAPE:
@@ -549,16 +558,17 @@ class Window:
                         if event.key in (pg.K_RETURN, pg.K_KP_ENTER):
                             submit = True
                         elif event.key == pg.K_BACKSPACE:
-                            value = "" if ctrl else value[:-1]
+                            value, selected = "" if ctrl or selected else value[:-1], False
                         elif event.key == pg.K_v and ctrl:
                             with suppress(pg.error, AttributeError):
-                                value += "".join(ch for ch in pg.scrap.get_text() if ch.isprintable())
+                                pasted = "".join(ch for ch in pg.scrap.get_text() if ch.isprintable())
+                                value, selected = ("" if selected else value) + pasted, False
                     elif event.type == pg.MOUSEBUTTONDOWN:
                         name = self.clicked(event)
                         if name == "cancel":
                             return None
                         if name == "clear":
-                            value = ""
+                            value, selected = "", False
                         submit = submit or name == "continue"
                     value = value[:200]
                     if submit:
@@ -619,7 +629,7 @@ class Window:
         try:
             settings = config.load()
         except ValueError as exc:
-            settings, problem = config.Settings(), str(exc)
+            settings, problem = config.Settings(), f"{exc} Saving a setting here replaces the file with these values."
         self.focus = "done"
         while not self.closed:
             self.settings_page(settings, riding, problem)
@@ -631,17 +641,20 @@ class Window:
                 continue
             label, unit, low, high, whole, optional = config.FIELDS[action]
             current = getattr(settings, action)
-            detail = f"From {low:g} to {high:g} {unit}." + (" Leave it empty for " +
-                                                          ("auto." if action == "cda" else "none.") if optional else "")
+            detail = f"From {low:g} to {high:g} {unit}."
+            if optional:
+                detail += " Leave it empty to " + ("estimate it from rider weight." if action == "cda"
+                                                   else "be asked before a trainer workout.")
+            # The check wraps its result so an emptied field (None) differs from Back (None).
             value = await self.prompt(label, detail, "" if current is None else f"{current:g}",
-                                      check=lambda text, name=action: (name, config.check(name, text)), unit=unit)
+                                      check=lambda text, name=action: [config.check(name, text)], unit=unit)
             self.focus = action
             if value is None:
                 continue
-            name, checked = value
             try:
-                settings = config.update(**{name: checked})
-                problem = ""
+                changed = replace(settings, **{action: value[0]})
+                config.save(changed)
+                settings, problem = changed, ""
             except (OSError, ValueError) as exc:
                 problem = f"Could not save settings: {exc}"
                 continue

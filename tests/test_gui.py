@@ -64,6 +64,55 @@ class GuiTests(unittest.TestCase):
             self.assertFalse(output.with_suffix(".spin").exists())
             self.assertEqual(len(ET.parse(output).findall(".//{*}trkseg")), 2)
 
+    def test_settings_from_garage_and_during_a_ride(self):
+        from spinlock import config
+        from spinlock.gui import Window, launch, pg
+
+        pages, frames = [], []
+        setup, settings_page, draw = Window.setup, Window.settings_page, Window.draw
+
+        def key(code, **extra):
+            pg.event.post(pg.event.Event(pg.KEYDOWN, key=code, mod=0, **extra))
+
+        def show_setup(window, *args):
+            setup(window, *args)
+            window.focus = "settings" if not pages else "start"
+            key(pg.K_RETURN)
+
+        def show_settings(window, settings, riding, problem=""):
+            settings_page(window, settings, riding, problem)
+            pages.append((riding, settings.rider_kg))
+            if len(pages) == 1:
+                window.focus = "rider_kg"  # open the weight prompt, replace 75 with 90 and save
+                key(pg.K_RETURN)
+                pg.event.post(pg.event.Event(pg.TEXTINPUT, text="90"))
+                key(pg.K_RETURN)
+            else:
+                window.focus = "done"
+                key(pg.K_RETURN)
+
+        def ride_frame(window, route, ride, workout, mode, paused, **kwargs):
+            draw(window, route, ride, workout, mode, paused, **kwargs)
+            frames.append(paused)
+            if len(frames) == 1:
+                key(pg.K_s)
+            elif paused:
+                window.focus = "finish"
+                key(pg.K_RETURN)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SPINLOCK_CONFIG_DIR=tmp):
+            args = options().parse_args(["--gui", "--seed", "3", "--duration", "30",
+                                         "--output", str(Path(tmp) / "ride.gpx")])
+            with patch.object(Window, "setup", show_setup), patch.object(Window, "settings_page", show_settings), \
+                 patch.object(Window, "draw", ride_frame), redirect_stdout(io.StringIO()):
+                self.assertEqual(asyncio.run(asyncio.wait_for(launch(args), 20)), 0)
+            self.assertEqual(config.load().rider_kg, 90)
+        self.assertEqual(pages, [(False, 75), (False, 90), (True, 90)])
+        self.assertEqual(frames[:2], [False, True])  # opening settings paused the ride
+        self.assertEqual(args.mass, 98)
+        self.assertAlmostEqual(args.cda, config.estimate_cda(90))
+
     def test_without_native_library(self):
         from spinlock.gui import launch
 
