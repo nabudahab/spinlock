@@ -14,7 +14,7 @@ import math
 import os
 from pathlib import Path
 import struct
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 from xml.etree import ElementTree as ET
 import zlib
 
@@ -45,7 +45,7 @@ def _decode(value, missing):
 # Wall offsets are 32-bit milliseconds, which a ride resumed weeks later would overflow.
 MAX_WALL = 0xFFFFFFFF / 1000 - 7 * 86400  # keep a week to ride in after resuming
 # Header settings a rider may change mid-ride; the rest identify the ride.
-EDITABLE = ()  # nothing yet: a ride keeps the settings it started with
+EDITABLE = ("ftp", "mass", "cda", "from_settings")
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,8 +322,8 @@ def settings_for(args, route_name, seed, workout, gpx: Path, start: datetime) ->
                  "steps": [[s.label, s.duration, s.start_watts, s.end_watts, s.flat_road] for s in workout.steps]}
     return {"start": start.isoformat(), "name": route_name + (f" / {workout.name}" if workout else ""),
             "route": args.route, "seed": seed, "workout": steps, "source": args.workout, "ftp": args.ftp,
-            "mass": args.mass, "demo": bool(args.demo), "trainer": args.trainer, "hr": args.hr,
-            "gpx": gpx.name}
+            "mass": args.mass, "cda": args.cda, "demo": bool(args.demo), "trainer": args.trainer, "hr": args.hr,
+            "gpx": gpx.name, "from_settings": sorted(getattr(args, "from_settings", ()))}
 
 
 class JournalWriter:
@@ -365,6 +365,31 @@ class JournalWriter:
     def _sync(self):
         self.file.flush()
         os.fsync(self.file.fileno())
+
+    def update(self, **changes):
+        """Rewrite the header with changed settings (weight, CdA, FTP edited mid-ride), keeping every record."""
+        self.settings = {**self.settings, **changes}
+        self._sync()
+        self.file.close()
+        self.file = None
+        old = self.path.read_bytes()
+        size = HEADER_SIZE.unpack_from(old, len(MAGIC))[0]
+        header = zlib.compress(json.dumps(self.settings, separators=(",", ":")).encode(), 9)
+        try:
+            fd, staged = mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(MAGIC + HEADER_SIZE.pack(len(header)) + header
+                              + old[len(MAGIC) + HEADER_SIZE.size + size:])
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(staged, self.path)  # Windows cannot replace an open file, hence the close above
+            except BaseException:
+                Path(staged).unlink(missing_ok=True)  # only the file this update created
+                raise
+            sync_dir(self.path.parent)
+        finally:
+            self.file = self.path.open("ab")
 
     def append(self, when: datetime, ride: Ride, segment: bool):
         wall = max(0, (when - self.start) / timedelta(milliseconds=1))

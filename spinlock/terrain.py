@@ -190,18 +190,18 @@ def make_route(kind: str, seed: int) -> Route:
 
 
 def advance(speed_mps: float, power_w: float, grade: float, mass_kg: float,
-            dt: float) -> tuple[float, float]:
-    """Integrate forward speed / distance; mass is rider + bike, grade a fraction."""
+            dt: float, cda: float = 0.32) -> tuple[float, float]:
+    """Integrate forward speed / distance; mass is rider + bike, grade a fraction, CdA in m²."""
     if mass_kg <= 0:
         raise ValueError("Combined mass must be positive")
     speed = max(0.0, speed_mps)
     if dt <= 0:
         return speed, 0.0
 
-    # Force balance: drivetrain power (97% eff), rolling resistance (Crr=0.004), gravity and aero drag (CdA=0.32).
+    # Force balance: drivetrain power (97% eff), rolling resistance (Crr=0.004), gravity and aero drag (air 1.225 kg/m³).
     angle = math.atan(grade)
     resistance = mass_kg * 9.80665 * (math.sin(angle) + 0.004 * math.cos(angle))
-    drag = 0.5 * 1.225 * 0.32
+    drag = 0.5 * 1.225 * cda
     power = max(0.0, power_w) * 0.97
     # Substeps bound integration error; regularize P/v to avoid infinite launch torque.
     steps = math.ceil(dt / 0.1)

@@ -20,11 +20,11 @@ class Ride:
     cadence: float | None = None
     hr: int | None = None
 
-    def tick(self, route, mass, seconds, telemetry):
+    def tick(self, route, mass, seconds, telemetry, cda=0.32):
         """Advance physics and route counters by *seconds* using latest (W, rpm, bpm)."""
         self.watts, self.cadence, self.hr = telemetry
         grade = route.at(self.distance).grade
-        self.speed, traveled = advance(self.speed, self.watts or 0, grade, mass, seconds)
+        self.speed, traveled = advance(self.speed, self.watts or 0, grade, mass, seconds, cda)
         self.gain += route.gain_between(self.distance, self.distance + traveled)
         self.distance += traveled
         self.elapsed += seconds

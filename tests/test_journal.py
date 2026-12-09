@@ -14,6 +14,9 @@ from xml.etree import ElementTree as ET
 from spinlock import journal
 from spinlock.__main__ import main, options
 
+# Keep the suite away from the real settings file.
+os.environ.setdefault("SPINLOCK_CONFIG_DIR", os.path.join(tempfile.gettempdir(), f"spinlock-tests-{os.getpid()}"))
+
 NS = {"g": "http://www.topografix.com/GPX/1/1"}
 
 
@@ -188,6 +191,29 @@ class JournalTests(unittest.TestCase):
             gpx = journal.read(newest).gpx
             gpx.write_bytes(gpx.read_bytes().replace(b"<metadata><time>2", b"<metadata><time>1"))
             self.assertEqual(resumable().path, older)
+
+    def test_auto_cda_carries_over_a_resume(self):
+        from spinlock.__main__ import restore, resumable
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        args = options().parse_args(["--resume", str(self.spin)])
+        restore(args, resumable(args.resume))
+        self.assertIn("cda", args.from_settings)  # CdA came from the settings file: it still follows it
+        other = self.output.with_name("fixed.gpx")
+        self.assertEqual(quiet([*RIDE, "--cda", "0.5", "--duration", "3", "--output", str(other)])[0], 0)
+        args = options().parse_args(["--resume", str(other.with_suffix(".spin"))])
+        restore(args, resumable(args.resume))
+        self.assertNotIn("cda", args.from_settings)  # --cda stays fixed
+
+    def test_a_resume_rides_with_the_journal_it_locked(self):
+        from spinlock.__main__ import restore, resumable, run
+        self.assertEqual(quiet([*RIDE, "--mass", "83", "--duration", "3", "--output", str(self.output)])[0], 0)
+        args = options().parse_args(["--resume", str(self.spin), "--fast", "--duration", "2"])
+        restore(args, resumable(args.resume))
+        with journal.JournalWriter(self.spin) as writer:  # another window edits the weight meanwhile
+            writer.update(mass=101)
+        with redirect_stdout(io.StringIO()):
+            asyncio.run(run(args))
+        self.assertEqual(args.mass, 101)
 
     def test_old_rides_are_skipped_exported_and_stop_before_their_clock_runs_out(self):
         from spinlock.__main__ import resumable

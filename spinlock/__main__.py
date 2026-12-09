@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 
-from . import TAGLINE, journal
+from . import TAGLINE, config, journal
 from .bluetooth import Trainer, TrainerError, scan_devices
 from .ride import DemoSensors, GpxLog, Ride
 from .screen import Terminal, clean, clock
@@ -28,8 +28,9 @@ def options():
     p.add_argument("--route", choices=tuple(COURSES), default="kerber", help="course (default: kerber)")
     p.add_argument("--seed", type=int, help="reproduce a generated rolling route")
     p.add_argument("--workout", metavar="INTERVALS_OR_FILE", help="intervals, a JOIN .fit file, or a .zwo file")
-    p.add_argument("--ftp", type=int, help="functional threshold power in watts, for workout targets")
-    p.add_argument("--mass", type=float, default=83, help="rider plus bike mass in kg (default: 83)")
+    p.add_argument("--ftp", type=int, help="functional threshold power in watts (default: from settings)")
+    p.add_argument("--mass", type=float, help="rider plus bike mass in kg (default: from settings)")
+    p.add_argument("--cda", type=float, help="drag area in m² (default: from settings or rider weight)")
     p.add_argument("--output", type=Path, help="new GPX path (default: timestamped file in exports/)")
     p.add_argument("--duration", type=float, help="finish after this many more active seconds")
     p.add_argument("--fast", action="store_true", help="run a finite demo without waiting in real time")
@@ -39,7 +40,7 @@ def options():
 
 
 # Settings a resumed ride takes from its journal rather than the command line.
-RESTORED = ("route", "seed", "workout", "ftp", "mass", "output", "demo")
+RESTORED = ("route", "seed", "workout", "ftp", "mass", "cda", "output", "demo")
 
 
 def resumable(path="latest"):
@@ -78,6 +79,8 @@ def restore(args, saved):
                          "Finish it from Saved rides in the GUI to export its GPX.")
     for name in ("route", "seed", "ftp", "mass", "demo"):
         setattr(args, name, settings[name])
+    args.cda = settings.get("cda", config.FALLBACK_CDA)  # journals before settings used 0.32
+    resumed(args, settings)
     args.workout = settings["source"]
     if settings["demo"]:
         args.trainer = args.hr = None
@@ -85,6 +88,15 @@ def restore(args, saved):
         args.trainer = args.trainer or settings["trainer"]
         args.hr = args.hr or settings["hr"]
     args.resume = saved
+
+
+def resumed(args, settings):
+    """The journal decides FTP, mass and CdA, even an empty FTP: the settings file is not read again.
+
+    Which of them follow the settings file (auto CdA, say) carries over from the ride's start.
+    """
+    args.resolved = {"ftp", "mass", "cda"}
+    args.from_settings = set(settings.get("from_settings", ()))
 
 
 def claim_resume(held, selected, args):
@@ -107,6 +119,10 @@ def claim_resume(held, selected, args):
         raise ValueError(f"{path.name} started too long ago to continue.")
     if not saved.owns_gpx():
         raise ValueError(f"{gpx.name} belongs to another ride. Spinlock will not replace it.")
+    # A Settings edit in another window may have changed these since the ride was chosen.
+    args.ftp, args.mass = saved.settings["ftp"], saved.settings["mass"]
+    args.cda = saved.settings.get("cda", config.FALLBACK_CDA)
+    resumed(args, saved.settings)
     return saved
 
 
@@ -271,7 +287,8 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
             key = screen.key().lower()
             if key in ("f", "q", "\x03"):
                 return key == "f"
-            if key in (" ", "p"):
+            settings = key == "s" and hasattr(screen, "settings")
+            if key in (" ", "p") or (settings and not paused):
                 if not paused:
                     # Close the segment at the last active moment, not when the pause ends.
                     if last_time is not None and ride.elapsed > last_sample + 0.001:
@@ -286,6 +303,13 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
                     paused = False
                     log.new_segment = True
                 previous_tick = get_time()
+            if settings:
+                # Settings open over a paused ride; weight and CdA changes reach the next tick.
+                def changed_ride():  # each edit reaches the journal at once, so a resume keeps it
+                    if journal_log:
+                        journal_log.update(mass=args.mass, cda=args.cda, ftp=args.ftp,
+                                           from_settings=sorted(getattr(args, "from_settings", ())))
+                await screen.settings(riding=True, changed_ride=changed_ride)
             if paused:
                 draw("PAUSED", control.last[1] if control.last and control.last[0] == "ERG" else None)
                 await asyncio.sleep(0.12)
@@ -311,7 +335,7 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
             dt = delay if args.fast else min(now - previous_tick, until_boundary)
             previous_tick = now
             telemetry = trainer.telemetry() if trainer else sensors.read(ride.elapsed, dt, target, grade)
-            ride.tick(route, args.mass, dt, telemetry)
+            ride.tick(route, args.mass, dt, telemetry, args.cda)
             if ride.elapsed - last_sample >= 1:
                 record(now)
             if ride.elapsed >= end:
@@ -332,8 +356,11 @@ async def run(args, screen=None, route=None):
         raise ValueError("--hr is a live trainer option.")
     if args.fast and (not args.demo or not (args.duration or args.workout)):
         raise ValueError("--fast requires --demo with --duration or --workout.")
+    config.apply(args)
     if not math.isfinite(args.mass) or args.mass <= 0:
         raise ValueError("--mass must be a positive, finite rider-plus-bike mass in kg.")
+    if not math.isfinite(args.cda) or not 0 < args.cda <= 2:
+        raise ValueError("--cda must be a drag area above 0 and at most 2 m².")
     if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
         raise ValueError("--duration must be a positive, finite number of seconds.")
     if args.ftp is not None and not 0 < args.ftp <= MAX_WATTS:
@@ -347,6 +374,8 @@ async def run(args, screen=None, route=None):
             if not raw_ftp.isdecimal():
                 raise ValueError("FTP must be a positive whole number of watts.")
             args.ftp = int(raw_ftp)
+            if 0 < args.ftp <= MAX_WATTS:
+                config.update(ftp=args.ftp)
         else:
             raise ValueError("Supply --ftp in watts for a live workout.")
     if saved:
