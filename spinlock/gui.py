@@ -9,12 +9,11 @@ import secrets
 import sys
 import time
 
-from . import journal
+from . import config, journal
 from .bluetooth import scan_devices
 from .ride import Ride
 from .screen import Canvas, _render_world_hd, clock
 from .terrain import COURSES, make_route
-from .workouts import MAX_WATTS
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 try:
@@ -58,6 +57,12 @@ def native_engine():
             return engine
         engine.close()
     return None
+
+
+def required_ftp(text):
+    if (ftp := config.check("ftp", text)) is None:
+        raise ValueError("Enter your FTP in watts.")
+    return ftp
 
 
 def rider_sprite(phase, blink):
@@ -193,23 +198,43 @@ class Window:
             pg.transform.scale(self.page, self.area.size, self.display.subsurface(self.area))
         pg.display.flip()
 
+    def window_event(self, event):
+        """Handle closing, redraws and F11. True when *event* needs nothing more."""
+        if event.type == pg.QUIT:
+            self.closed = True
+            return False
+        if event.type in (pg.WINDOWEXPOSED, pg.WINDOWRESIZED, pg.WINDOWRESTORED):
+            self.present()
+        if event.type == pg.KEYDOWN and event.key == pg.K_F11:
+            if not self.fullscreen:
+                self.windowed = self.display.get_size()
+            self.fullscreen = not self.fullscreen
+            size = (0, 0) if self.fullscreen else self.windowed
+            self.display = pg.display.set_mode(size, pg.FULLSCREEN if self.fullscreen else pg.RESIZABLE)
+            self.present()
+            return True
+        return event.type not in (pg.KEYDOWN, pg.MOUSEBUTTONDOWN, pg.TEXTINPUT)
+
+    def clicked(self, event):
+        """The button under a left click, if any."""
+        if event.button != 1 or not self.area.collidepoint(event.pos):
+            return None
+        point = ((event.pos[0] - self.area.x) * W / self.area.w,
+                 (event.pos[1] - self.area.y) * H / self.area.h)
+        for name, rect in self.buttons.items():
+            if rect.collidepoint(point):
+                self.focus = name
+                return name
+        return None
+
     def action(self):
         """One user action per tick. Preserve queued input following that action."""
         while event := pg.event.poll():
-            if event.type == pg.QUIT:
-                self.closed = True
+            if self.window_event(event):
+                continue
+            if self.closed:
                 return "quit"
-            if event.type in (pg.WINDOWEXPOSED, pg.WINDOWRESIZED, pg.WINDOWRESTORED):
-                self.present()
             if event.type == pg.KEYDOWN:
-                if event.key == pg.K_F11:
-                    if not self.fullscreen:
-                        self.windowed = self.display.get_size()
-                    self.fullscreen = not self.fullscreen
-                    size = (0, 0) if self.fullscreen else self.windowed
-                    self.display = pg.display.set_mode(size, pg.FULLSCREEN if self.fullscreen else pg.RESIZABLE)
-                    self.present()
-                    continue
                 if event.key == pg.K_TAB and self.buttons:
                     keys = list(self.buttons)
                     index = keys.index(self.focus) if self.focus in keys else -1
@@ -218,13 +243,8 @@ class Window:
                 if event.key == pg.K_RETURN:
                     return self.focus or "start"
                 return pg.key.name(event.key)
-            if event.type == pg.MOUSEBUTTONDOWN and event.button == 1 and self.area.collidepoint(event.pos):
-                point = ((event.pos[0] - self.area.x) * W / self.area.w,
-                         (event.pos[1] - self.area.y) * H / self.area.h)
-                for name, rect in self.buttons.items():
-                    if rect.collidepoint(point):
-                        self.focus = name
-                        return name
+            if event.type == pg.MOUSEBUTTONDOWN and (name := self.clicked(event)):
+                return name
         return ""
 
     def key(self):
@@ -235,6 +255,8 @@ class Window:
             return "q"
         if action in ("space", "p", "pause", "escape"):
             return " "
+        if action in ("s", "settings"):
+            return "s"
         return ""
 
     def button(self, name, bounds, title, primary=False):
@@ -246,6 +268,16 @@ class Window:
         self.page.set_clip(rect.inflate(-8, 0))
         self.text(title, rect.x + 10, rect.centery - 8, 21, INK if primary else PAPER)
         self.page.set_clip(clip)
+
+    def gear(self, name, bounds):
+        """A square settings button with a pixel cog."""
+        self.button(name, bounds, "")
+        x, y = self.buttons[name].center
+        for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+            size = 4 if dx and dy else 5
+            pg.draw.rect(self.page, PAPER, (x + dx*8 - size//2, y + dy*8 - size//2, size, size))
+        pg.draw.circle(self.page, PAPER, (x, y), 7)
+        pg.draw.circle(self.page, DECK, (x, y), 3)
 
     def header(self, mode, course=""):
         self.buttons.clear()
@@ -324,9 +356,10 @@ class Window:
         self.text(clock(ride.elapsed), 536, 568, 29)
         self.text(f"{route.at(ride.distance).grade:+.1%} grade", 640, 548, 19)
         self.text(f"{ride.gain:.0f} m climbed", 640, 576, 18, MUTED)
-        self.button("pause", (752, 544, 81, 26), "Resume" if paused else "Pause")
-        self.button("finish", (841, 544, 105, 26), "Finish ride")
-        self.button("save", (752, 573, 194, 26), "Save for later")
+        self.gear("settings", (752, 554, 34, 34))
+        self.button("pause", (794, 544, 62, 26), "Resume" if paused else "Pause")
+        self.button("finish", (864, 544, 82, 26), "Finish")
+        self.button("save", (794, 573, 152, 26), "Save for later")
         if paused or workout:
             step = workout.at(ride.elapsed) if workout else None
             label = "Paused" if paused else f"{step.label}   {clock(step.remaining)}"
@@ -347,6 +380,7 @@ class Window:
                   17, 524, 17, MUTED)
         self.button("left", (387, 496, 49, 37), " <")
         self.button("right", (444, 496, 49, 37), " >")
+        self.button("settings", (507, 496, 112, 37), "Settings")
         self.profile(route, 0, 735, 501)
         pg.draw.rect(self.page, DECK, (0, 551, W, H-551))
         self.text("SENSORS", 16, 569, 16, MUTED)
@@ -473,25 +507,149 @@ class Window:
             self.args.trainer, self.args.hr = trainer, hr if trainer else None
             return next((d.name for d in devices if d.address == trainer), "Demo / scan sensors")
 
+    async def prompt(self, title, detail, value="", check=str, unit="", secret=False, button="Save"):
+        """Edit one line of text. Returns check(text), or None if the user backs out.
+
+        *check* raises ValueError to keep the prompt open with its message. Ctrl+V pastes,
+        Ctrl+Backspace clears and Esc cancels.
+        """
+        value, problem = str(value), ""
+        pg.key.start_text_input()
+        try:
+            while not self.closed:
+                self.notice(title, detail, button=None)
+                self.focus = "continue"
+                box = pg.Rect(33, 300, W - 66, 58)
+                pg.draw.rect(self.page, DECK, box)
+                pg.draw.rect(self.page, ORANGE, box, 1)
+                shown = "*" * len(value) if secret else value
+                width = self.text(shown[-44:], box.x + 14, box.y + 15, 38, PAPER)
+                if int(time.monotonic() * 2) % 2 == 0:
+                    pg.draw.rect(self.page, ORANGE, (box.x + 16 + width, box.y + 13, 3, 32))
+                if unit:
+                    self.text(unit, box.right - 14, box.y + 19, 25, MUTED, right=True)
+                if problem:
+                    self.text(problem, 33, 372, 21, ORANGE)
+                self.button("cancel", (33, 532, 120, 44), "Back")
+                self.button("clear", (166, 532, 120, 44), "Clear")
+                self.button("continue", (775, 532, 168, 44), button, primary=True)
+                self.present()
+                submit = False
+                for event in pg.event.get():
+                    if self.window_event(event):
+                        continue
+                    if self.closed:
+                        return None
+                    if event.type == pg.TEXTINPUT:
+                        value += "".join(ch for ch in event.text if ch.isprintable())
+                    elif event.type == pg.KEYDOWN:
+                        ctrl = event.mod & (pg.KMOD_CTRL | pg.KMOD_META)
+                        if event.key == pg.K_ESCAPE:
+                            return None
+                        if event.key in (pg.K_RETURN, pg.K_KP_ENTER):
+                            submit = True
+                        elif event.key == pg.K_BACKSPACE:
+                            value = "" if ctrl else value[:-1]
+                        elif event.key == pg.K_v and ctrl:
+                            with suppress(pg.error, AttributeError):
+                                value += "".join(ch for ch in pg.scrap.get_text() if ch.isprintable())
+                    elif event.type == pg.MOUSEBUTTONDOWN:
+                        name = self.clicked(event)
+                        if name == "cancel":
+                            return None
+                        if name == "clear":
+                            value = ""
+                        submit = submit or name == "continue"
+                    value = value[:200]
+                    if submit:
+                        break
+                if submit:
+                    try:
+                        return check(value.strip())
+                    except ValueError as exc:
+                        problem = str(exc)
+                await asyncio.sleep(.03)
+            return None
+        finally:
+            pg.key.stop_text_input()
+
     async def enter_ftp(self):
-        value = ""
-        self.focus = "continue"
+        """Ask for FTP before a trainer workout and remember it in the settings file."""
+        ftp = await self.prompt("Functional threshold power",
+                                "Enter your FTP in watts for this trainer workout. It is saved in your settings.",
+                                check=required_ftp, unit="W", button="Use FTP")
+        if ftp is not None:
+            with suppress(OSError, ValueError):
+                config.update(ftp=ftp)
+        return ftp
+
+    def settings_page(self, settings, riding, problem=""):
+        self.header("SETTINGS")
+        self.text("Rider settings", 24, 58, 42)
+        hints = {
+            "rider_kg": "Climbing mass, and the CdA estimate when CdA is auto",
+            "bike_kg": f"Added to rider weight: {settings.mass:.1f} kg in total",
+            "ftp": "Workout targets and power-zone colours",
+            "cda": "Drag area. Clear it to estimate from rider weight",
+        }
+        for row, (name, (label, unit, *_)) in enumerate(config.FIELDS.items()):
+            y = 112 + row * 62
+            value = getattr(settings, name)
+            if name == "cda" and value is None:
+                shown = f"auto  {settings.drag_area:.3f} {unit}"
+            elif value is None:
+                shown = "not set"
+            else:
+                shown = f"{value:g} {unit}"
+            self.text(label, 24, y + 12, 25)
+            self.button(name, (220, y, 250, 44), shown)
+            self.text(hints[name], 490, y + 14, 19, MUTED)
+        if riding:
+            self.text("Weight and CdA apply now. Workout targets keep the FTP the ride started with.", 24, 368, 19, MINT)
+        if problem:
+            self.text_block(problem, 24, 400)
+        self.text(f"Saved in {config.path()}", 24, 497, 17, MUTED)
+        self.button("done", (775, 532, 168, 44), "Done", primary=True)
+        self.present()
+
+    async def settings(self, riding=False):
+        """Edit the settings file. Changes apply to the current ride options at once."""
+        args = self.args
+        problem = ""
+        try:
+            settings = config.load()
+        except ValueError as exc:
+            settings, problem = config.Settings(), str(exc)
+        self.focus = "done"
         while not self.closed:
-            self.notice("Functional threshold power", "Enter your FTP in watts for this trainer workout. Esc goes back.",
-                        button="Use FTP")
-            self.text((value or "—") + " W", 33, 298, 44, ORANGE)
-            self.present()
+            self.settings_page(settings, riding, problem)
             while not (action := self.action()):
                 await asyncio.sleep(.05)
-            if action in ("quit", "q", "escape"):
-                return None
-            if action.isdecimal() and len(value) < 5:
-                value += action
-            if action == "backspace":
-                value = value[:-1]
-            if action == "continue" and value and 0 < int(value) <= MAX_WATTS:
-                return int(value)
-        return None
+            if action in ("quit", "q", "escape", "done"):
+                return
+            if action not in config.FIELDS:
+                continue
+            label, unit, low, high, whole, optional = config.FIELDS[action]
+            current = getattr(settings, action)
+            detail = f"From {low:g} to {high:g} {unit}." + (" Leave it empty for " +
+                                                          ("auto." if action == "cda" else "none.") if optional else "")
+            value = await self.prompt(label, detail, "" if current is None else f"{current:g}",
+                                      check=lambda text, name=action: (name, config.check(name, text)), unit=unit)
+            self.focus = action
+            if value is None:
+                continue
+            name, checked = value
+            try:
+                settings = config.update(**{name: checked})
+                problem = ""
+            except (OSError, ValueError) as exc:
+                problem = f"Could not save settings: {exc}"
+                continue
+            if action == "ftp":
+                if settings.ftp or not riding:  # a ride keeps some FTP for its zone colours
+                    args.ftp = settings.ftp
+            else:
+                args.mass, args.cda = settings.mass, settings.drag_area
 
     async def saved_rides(self):
         """Manage recovery files without pairing sensors or starting a ride."""
@@ -569,6 +727,9 @@ class Window:
             elif action == "source":
                 sensor = await self.sensors() or sensor
                 self.focus = "source"
+            elif action == "settings":
+                await self.settings()
+                self.focus = "settings"
             elif action == "rides":
                 saved = await self.saved_rides()
                 self.focus = "rides"
@@ -598,6 +759,7 @@ async def launch(args):
     window = None
     try:
         window = Window(args)
+        config.apply(args)
         direct = args.demo or args.trainer
         route = None if direct else await window.garage()
         if not direct and route is None:

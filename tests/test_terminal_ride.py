@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -14,6 +15,9 @@ from spinlock.ride import GpxLog, Ride
 from spinlock.screen import _RoadView, render
 from spinlock.terrain import Route, make_route
 from spinlock.workouts import Step, Workout, load_workout
+
+# Keep the suite away from the real settings file.
+os.environ.setdefault("SPINLOCK_CONFIG_DIR", os.path.join(tempfile.gettempdir(), f"spinlock-tests-{os.getpid()}"))
 
 NS = {"g": "http://www.topografix.com/GPX/1/1",
       "hr": "http://www.garmin.com/xmlschemas/TrackPointExtension/v1"}
@@ -175,7 +179,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         keys = iter(["", " ", " ", "", "q"])
         screen = SimpleNamespace(draw=lambda *a, **kw: None, key=lambda: next(keys))
         # Wall time/recording are exercised separately by the PTY smoke check.
-        args = SimpleNamespace(fast=True, duration=6, mass=80)
+        args = SimpleNamespace(fast=True, duration=6, mass=80, cda=0.32)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ride.gpx"
             with GpxLog(path, "Test", False, datetime.now(timezone.utc)) as log:

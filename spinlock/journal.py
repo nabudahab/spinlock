@@ -250,7 +250,7 @@ def settings_for(args, route_name, seed, workout, gpx: Path, start: datetime) ->
                  "steps": [[s.label, s.duration, s.start_watts, s.end_watts, s.flat_road] for s in workout.steps]}
     return {"start": start.isoformat(), "name": route_name + (f" / {workout.name}" if workout else ""),
             "route": args.route, "seed": seed, "workout": steps, "source": args.workout, "ftp": args.ftp,
-            "mass": args.mass, "demo": bool(args.demo), "trainer": args.trainer, "hr": args.hr,
+            "mass": args.mass, "cda": args.cda, "demo": bool(args.demo), "trainer": args.trainer, "hr": args.hr,
             "gpx": gpx.name}
 
 

@@ -14,6 +14,9 @@ from xml.etree import ElementTree as ET
 from spinlock import journal
 from spinlock.__main__ import main, options
 
+# Keep the suite away from the real settings file.
+os.environ.setdefault("SPINLOCK_CONFIG_DIR", os.path.join(tempfile.gettempdir(), f"spinlock-tests-{os.getpid()}"))
+
 NS = {"g": "http://www.topografix.com/GPX/1/1"}
 RIDE = ["--demo", "--route", "kerber", "--workout", "intervals", "--ftp", "210", "--fast"]
 

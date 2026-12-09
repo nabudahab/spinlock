@@ -1,11 +1,16 @@
 import asyncio
+import os
 import struct
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from spinlock import bluetooth as bt
+
+# Keep the suite away from the real settings file.
+os.environ.setdefault("SPINLOCK_CONFIG_DIR", os.path.join(tempfile.gettempdir(), f"spinlock-tests-{os.getpid()}"))
 
 
 class MockClient:
