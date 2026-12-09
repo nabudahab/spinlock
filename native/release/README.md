@@ -38,7 +38,7 @@ and a workout. It takes a moment to start while it unpacks itself.
 
 ## Ride
 
-In a ride, **Space** pauses and resumes, and **Q** finishes and saves your ride as a GPX file in an
+In a ride, **Space** pauses and resumes, **Q** saves for later, and **F** finishes and saves your ride as a GPX file in an
 `exports` folder inside the folder you started it from. A bigger terminal window shows more, such as
 pacer names and, from 96 columns wide, a route map.
 

@@ -72,10 +72,10 @@ class JournalTests(unittest.TestCase):
 
         # Riding on to the end of the workout leaves nothing to resume.
         self.assertEqual(quiet(["--resume", str(self.spin), "--fast", "--duration", "5000"])[0], 0)
-        self.assertTrue(journal.read(self.spin).finished)
-        code, err = quiet(["--resume", str(self.spin), "--fast", "--duration", "5"])
-        self.assertEqual(code, 1)
-        self.assertIn("already complete", err)
+        self.assertFalse(self.spin.exists())
+        final_stamps, segments = points(self.output)
+        self.assertGreater(len(final_stamps), len(stamps))
+        self.assertEqual(segments, 3)
 
     def test_a_torn_tail_is_dropped_and_new_samples_stay_aligned(self):
         self.assertEqual(quiet([*RIDE, "--duration", "20", "--output", str(self.output)])[0], 0)
@@ -104,6 +104,126 @@ class JournalTests(unittest.TestCase):
             file.write(torn)
         self.assertEqual(journal.read(self.spin).samples, intact)
 
+    def test_a_renamed_journal_does_not_resume_over_another_rides_gpx(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        backup = self.spin.with_name("backup.spin")
+        backup.write_bytes(self.spin.read_bytes())  # still names ride.gpx inside
+        original = self.output.read_bytes()
+        with journal.claim(self.spin):  # ride.spin is being ridden
+            code, err = quiet(["--resume", str(backup), "--fast", "--duration", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("renamed", err)
+        self.assertEqual(self.output.read_bytes(), original)
+
+    def test_a_same_name_journal_never_replaces_another_rides_gpx(self):
+        other = self.output.parent / "other"
+        other.mkdir()
+        theirs = other / "ride.gpx"
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        self.assertEqual(quiet([*RIDE, "--route", "sugar-crash", "--duration", "3", "--output", str(theirs)])[0], 0)
+        theirs.with_suffix(".spin").write_bytes(self.spin.read_bytes())  # the first ride's journal, same name
+        original = theirs.read_bytes()
+        code, err = quiet(["--resume", str(theirs.with_suffix(".spin")), "--fast", "--duration", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("belongs to another ride", err)
+        with self.assertRaisesRegex(ValueError, "belongs to another ride"):
+            journal.export_saved(theirs.with_suffix(".spin"))
+        self.assertEqual(theirs.read_bytes(), original)
+        # The start time is read as XML, so reformatting the header does not hide the owner.
+        theirs.write_bytes(original.replace(b"<metadata><time>", b"<metadata>\n  <time>"))
+        self.assertFalse(journal.read(theirs.with_suffix(".spin")).owns_gpx())
+        # An intact header with no start time is not a Spinlock ride; a torn one is rebuilt.
+        theirs.write_text('<?xml version="1.0"?><gpx><trk><trkseg/></trk></gpx>')
+        self.assertFalse(journal.read(theirs.with_suffix(".spin")).owns_gpx())
+        theirs.write_text("<gpx")
+        self.assertTrue(journal.read(theirs.with_suffix(".spin")).owns_gpx())
+
+    def test_a_resume_claims_its_journal_before_connecting_the_trainer(self):
+        from unittest.mock import MagicMock
+        from spinlock.__main__ import restore, resumable, run
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        saved = journal.read(self.spin)
+        live = self.output.with_name("live.spin")
+        with journal.JournalWriter(live, dict(saved.settings, demo=False, trainer="bike", hr=None,
+                                              gpx="live.gpx")) as writer:
+            writer.append(saved.start, saved.ride(), False)
+        args = options().parse_args(["--resume", str(live)])
+        restore(args, resumable(args.resume))
+        trainer = MagicMock()
+        with patch("spinlock.__main__.Trainer", trainer), journal.claim(live), \
+                redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "in use"):
+            asyncio.run(run(args))
+        trainer.assert_not_called()  # the losing window never touched the trainer the winner rides
+
+    def test_a_ride_replaced_after_it_was_chosen_is_refused(self):
+        from spinlock.__main__ import restore, resumable, run
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        args = options().parse_args(["--resume", str(self.spin), "--fast", "--duration", "2"])
+        restore(args, resumable(args.resume))
+        chosen = self.spin.read_bytes()
+        self.spin.unlink()
+        self.output.unlink()
+        self.assertEqual(quiet([*RIDE, "--route", "sugar-crash", "--duration", "3",
+                                "--output", str(self.output)])[0], 0)  # another ride at the same path
+        replaced = self.output.read_bytes()
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "changed after it was chosen"):
+            asyncio.run(run(args))
+        self.assertEqual(self.output.read_bytes(), replaced)
+        self.assertNotEqual(self.spin.read_bytes(), chosen)
+        # An export of the chosen ride refuses the replacement the same way, and keeps it.
+        expect = journal.identity(journal.Journal(self.spin, dict(journal.read(self.spin).settings, seed=-1), [], 0))
+        with self.assertRaisesRegex(ValueError, "changed after it was chosen"):
+            journal.export_saved(self.spin, expect=expect)
+        self.assertIsNone(journal.export_saved(self.spin, expired_only=True))  # young: not exported
+        self.assertTrue(self.spin.exists())
+
+    def test_implicit_resume_skips_a_ride_beside_a_foreign_gpx(self):
+        from spinlock.__main__ import resumable
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
+            older = journal.cached_rides()[0][1]
+            os.utime(older, (1, 1))
+            self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
+            newest = journal.cached_rides()[0][1]
+            gpx = journal.read(newest).gpx
+            gpx.write_bytes(gpx.read_bytes().replace(b"<metadata><time>2", b"<metadata><time>1"))
+            self.assertEqual(resumable().path, older)
+
+    def test_old_rides_are_skipped_exported_and_stop_before_their_clock_runs_out(self):
+        from spinlock.__main__ import resumable
+        from datetime import timedelta, timezone
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
+            young = journal.cached_rides()[0][1]
+            os.utime(young, (1, 1))
+            saved = journal.read(young)
+            start = datetime.now(timezone.utc) - timedelta(days=45)
+            old = Path("exports/old.spin")
+            with journal.JournalWriter(old, dict(saved.settings, start=start.isoformat(), gpx="old.gpx")) as writer:
+                writer.append(start + timedelta(seconds=1), saved.ride(), False)
+                with self.assertRaisesRegex(ValueError, "too many days"):
+                    writer.append(start + timedelta(days=50), saved.ride(), False)
+            self.assertEqual(resumable().path, young)  # the newest, but expired, ride is passed over
+            with self.assertRaisesRegex(ValueError, "too long ago"):
+                resumable(old)
+            self.assertFalse(old.exists())
+            self.assertTrue(old.with_suffix(".gpx").exists())  # exported, wherever it lived
+
+    def test_finishing_syncs_the_folder_before_the_journal_goes(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        self.output.unlink()  # rebuilt by the export
+        synced = []
+
+        def sync_dir(folder):
+            self.assertTrue(self.spin.exists())
+            self.assertTrue(self.output.exists())
+            synced.append(Path(folder))
+
+        with patch.object(journal, "sync_dir", sync_dir):
+            journal.export_saved(self.spin)
+        self.assertEqual(synced, [self.output.parent])
+        self.assertFalse(self.spin.exists())
+
     def test_resume_takes_its_settings_from_the_journal(self):
         self.assertEqual(quiet([*RIDE, "--seed", "7", "--mass", "70", "--duration", "5",
                                 "--output", str(self.output)])[0], 0)
@@ -128,14 +248,47 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("No saved ride", err)
             self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
-            older = journal.latest()
+            older = journal.cached_rides()[0][1]
             os.utime(older, (1, 1))
             self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
-            newest = journal.latest()
+            newest = journal.cached_rides()[0][1]
             self.assertNotEqual(newest, older)
             self.assertEqual(quiet(["--resume", "--fast", "--duration", "2"])[0], 0)
             self.assertEqual(journal.read(newest).samples[-1].elapsed, 5)
             self.assertEqual(len(journal.read(older).samples), 4)
+            # A ride another window holds is skipped for the next one that is free.
+            with journal.claim(newest):
+                self.assertEqual(quiet(["--resume", "--fast", "--duration", "2"])[0], 0)
+            self.assertEqual(journal.read(older).samples[-1].elapsed, 5)
+
+    def test_failed_export_and_busy_ride_preserve_both_files(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        self.output.write_bytes(b"<gpx")  # interrupted export needs rebuilding
+        original = self.output.read_bytes()
+        samples = journal.read(self.spin).samples
+        with journal.claim(self.spin), self.assertRaisesRegex(ValueError, "in use"):
+            journal.export_saved(self.spin)
+        with patch.object(Path, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            journal.export_saved(self.spin)
+        self.assertEqual(self.output.read_bytes(), original)
+        self.assertEqual(journal.read(self.spin).samples, samples)
+        self.output.unlink()
+        self.assertEqual(journal.export_saved(self.spin), self.output)
+        self.assertEqual(len(points(self.output)[0]), len(samples))
+        self.assertFalse(self.spin.exists())
+
+    def test_discovery_purges_old_completed_workouts_after_export(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        saved = journal.read(self.spin)
+        completed = self.spin.with_name("completed.spin")
+        settings = dict(saved.settings, gpx="completed.gpx")
+        ride = saved.ride()
+        ride.elapsed = saved.workout.duration
+        with journal.JournalWriter(completed, settings) as writer:
+            writer.append(saved.start, ride, False)
+        self.assertEqual([p for _, p in journal.cached_rides(self.spin.parent)], [self.spin])
+        self.assertFalse(completed.exists())
+        self.assertEqual(len(points(completed.with_suffix(".gpx"))[0]), 1)
 
     def test_output_cannot_take_the_journal_suffix(self):
         code, err = quiet([*RIDE, "--duration", "3", "--output", str(self.spin)])
@@ -144,11 +297,39 @@ class JournalTests(unittest.TestCase):
         self.assertFalse(self.spin.exists())
 
     @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
+    def test_manage_cached_rides_from_the_window(self):
+        from unittest.mock import AsyncMock
+        from spinlock.gui import Window
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            a, b = Path("exports/a.spin"), Path("exports/b.spin")
+            for path in (a, b):
+                self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(path.with_suffix(".gpx"))])[0], 0)
+            b.write_bytes(b"damaged")
+            window = Window(options().parse_args(["--gui"]))
+            self.addCleanup(window.close)
+            selections = iter([a, "finish", b, "remove", "cancel", b, "remove", "remove"])
+
+            async def select(title, choices, *args):
+                choice = next(selections)
+                self.assertTrue(choice == "cancel" or choice in [value for _, value in choices])
+                return choice
+
+            originals = {p: p.read_bytes() for p in Path("exports").glob("*.gpx")}
+            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            self.assertEqual(list(Path("exports").glob("*.spin")), [])
+            self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
     def test_garage_resume_button(self):
         from spinlock.gui import Window, pg
 
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
             self.assertEqual(quiet([*RIDE, "--route", "sugar-crash", "--seed", "3", "--duration", "3"])[0], 0)
+            earlier = journal.cached_rides()[0][1]
+            os.utime(earlier, (1, 1))
+            self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
             args = options().parse_args(["--gui"])
             window = Window(args)
             self.addCleanup(window.close)
@@ -156,11 +337,19 @@ class JournalTests(unittest.TestCase):
 
             def setup(*values):
                 original(*values)
-                self.assertIn("resume", window.buttons)
-                window.focus = "resume"
+                self.assertIn("rides", window.buttons)
+                window.focus = "rides"
                 pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_RETURN, mod=0))
 
-            with patch.object(window, "setup", setup):
+            choose = window.choose
+
+            async def select(title, choices, *args):
+                value = earlier if title == "Select a saved ride" else "resume"
+                index = next(i for i, (_, v) in enumerate(choices) if v == value)
+                pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_0 + index, mod=0))
+                return await choose(title, choices, *args)
+
+            with patch.object(window, "setup", setup), patch.object(window, "choose", select):
                 route = asyncio.run(asyncio.wait_for(window.garage(), 15))
             self.assertEqual((args.route, args.seed, args.demo), ("sugar-crash", 3, True))
             self.assertEqual(route.name, "Sugar Crash")

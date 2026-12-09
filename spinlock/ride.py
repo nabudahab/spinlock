@@ -1,4 +1,5 @@
 """Ride state, simulated sensors and the GPX activity recorder."""
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import exp, sin
@@ -111,6 +112,10 @@ class GpxLog:
         self._close_xml()
         self.count += 1
         self.new_segment = False
+
+    def sync(self):
+        self.file.flush()
+        os.fsync(self.file.fileno())
 
     def __exit__(self, *exc):
         if self.file is not None:

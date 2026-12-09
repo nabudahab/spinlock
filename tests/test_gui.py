@@ -58,6 +58,7 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(len(previews), 2)
             self.assertEqual(states, [False, True, False])
             self.assertIn("Ride saved", notices)
+            self.assertFalse(output.with_suffix(".spin").exists())
             self.assertEqual(len(ET.parse(output).findall(".//{*}trkseg")), 2)
 
     def test_without_native_library(self):

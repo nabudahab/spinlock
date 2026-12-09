@@ -1,7 +1,7 @@
 """Launch the terminal or run a ride directly with command-line options."""
 import argparse
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
@@ -44,12 +44,27 @@ RESTORED = ("route", "seed", "workout", "ftp", "mass", "output", "demo")
 
 def resumable(path="latest"):
     """Read a journal that can still be ridden, or raise ValueError saying why not."""
-    path = journal.latest() if path == "latest" else Path(path)
-    if path is None:
+    if path == "latest":
+        for _, candidate in journal.cached_rides():
+            try:
+                saved = journal.read(candidate)
+                # Skip a ride another window is riding, one too old to continue, or one beside a foreign GPX.
+                if (not saved.finished and not saved.expired and saved.owns_gpx()
+                        and not journal.busy(candidate)):
+                    return saved
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
         raise ValueError("No saved ride to resume in exports/.")
-    saved = journal.read(path)
+    saved = journal.read(Path(path))
     if saved.finished:
+        journal.export_saved(saved.path, completed_only=True)
         raise ValueError(f"The workout in {path} is already complete.")
+    if saved.expired:
+        # The only way left to keep it, wherever it lives. Checked again under the lock.
+        target = journal.export_saved(saved.path, expired_only=True, expect=journal.identity(saved))
+        if target is None:
+            raise ValueError(f"{path} changed while Spinlock was reading it. Try again.")
+        raise ValueError(f"{path} started too long ago to continue. Its GPX is finished in {target}.")
     return saved
 
 
@@ -58,6 +73,9 @@ def restore(args, saved):
     settings = saved.settings
     if args.trainer and settings["demo"]:
         raise ValueError("That ride used demo sensors. Resume it without --trainer.")
+    if saved.expired:
+        raise ValueError(f"{saved.path.name} started too long ago to continue. "
+                         "Finish it from Saved rides in the GUI to export its GPX.")
     for name in ("route", "seed", "ftp", "mass", "demo"):
         setattr(args, name, settings[name])
     args.workout = settings["source"]
@@ -67,6 +85,29 @@ def restore(args, saved):
         args.trainer = args.trainer or settings["trainer"]
         args.hr = args.hr or settings["hr"]
     args.resume = saved
+
+
+def claim_resume(held, selected, args):
+    """Lock the chosen journal before any sensor connects and check it is still that ride.
+
+    Returns the journal as read under the lock, whose settings the ride then uses.
+    """
+    path = selected.path
+    held.enter_context(journal.claim(path))
+    saved = journal.read(path)
+    if journal.identity(saved) != journal.identity(selected):
+        raise ValueError(f"{path.name} changed after it was chosen. Choose the ride again.")
+    gpx = saved.gpx
+    # A copied or renamed journal still names the original GPX, which another ride may be recording.
+    if gpx == path or gpx.with_suffix(journal.SUFFIX) != path:
+        raise ValueError(f"{path.name} was renamed. Resume a journal under its own name.")
+    if saved.finished:
+        raise ValueError(f"The workout in {path} is already complete.")
+    if saved.expired:
+        raise ValueError(f"{path.name} started too long ago to continue.")
+    if not saved.owns_gpx():
+        raise ValueError(f"{gpx.name} belongs to another ride. Spinlock will not replace it.")
+    return saved
 
 
 def garage(args):
@@ -228,8 +269,8 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
             if trainer and (not trainer.connected or trainer.control_lost):
                 raise TrainerError("Trainer disconnected or control was lost. Ride stopped.")
             key = screen.key().lower()
-            if key in ("q", "\x03"):
-                break
+            if key in ("f", "q", "\x03"):
+                return key == "f"
             if key in (" ", "p"):
                 if not paused:
                     # Close the segment at the last active moment, not when the pause ends.
@@ -274,7 +315,7 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
             if ride.elapsed - last_sample >= 1:
                 record(now)
             if ride.elapsed >= end:
-                break
+                return workout is not None and ride.elapsed >= workout.duration
     finally:
         if last_time is not None and ride.elapsed > last_sample + 0.001:
             record(previous_tick)
@@ -322,39 +363,55 @@ async def run(args, screen=None, route=None):
             raise ValueError("Select --trainer NAME_OR_ADDRESS from --scan, or use --demo.")
     if not args.demo:
         print(f"Connecting to {clean(args.trainer)}...", flush=True)
-    ride = saved.ride() if saved else Ride()
-    ride.speed = 0  # a resumed ride restarts from a standstill
+    ride = Ride()
     log = None
     try:
-        async with AsyncExitStack() as stack:
-            trainer = None if args.demo else await stack.enter_async_context(Trainer(args.trainer, args.hr))
-            preflight(workout, trainer)
-            origin = None
+        with ExitStack() as held:
             if saved:
-                start, path, name = saved.start, saved.gpx, saved.settings["name"]
-                log = stack.enter_context(GpxLog(path, name, args.demo, start, replace=True))
-                journal.replay(saved, route, log)
-                recorder = stack.enter_context(journal.JournalWriter(saved.path))
-                log.new_segment = True
-                # Never stamp a resumed sample before the last saved one, even if the clock moved back.
-                last = start + timedelta(seconds=saved.samples[-1].wall + 1) if saved.samples else start
-                origin = max(datetime.now(timezone.utc), last)
-            else:
+                # Before Bluetooth: a second window resuming the same ride must fail before it connects,
+                # since disconnecting would also drop the trainer from the ride that holds the journal.
+                saved = claim_resume(held, saved, args)
+            async with AsyncExitStack() as stack:
+                trainer = None if args.demo else await stack.enter_async_context(Trainer(args.trainer, args.hr))
+                preflight(workout, trainer)
                 start = datetime.now(timezone.utc)
                 prefix = "demo" if args.demo else "ride"
-                path = args.output or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx"
+                path = saved.gpx if saved else (args.output
+                                                 or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx")
                 if path.suffix == journal.SUFFIX:
-                    raise ValueError(f"--output cannot end in {journal.SUFFIX}; that name is kept for the ride journal.")
+                    raise ValueError(f"--output cannot end in {journal.SUFFIX}; "
+                                     "that name is kept for the ride journal.")
+                journal_path = saved.path if saved else path.with_suffix(journal.SUFFIX)
+                if not saved:
+                    stack.enter_context(journal.claim(journal_path))
                 name = route.name + (f" / {workout.name}" if workout else "")
-                log = stack.enter_context(GpxLog(path, name, args.demo, start))
-                settings = journal.settings_for(args, route.name, seed, workout, path, start)
-                recorder = stack.enter_context(journal.JournalWriter(path.with_suffix(journal.SUFFIX), settings))
-            action = "Resuming" if saved else "Recording"
-            print(f"{action} {clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}",
-                  flush=True)
-            if screen is None:
-                screen = stack.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
-            await ride_loop(args, route, workout, trainer, log, ride, screen, recorder, origin)
+                origin = None
+                with ExitStack() as files:
+                    if saved:
+                        ride = saved.ride()
+                        ride.speed = 0
+                        start, name = saved.start, saved.settings["name"]
+                        log = files.enter_context(GpxLog(path, name, args.demo, start, replace=True))
+                        journal.replay(saved, route, log)
+                        recorder = files.enter_context(journal.JournalWriter(journal_path))
+                        log.new_segment = True
+                        last = start + timedelta(seconds=saved.samples[-1].wall + 1) if saved.samples else start
+                        origin = max(datetime.now(timezone.utc), last)
+                    else:
+                        log = files.enter_context(GpxLog(path, name, args.demo, start))
+                        settings = journal.settings_for(args, route.name, seed, workout, path, start)
+                        recorder = files.enter_context(journal.JournalWriter(journal_path, settings))
+                    action = "Resuming" if saved else "Recording"
+                    print(f"{action} {clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}",
+                          flush=True)
+                    if screen is None:
+                        screen = files.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
+                    finished = await ride_loop(args, route, workout, trainer, log, ride, screen, recorder, origin)
+                    if finished and log.count:
+                        log.sync()
+                if finished and log.count:
+                    journal.sync_dir(path.parent)  # the GPX must be durable before its recovery copy goes
+                    journal_path.unlink()
     finally:
         if log and log.count:
             print(f"Saved {log.path}  |  {clock(ride.elapsed)} active  |  "
