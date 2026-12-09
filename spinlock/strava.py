@@ -1,0 +1,415 @@
+"""Upload finished rides to Strava through the rider's own Strava API application.
+
+Spinlock has no shared Strava app. Each rider creates one at strava.com/settings/api, sets its
+Authorization Callback Domain to ``localhost`` and enters its Client ID and Client Secret. Those keys
+and the OAuth tokens live in ``strava.json`` beside the settings file. The file is plain JSON that
+only its owner can read (mode 0600), as with the gh and aws command-line tools: a key to encrypt it
+would have to sit on the same disk, so encryption would only hide the tokens, not protect them.
+"""
+import base64
+import gzip
+import html
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+
+from . import config
+
+FILE = "strava.json"
+APP_PAGE = "https://www.strava.com/settings/api"
+AUTHORIZE = "https://www.strava.com/oauth/authorize"
+TOKEN = "https://www.strava.com/oauth/token"
+REVOKE = "https://www.strava.com/oauth/revoke"
+UPLOADS = "https://www.strava.com/api/v3/uploads"
+ACTIVITY = "https://www.strava.com/activities/"
+SCOPE = "read,activity:write"  # read: the athlete's name for "Connected as"
+TIMEOUT = 60
+RELINK = "Strava no longer accepts Spinlock's access. Connect again in Settings > Strava."
+UPLOAD_BOX = "Keep the \"Upload your activities from Spinlock to Strava\" box ticked."
+
+
+class StravaError(ValueError):
+    """A problem worth showing the rider. *status* is the HTTP status, *url* an existing activity."""
+
+    def __init__(self, message, status=None, url=None):
+        super().__init__(message)
+        self.status, self.url = status, url
+
+
+def path() -> Path:
+    return config.directory() / FILE
+
+
+def load() -> dict:
+    """The saved keys and tokens, or {} before setup."""
+    file = path()
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise StravaError(f"Cannot read {file}: {exc}. Delete it and set up Strava again.") from None
+    if not isinstance(data, dict):
+        raise StravaError(f"{file} must hold a JSON object. Delete it and set up Strava again.")
+    return data
+
+
+def save(data: dict) -> Path:
+    """Write *data* atomically into a file that only this user can read or write."""
+    file = path()
+    file.parent.mkdir(parents=True, exist_ok=True)
+    temporary = file.with_name(file.name + ".tmp")
+    temporary.unlink(missing_ok=True)  # O_CREAT keeps an old file's mode, so start afresh
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+        out.write(json.dumps(data, indent=2) + "\n")
+    os.replace(temporary, file)
+    return file
+
+
+def linked(data: dict) -> bool:
+    return bool(data.get("refresh_token"))
+
+
+def check_client_id(text):
+    if not text.strip().isdecimal():
+        raise ValueError("The Client ID is the number shown under My API Application.")
+    return text.strip()
+
+
+def check_secret(text):
+    text = text.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{20,}", text):
+        raise ValueError("The Client Secret is a long string of letters a-f and digits. Copy it from the API page.")
+    return text.lower()
+
+
+def set_app(client_id, client_secret):
+    """Save the rider's API application keys. New keys drop any link made with the old ones."""
+    client_id, client_secret = check_client_id(client_id), check_secret(client_secret)
+    data = load()
+    if (data.get("client_id"), data.get("client_secret")) != (client_id, client_secret):
+        data = {"auto_upload": data.get("auto_upload", True)}
+    data.update(client_id=client_id, client_secret=client_secret)
+    save(data)
+    return data
+
+
+def change(**values):
+    data = load()
+    data.update(values)
+    save(data)
+    return data
+
+
+def forget():
+    """Delete the keys and tokens."""
+    path().unlink(missing_ok=True)
+
+
+def wants_upload(demo) -> bool:
+    """Whether a finished ride should go to Strava. An unreadable strava.json says so when uploading."""
+    try:
+        data = load()
+    except StravaError:
+        return not demo
+    return not demo and linked(data) and data.get("auto_upload", True)
+
+
+def open_browser(url) -> bool:
+    """Open *url* in a desktop browser. False on a console, where a text browser would take over."""
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    try:
+        return webbrowser.open(url)
+    except webbrowser.Error:
+        return False
+
+
+def _call(url, form=None, body=None, kind=None, token=None, basic=None):
+    """POST *form* or *body* (GET without either) and return the JSON reply."""
+    headers = {"Accept": "application/json"}
+    if form is not None:
+        body, kind = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+    if kind:
+        headers["Content-Type"] = kind
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if basic:
+        headers["Authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode()
+    request = urllib.request.Request(url, body, headers, method="GET" if body is None else "POST")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            reply = response.read()
+    except urllib.error.HTTPError as exc:
+        raise _refused(exc) from None
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        raise StravaError(f"Could not reach Strava ({reason}). Check the internet connection.") from None
+    try:
+        return json.loads(reply or b"{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise StravaError("Strava sent a reply Spinlock cannot read. Try again later.") from None
+
+
+def _tokens(reply):
+    """The token fields of a token reply."""
+    try:
+        return {key: reply[key] for key in ("access_token", "refresh_token", "expires_at")}
+    except (KeyError, TypeError):
+        raise StravaError("Strava sent a reply Spinlock cannot read. Try again later.") from None
+
+
+def _refused(exc):
+    if exc.code == 429:
+        return StravaError("Strava's rate limit for your API application is used up. "
+                           "Try again in 15 minutes, or tomorrow if the daily limit is reached.", 429)
+    if exc.code >= 500:
+        return StravaError(f"Strava is having trouble (HTTP {exc.code}). Try again later.", exc.code)
+    try:
+        reply = json.loads(exc.read())
+        detail = reply.get("message", "")
+        detail += "".join(f"; {e.get('resource', '')} {e.get('field', '')} {e.get('code', '')}".rstrip()
+                          for e in reply.get("errors") or [])
+    except (OSError, ValueError, AttributeError):
+        detail = exc.reason
+    return StravaError(f"Strava refused the request (HTTP {exc.code}: {detail}).", exc.code)
+
+
+def _scopes(text):
+    return set(re.split(r"[,\s]+", text or "")) - {""}
+
+
+class Login:
+    """One OAuth approval: the address to open and a localhost listener for Strava's redirect.
+
+    Use it as a context manager. ``poll()`` collects the redirect without blocking. When the rider
+    approves on another device the redirect cannot reach this one, so ``finish()`` also takes the
+    address the browser landed on, pasted by hand.
+    """
+
+    def __init__(self, data):
+        if not data.get("client_id") or not data.get("client_secret"):
+            raise StravaError("Enter your Strava API application's Client ID and Client Secret first.")
+        self.data = data
+        self.state = secrets.token_urlsafe(16)
+        self.reply = None
+        login = self
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            timeout = 5
+
+            def do_GET(self):
+                query = urllib.parse.urlsplit(self.path).query
+                found = urllib.parse.parse_qs(query).keys() & {"code", "error"}
+                if found:
+                    login.reply = query
+                page = ("<h1>Spinlock received Strava's answer</h1><p>Close this tab and return to Spinlock.</p>"
+                        if found else "<h1>Spinlock</h1><p>Waiting for Strava.</p>")
+                self.send_response(200 if found else 404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(page.encode())
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        self.server.timeout = 0
+        port = self.server.server_address[1]
+        self.url = AUTHORIZE + "?" + urllib.parse.urlencode({
+            "client_id": data["client_id"], "redirect_uri": f"http://localhost:{port}/strava",
+            "response_type": "code", "approval_prompt": "auto", "scope": SCOPE, "state": self.state,
+        })
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.server.server_close()
+
+    def poll(self):
+        """Serve one waiting browser request, if any. Returns the redirect's query once it came."""
+        if self.reply is None:
+            self.server.handle_request()
+        return self.reply
+
+    def code(self, answer):
+        """The approval code from a redirect query, a pasted address or a bare code.
+
+        Raises StravaError if the rider declined, the answer belongs to another attempt or the
+        upload permission was unticked.
+        """
+        answer = answer.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{20,}", answer):
+            return answer  # a bare code: nothing to check the state or scope against
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(answer).query or answer)
+        value = {key: values[0] for key, values in query.items()}
+        if value.get("error"):
+            raise StravaError("Strava access was not granted. Select Connect and choose Authorize.")
+        if not value.get("code"):
+            raise StravaError("Paste the whole address from the browser. It contains code=.")
+        if value.get("state") != self.state:
+            raise StravaError("That address belongs to an older Connect attempt. Use the newest one.")
+        if "scope" in value and "activity:write" not in _scopes(value["scope"]):
+            raise StravaError(f"Strava did not grant permission to upload rides. Connect again. {UPLOAD_BOX}")
+        return value["code"]
+
+    def finish(self, answer):
+        """Exchange the approval for tokens, save them and return the saved data."""
+        code = self.code(answer)
+        data = self.data
+        try:
+            reply = _call(TOKEN, {"client_id": data["client_id"], "client_secret": data["client_secret"],
+                                  "code": code, "grant_type": "authorization_code"})
+        except StravaError as exc:
+            if exc.status in (400, 401):
+                raise StravaError("Strava rejected the approval. Check the Client ID and Client Secret "
+                                  f"on {APP_PAGE} and connect again.", exc.status) from None
+            raise
+        if "scope" in reply and "activity:write" not in _scopes(reply["scope"]):
+            raise StravaError(f"Strava did not grant permission to upload rides. Connect again. {UPLOAD_BOX}")
+        athlete = reply.get("athlete") or {}
+        name = " ".join(filter(None, (athlete.get("firstname"), athlete.get("lastname"))))
+        data.update(_tokens(reply), athlete=name or "your Strava account", auto_upload=data.get("auto_upload", True))
+        save(data)
+        return data
+
+
+def access_token(data, refresh=False):
+    """A current access token, refreshed and saved when it has less than ten minutes left."""
+    if not linked(data):
+        raise StravaError("Strava is not connected. Connect it in Settings > Strava.")
+    if refresh or data.get("expires_at", 0) - 600 < time.time():
+        try:
+            reply = _call(TOKEN, {"client_id": data["client_id"], "client_secret": data["client_secret"],
+                                  "grant_type": "refresh_token", "refresh_token": data["refresh_token"]})
+        except StravaError as exc:
+            if exc.status in (400, 401):
+                raise StravaError(RELINK, 401) from None
+            raise
+        data.update(_tokens(reply))
+        save(data)
+    return data["access_token"]
+
+
+def _api(data, url, **request):
+    """Call the API, refreshing the token once if Strava rejects it."""
+    try:
+        return _call(url, token=access_token(data), **request)
+    except StravaError as exc:
+        if exc.status != 401:
+            raise
+    try:
+        return _call(url, token=access_token(data, refresh=True), **request)
+    except StravaError as exc:
+        if exc.status == 401:
+            raise StravaError(f"{RELINK} {UPLOAD_BOX}", 401) from None
+        raise
+
+
+def disconnect():
+    """Revoke Spinlock's access if Strava can be reached, then delete the tokens but keep the app keys."""
+    data = load()
+    if not data:
+        return data
+    if linked(data):
+        try:
+            _call(REVOKE, {"token": data["refresh_token"], "token_type_hint": "refresh_token"},
+                  basic=(data["client_id"], data["client_secret"]))
+        except StravaError:
+            pass  # the tokens go anyway; strava.com/settings/apps can revoke them later
+    for key in ("access_token", "refresh_token", "expires_at", "athlete"):
+        data.pop(key, None)
+    save(data)
+    return data
+
+
+def ride_name(gpx: Path):
+    """The track name in a Spinlock GPX file, or None."""
+    with gpx.open("rb") as source:
+        head = source.read(4096).decode("utf-8", "replace")
+    found = re.search(r"<trk><name>(.*?)</name>", head)
+    return html.unescape(found.group(1)) if found else None
+
+
+def multipart(fields, filename, content):
+    """A multipart/form-data body and its Content-Type for *fields* plus one file."""
+    boundary = "spinlock-" + secrets.token_hex(16)
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+             for name, value in fields.items()]
+    filename = filename.replace('"', "")
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                 f'Content-Type: application/octet-stream\r\n\r\n'.encode() + content + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def upload(gpx, patience=120, sleep=time.sleep) -> str:
+    """Upload a finished ride and return its Strava activity address. Demo rides are refused."""
+    gpx = Path(gpx)
+    name = ride_name(gpx) or gpx.stem
+    if name.startswith("Demo - "):
+        raise StravaError("Demo rides use simulated sensors, so Spinlock never uploads them to Strava.")
+    data = load()
+    if not linked(data):
+        raise StravaError("Strava is not connected. Connect it in Settings > Strava.")
+    body, kind = multipart({
+        "data_type": "gpx.gz", "name": name.removeprefix("Virtual ride - "), "trainer": 1,
+        # VirtualRide keeps a virtual ride on real roads off outdoor segment leaderboards.
+        "sport_type": "VirtualRide",
+        "external_id": gpx.stem, "description": "Ridden in Spinlock",
+    }, gpx.name + ".gz", gzip.compress(gpx.read_bytes()))
+    status = _api(data, UPLOADS, body=body, kind=kind)
+    deadline = time.monotonic() + patience
+    while True:
+        if error := status.get("error"):
+            if "duplicate" in error.lower():
+                found = re.search(r"activit(?:y|ies)\D{0,3}(\d+)", error)
+                url = ACTIVITY + found.group(1) if found else "https://www.strava.com/athlete/training"
+                raise StravaError("This ride is already on Strava.", url=url)
+            raise StravaError(f"Strava could not import the ride: {html.unescape(re.sub('<[^>]+>', '', error))}")
+        if status.get("activity_id"):
+            return ACTIVITY + str(status["activity_id"])
+        if time.monotonic() > deadline:
+            raise StravaError("Strava is still processing the ride. It should appear in your feed shortly.")
+        sleep(2)  # Strava asks for at most one status check a second
+        status = _api(data, f"{UPLOADS}/{status.get('id_str') or status['id']}")
+
+
+def link_terminal():
+    """Set up Strava from the terminal: app keys, then approval in a browser or by pasting."""
+    from getpass import getpass
+
+    data = load()
+    print(f"""Spinlock uploads rides through your own Strava API application.
+  1. Open {APP_PAGE} and create an application (a Strava subscription is needed).
+     Any name works. Category: Training. Website: http://localhost
+  2. Set Authorization Callback Domain to: localhost
+  3. Copy the Client ID and Client Secret below. They are saved in {path()} (mode 0600).""")
+    client_id = input(f"Client ID [{data.get('client_id', '')}] > ").strip() or data.get("client_id", "")
+    secret = getpass("Client Secret (hidden, Enter keeps the saved one) > ").strip() or data.get("client_secret", "")
+    data = set_app(check_client_id(client_id), check_secret(secret))
+    with Login(data) as login:
+        print(f"\nOpen this address, sign in and choose Authorize. {UPLOAD_BOX}\n\n  {login.url}\n")
+        reply = None
+        if open_browser(login.url):
+            print("Waiting for the browser. Press Ctrl+C to paste the address instead.", flush=True)
+            try:
+                while (reply := login.poll()) is None:
+                    time.sleep(.2)
+            except KeyboardInterrupt:
+                print()
+        if reply is None:
+            print("On another device the last page will not load. That is expected: copy its address.")
+            reply = input("Paste the address from the browser > ")
+        data = login.finish(reply)
+    print(f"Connected as {data['athlete']}. Finished rides upload automatically.")

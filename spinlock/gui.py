@@ -10,7 +10,7 @@ import secrets
 import sys
 import time
 
-from . import config, journal
+from . import config, journal, strava
 from .bluetooth import scan_devices
 from .ride import Ride
 from .screen import Canvas, _render_world_hd, clock
@@ -614,11 +614,19 @@ class Window:
             self.text(label, 24, y + 12, 25)
             self.button(name, (220, y, 250, 44), shown)
             self.text(hints[name], 490, y + 14, 19, MUTED)
+        try:
+            account = strava.load()
+            shown = f"On: {account['athlete']}" if strava.linked(account) else "Set up"
+        except strava.StravaError:
+            shown = "Needs attention"
+        self.text("Strava", 24, 372, 25)
+        self.button("strava", (220, 360, 250, 44), shown)
+        self.text("Upload finished rides to your Strava account", 490, 374, 19, MUTED)
         if riding:
-            self.text("Weight and CdA apply now. Workout targets keep the FTP the ride started with.", 24, 368, 19, MINT)
+            self.text("Weight and CdA apply now. Workout targets keep the FTP the ride started with.", 24, 424, 19, MINT)
         if problem:
-            self.text_block(problem, 24, 400)
-        self.text(f"Saved in {config.path()}", 24, 497, 17, MUTED)
+            self.text_block(problem, 24, 452)
+        self.text(f"Saved in {config.path()}", 24, 510, 17, MUTED)
         self.button("done", (775, 532, 168, 44), "Done", primary=True)
         self.present()
 
@@ -637,6 +645,10 @@ class Window:
                 await asyncio.sleep(.05)
             if action in ("quit", "q", "escape", "done"):
                 return
+            if action == "strava":
+                await self.strava()
+                self.focus = "strava"
+                continue
             if action not in config.FIELDS:
                 continue
             label, unit, low, high, whole, optional = config.FIELDS[action]
@@ -709,6 +721,162 @@ class Window:
                 await self.dismiss()
         return None
 
+    def strava_page(self, data, problem=""):
+        self.header("STRAVA")
+        self.text("Strava uploads", 24, 58, 42)
+        if strava.linked(data):
+            self.text(f"Connected as {data['athlete']}", 24, 118, 34, MINT)
+            self.text_block("Rides upload when you finish them. Demo rides never do. If an upload fails, the GPX stays "
+                            "in exports/ and spinlock --strava-upload FILE sends it later.", 24, 162)
+            self.text("Auto-upload", 24, 262, 25)
+            self.button("auto", (220, 250, 250, 44), "On" if data.get("auto_upload", True) else "Off")
+            self.text("Off keeps rides on this computer only", 490, 264, 19, MUTED)
+            self.button("disconnect", (220, 312, 250, 44), "Disconnect")
+            self.text("Revokes Spinlock's access. Your app keys stay saved", 490, 326, 19, MUTED)
+        else:
+            # Spinlock has no shared Strava app, so each rider makes one: a minute's work on Strava.
+            steps = (
+                "1.  Sign in at Strava's API page. Creating an app needs a Strava subscription.",
+                "2.  Create an application. Any name, category Training, website http://localhost",
+                "3.  Set Authorization Callback Domain to  localhost",
+                "4.  Copy its Client ID and Client Secret into Enter keys below",
+                "5.  Select Connect and approve. Keep the box for uploading activities ticked.",
+            )
+            for row, step in enumerate(steps):
+                self.text(step, 24, 112 + row * 30, 22)
+            self.text(strava.APP_PAGE, 50, 270, 22, MINT)
+            keys = f"App keys saved: Client ID {data['client_id']}" if data.get("client_id") else "No app keys yet"
+            self.text(keys, 24, 306, 22, MUTED)
+            self.button("website", (24, 340, 210, 44), "Open API page")
+            self.button("keys", (246, 340, 180, 44), "Change keys" if data.get("client_id") else "Enter keys")
+            if data.get("client_id"):
+                self.button("connect", (438, 340, 160, 44), "Connect", primary=True)
+                self.button("forget", (610, 340, 180, 44), "Remove keys")
+        if problem:
+            self.text_block(problem, 24, 400)
+        self.text(f"Keys and tokens: {strava.path()} (plain text that only you can read)", 24, 510, 17, MUTED)
+        self.button("done", (775, 532, 168, 44), "Done", primary=True)
+        self.present()
+
+    async def strava(self):
+        """Set up, connect and disconnect Strava uploads with the rider's own API application."""
+        problem = ""
+        data = {}
+        with suppress(strava.StravaError):
+            data = strava.load()
+        self.focus = "done" if strava.linked(data) else "connect" if data.get("client_id") else "keys"
+        while not self.closed:
+            try:
+                data = strava.load()
+            except strava.StravaError as exc:
+                data, problem = {}, f"{exc} Enter keys replaces the file."
+            self.strava_page(data, problem)
+            while not (action := self.action()):
+                await asyncio.sleep(.05)
+            if action in ("quit", "q", "escape", "done"):
+                return
+            if action not in self.buttons:
+                continue
+            problem = ""
+            try:
+                if action == "website" and not strava.open_browser(strava.APP_PAGE):
+                    problem = f"No browser opened here. Visit {strava.APP_PAGE} on any device."
+                elif action == "keys":
+                    await self.strava_keys(data)
+                elif action == "connect":
+                    problem = await self.strava_connect(data)
+                elif action == "auto":
+                    strava.change(auto_upload=not data.get("auto_upload", True))
+                elif action == "disconnect":
+                    self.notice("Disconnecting", "Revoking Spinlock's access on Strava.", button=None)
+                    await self.during(asyncio.to_thread(strava.disconnect))
+                elif action == "forget":
+                    strava.forget()
+            except (strava.StravaError, OSError) as exc:
+                problem = str(exc)
+            self.focus = action if problem else {"website": "keys", "keys": "connect", "connect": "done",
+                                                 "disconnect": "connect", "forget": "keys"}.get(action, action)
+
+    async def strava_keys(self, data):
+        client_id = await self.prompt("Strava Client ID", "The number beside Client ID on your Strava API page.",
+                                      data.get("client_id", ""), strava.check_client_id, button="Next")
+        if client_id is None:
+            return
+        saved = data.get("client_secret") if client_id == data.get("client_id") else None
+        secret = await self.prompt(
+            "Strava Client Secret", "Copy the Client Secret from your Strava API page and paste it with Ctrl+V."
+            + (" Leave it empty to keep the saved one." if saved else ""),
+            check=lambda text: strava.check_secret(text) if text or not saved else saved, secret=True)
+        if secret is not None:
+            strava.set_app(client_id, secret)
+
+    async def strava_connect(self, data):
+        """Approve Spinlock on Strava. Returns a problem to show, or ""."""
+        with strava.Login(data) as login:
+            opened = strava.open_browser(login.url)
+            self.focus = "paste"
+            while not self.closed:
+                lead = ("Approve Spinlock in the browser that opened." if opened else
+                        "No browser opened here. Open this address on any device:")
+                self.notice("Connect Strava", f"{lead} {login.url}", button=None)
+                self.text_block("Approving on another device? Its last page will not load. Copy that page's "
+                                "address and select Paste address.", 33, 440)
+                self.button("cancel", (24, 532, 120, 44), "Back")
+                self.button("open", (156, 532, 200, 44), "Open browser")
+                self.button("paste", (743, 532, 200, 44), "Paste address", primary=True)
+                self.present()
+                if reply := login.poll():
+                    break
+                action = self.action()
+                if action in ("quit", "q", "escape", "cancel"):
+                    return ""
+                if action == "open":
+                    opened = strava.open_browser(login.url)
+                elif action == "paste":
+                    def pasted(text):
+                        login.code(text)  # raises StravaError, a ValueError, to keep the prompt open
+                        return text
+                    reply = await self.prompt("Paste the address", "Paste the whole address from the browser "
+                                              "after approving. It contains code=.", check=pasted, button="Connect")
+                    if reply:
+                        break
+                    self.focus = "paste"
+                await asyncio.sleep(.1)
+            else:
+                return ""
+            self.notice("Connecting", "Collecting the Strava sign-in.", button=None)
+            try:
+                await self.during(asyncio.to_thread(login.finish, reply))
+            except strava.StravaError as exc:
+                return str(exc)
+        return ""
+
+    async def upload(self, path):
+        """Send a finished ride to Strava and show where it went. The GPX stays on disk either way."""
+        while not self.closed:
+            self.notice("Uploading to Strava", f"Saved {path}. Esc stops waiting.", button=None)
+            try:
+                url = await self.during(asyncio.to_thread(strava.upload, path))
+                if url is None:
+                    return
+                title, detail, extra = "On Strava", f"{url}    The GPX stays in {path}.", "view"
+            except (strava.StravaError, OSError) as exc:
+                url = getattr(exc, "url", None)
+                title = "Already on Strava" if url else "Strava upload failed"
+                detail = f"{exc} The ride is saved in {path}."
+                if not url:
+                    detail += f" Retry now, or later with spinlock --strava-upload {path}"
+                extra = "view" if url else "retry"
+            self.notice(title, detail, "Close")
+            self.button(extra, (595, 532, 168, 44), "View on Strava" if extra == "view" else "Retry")
+            self.present()
+            while (action := self.action()) not in ("continue", "escape", "q", "space", "quit", "retry"):
+                if action == "view":
+                    strava.open_browser(url)
+                await asyncio.sleep(.05)
+            if action != "retry":
+                return
+
     async def garage(self):
         from .__main__ import restore
 
@@ -767,7 +935,7 @@ class Window:
 
 
 async def launch(args):
-    from .__main__ import run
+    from .__main__ import finished, run
 
     window = None
     try:
@@ -791,8 +959,11 @@ async def launch(args):
             window.notice("Connecting", args.trainer, button=None)
         path = await window.during(run(args, screen=window, route=route))
         if path and not window.closed and not args.duration:
-            window.notice("Ride saved", path, "Close")
-            await window.dismiss()
+            if finished(path) and strava.wants_upload(args.demo):
+                await window.upload(path)
+            else:
+                window.notice("Ride saved", path, "Close")
+                await window.dismiss()
         return 0
     except pg.error as exc:
         raise RuntimeError(f"Could not open the cycling display: {exc}") from exc
