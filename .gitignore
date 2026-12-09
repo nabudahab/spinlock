@@ -4,3 +4,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+android/.gradle/
+android/local.properties
+android/rust/target/
+.idea/

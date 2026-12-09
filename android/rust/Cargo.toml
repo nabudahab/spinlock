@@ -1,0 +1,24 @@
+[package]
+name = "spinlock-android"
+version = "0.1.0"
+edition = "2021"
+description = "JNI bridge between the Android app and the Spinlock engine"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+spinlock-engine = { path = "../../native/engine" }
+jni-sys = "=0.3.0"  # bare JNI declarations, no dependencies of its own
+
+# Its own workspace, so desktop builds of native/ never fetch Android-only crates.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"  # entry points catch panics and rethrow them as Java exceptions
+strip = true
