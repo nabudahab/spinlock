@@ -335,7 +335,7 @@ class Window:
         if self.stats:
             self.stats.frame()
 
-    def setup(self, route, preview, source, workout):
+    def setup(self, route, preview, source, workout, resume=False):
         self.header("RIDE SETUP")
         self.page.blit(preview, GARAGE_ROAD)
         self.text(route.name.split(" (")[0], 16, 488, 34)
@@ -349,6 +349,8 @@ class Window:
         self.button("source", (80, 558, 251, 35), source)
         self.text("WORKOUT", 353, 569, 16, MUTED)
         self.button("workout", (430, 558, 230, 35), workout)
+        if resume:
+            self.button("resume", (672, 558, 110, 35), "Resume")
         self.button("start", (792, 558, 151, 35), "Start ride    >", primary=True)
         self.present()
 
@@ -484,7 +486,13 @@ class Window:
         return None
 
     async def garage(self):
+        from .__main__ import restore, resumable
+
         args = self.args
+        try:
+            saved = resumable()
+        except (ValueError, OSError):
+            saved = None
         courses = list(COURSES)
         workouts = list(dict.fromkeys([None, "intervals", args.workout]))
         sensor = "Demo / scan sensors"
@@ -499,7 +507,7 @@ class Window:
                 loaded = args.route
             ftp = "set FTP" if args.trainer and not args.ftp else f"{args.ftp or 200} W"
             workout = "Free ride" if not args.workout else f"{Path(args.workout).stem} / {ftp}"
-            self.setup(route, preview, sensor, workout)
+            self.setup(route, preview, sensor, workout, saved is not None)
             while not (action := self.action()):
                 await asyncio.sleep(.05)
             if action in ("quit", "q", "escape"):
@@ -512,6 +520,15 @@ class Window:
             elif action == "source":
                 sensor = await self.sensors() or sensor
                 self.focus = "source"
+            elif action == "resume" and saved:
+                try:
+                    restore(args, saved)
+                except ValueError as exc:
+                    self.notice("Cannot resume", exc)
+                    await self.dismiss()
+                    self.focus = "resume"
+                    continue
+                return make_route(args.route, args.seed)
             elif action == "start":
                 args.demo = args.trainer is None
                 if args.workout and args.trainer and args.ftp is None:
@@ -519,6 +536,7 @@ class Window:
                     if args.ftp is None:
                         self.focus = "start"
                         continue
+                args.seed = seed  # record and replay the rolling course this preview showed
                 return route
         return None
 

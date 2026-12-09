@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 
-from . import TAGLINE
+from . import TAGLINE, journal
 from .bluetooth import Trainer, TrainerError, scan_devices
 from .ride import DemoSensors, GpxLog, Ride
 from .screen import Terminal, clean, clock
@@ -31,9 +31,42 @@ def options():
     p.add_argument("--ftp", type=int, help="functional threshold power in watts, for workout targets")
     p.add_argument("--mass", type=float, default=83, help="rider plus bike mass in kg (default: 83)")
     p.add_argument("--output", type=Path, help="new GPX path (default: timestamped file in exports/)")
-    p.add_argument("--duration", type=float, help="finish after this many active seconds")
+    p.add_argument("--duration", type=float, help="finish after this many more active seconds")
     p.add_argument("--fast", action="store_true", help="run a finite demo without waiting in real time")
+    p.add_argument("--resume", nargs="?", const="latest", metavar="RIDE.spin",
+                   help="carry on a stopped or crashed ride (default: the latest in exports/)")
     return p
+
+
+# Settings a resumed ride takes from its journal rather than the command line.
+RESTORED = ("route", "seed", "workout", "ftp", "mass", "output", "demo")
+
+
+def resumable(path="latest"):
+    """Read a journal that can still be ridden, or raise ValueError saying why not."""
+    path = journal.latest() if path == "latest" else Path(path)
+    if path is None:
+        raise ValueError("No saved ride to resume in exports/.")
+    saved = journal.read(path)
+    if saved.finished:
+        raise ValueError(f"The workout in {path} is already complete.")
+    return saved
+
+
+def restore(args, saved):
+    """Apply a journal's course, workout and sensors to *args* for a resumed ride."""
+    settings = saved.settings
+    if args.trainer and settings["demo"]:
+        raise ValueError("That ride used demo sensors. Resume it without --trainer.")
+    for name in ("route", "seed", "ftp", "mass", "demo"):
+        setattr(args, name, settings[name])
+    args.workout = settings["source"]
+    if settings["demo"]:
+        args.trainer = args.hr = None
+    else:  # --trainer and --hr each replace only their own saved sensor
+        args.trainer = args.trainer or settings["trainer"]
+        args.hr = args.hr or settings["hr"]
+    args.resume = saved
 
 
 def garage(args):
@@ -49,14 +82,23 @@ def garage(args):
   {d}'--------------------------------------------------'{r}
 
     {o}[1]{r}  Pair a Bluetooth trainer
-    {o}[2]{r}  Ride a simulated demo
-    {d}[q]{r}  Exit
-""")
-    choice = input("Start [1/2/q] > ").strip().lower()
+    {o}[2]{r}  Ride a simulated demo""")
+    try:
+        saved = resumable()
+    except (ValueError, OSError):
+        saved = None
+    if saved:
+        print(f"    {o}[3]{r}  Resume {clean(saved.summary())}")
+    print(f"    {d}[q]{r}  Exit\n")
+    choices = ("1", "2", "3") if saved else ("1", "2")
+    choice = input(f"Start [{'/'.join(choices)}/q] > ").strip().lower()
     if choice in ("q", ""):
         return False
-    if choice not in ("1", "2"):
-        raise ValueError("Choose 1 for a trainer or 2 for a demo.")
+    if choice not in choices:
+        raise ValueError("Choose 1 for a trainer or 2 for a demo" + (" or 3 to resume." if saved else "."))
+    if choice == "3":
+        restore(args, saved)
+        return True
     args.demo = choice == "2"
     courses = list(COURSES)
     for number, key in enumerate(courses, 1):
@@ -149,12 +191,18 @@ class RideControl:
         return self.last
 
 
-async def ride_loop(args, route, workout, trainer, log, ride, screen):
+async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_log=None, origin=None):
     control = RideControl(trainer)
     sensors = DemoSensors() if not trainer else None
+    if sensors and ride.watts is not None:
+        # Pick up a resumed demo at its last effort instead of the warm-up values.
+        sensors.power = float(ride.watts)
+        sensors.pulse = float(ride.hr or sensors.pulse)
     get_time = asyncio.get_running_loop().time
     paused = False
-    end = min(args.duration or math.inf, workout.duration if workout else math.inf)
+    end = min(ride.elapsed + (args.duration or math.inf), workout.duration if workout else math.inf)
+    origin = origin or log.start
+    resumed_at = ride.elapsed
     start_clock = get_time()
     previous_tick = start_clock
     last_sample = -math.inf
@@ -162,8 +210,11 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen):
 
     def record(now):
         nonlocal last_sample, last_time
-        stamp = log.start + timedelta(seconds=ride.elapsed if args.fast else now - start_clock)
+        offset = ride.elapsed - resumed_at if args.fast else now - start_clock
+        stamp = origin + timedelta(seconds=offset)
         if last_time is None or (stamp - last_time).total_seconds() >= 0.001:
+            if journal_log:
+                journal_log.append(stamp, ride, log.new_segment)
             log.append(stamp, route.at(ride.distance), ride)
             last_time = stamp
         last_sample = ride.elapsed
@@ -181,6 +232,9 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen):
                 break
             if key in (" ", "p"):
                 if not paused:
+                    # Close the segment at the last active moment, not when the pause ends.
+                    if last_time is not None and ride.elapsed > last_sample + 0.001:
+                        record(previous_tick)
                     if trainer:
                         await trainer.pause()
                     ride.speed = 0
@@ -243,7 +297,8 @@ async def run(args, screen=None, route=None):
         raise ValueError("--duration must be a positive, finite number of seconds.")
     if args.ftp is not None and not 0 < args.ftp <= MAX_WATTS:
         raise ValueError("--ftp must be a positive number of watts.")
-    if args.workout and args.ftp is None:
+    saved = getattr(args, "resume", None)  # a Journal, once main() or the garage restored it
+    if args.workout and args.ftp is None and not saved:
         if args.demo:
             args.ftp = 200
         elif screen is None and sys.stdin.isatty():
@@ -253,7 +308,10 @@ async def run(args, screen=None, route=None):
             args.ftp = int(raw_ftp)
         else:
             raise ValueError("Supply --ftp in watts for a live workout.")
-    workout = load_workout(args.workout, args.ftp) if args.workout else None
+    if saved:
+        workout = saved.workout
+    else:
+        workout = load_workout(args.workout, args.ftp) if args.workout else None
     seed = args.seed if args.seed is not None else secrets.randbelow(1_000_000)
     if route is None:
         route = make_route(args.route, seed)
@@ -264,21 +322,39 @@ async def run(args, screen=None, route=None):
             raise ValueError("Select --trainer NAME_OR_ADDRESS from --scan, or use --demo.")
     if not args.demo:
         print(f"Connecting to {clean(args.trainer)}...", flush=True)
-    ride = Ride()
+    ride = saved.ride() if saved else Ride()
+    ride.speed = 0  # a resumed ride restarts from a standstill
     log = None
     try:
         async with AsyncExitStack() as stack:
             trainer = None if args.demo else await stack.enter_async_context(Trainer(args.trainer, args.hr))
             preflight(workout, trainer)
-            start = datetime.now(timezone.utc)
-            prefix = "demo" if args.demo else "ride"
-            path = args.output or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx"
-            name = route.name + (f" / {workout.name}" if workout else "")
-            log = stack.enter_context(GpxLog(path, name, args.demo, start))
-            print(f"{clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}", flush=True)
+            origin = None
+            if saved:
+                start, path, name = saved.start, saved.gpx, saved.settings["name"]
+                log = stack.enter_context(GpxLog(path, name, args.demo, start, replace=True))
+                journal.replay(saved, route, log)
+                recorder = stack.enter_context(journal.JournalWriter(saved.path))
+                log.new_segment = True
+                # Never stamp a resumed sample before the last saved one, even if the clock moved back.
+                last = start + timedelta(seconds=saved.samples[-1].wall + 1) if saved.samples else start
+                origin = max(datetime.now(timezone.utc), last)
+            else:
+                start = datetime.now(timezone.utc)
+                prefix = "demo" if args.demo else "ride"
+                path = args.output or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx"
+                if path.suffix == journal.SUFFIX:
+                    raise ValueError(f"--output cannot end in {journal.SUFFIX}; that name is kept for the ride journal.")
+                name = route.name + (f" / {workout.name}" if workout else "")
+                log = stack.enter_context(GpxLog(path, name, args.demo, start))
+                settings = journal.settings_for(args, route.name, seed, workout, path, start)
+                recorder = stack.enter_context(journal.JournalWriter(path.with_suffix(journal.SUFFIX), settings))
+            action = "Resuming" if saved else "Recording"
+            print(f"{action} {clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}",
+                  flush=True)
             if screen is None:
                 screen = stack.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
-            await ride_loop(args, route, workout, trainer, log, ride, screen)
+            await ride_loop(args, route, workout, trainer, log, ride, screen, recorder, origin)
     finally:
         if log and log.count:
             print(f"Saved {log.path}  |  {clock(ride.elapsed)} active  |  "
@@ -293,6 +369,11 @@ def main(argv=None):
     try:
         if args.gui_stats and not args.gui:
             raise ValueError("--gui-stats requires --gui.")
+        if args.resume:
+            clash = [f"--{name}" for name in RESTORED if getattr(args, name) != parser.get_default(name)]
+            if clash:
+                raise ValueError(f"--resume takes {', '.join(clash)} from the saved ride.")
+            restore(args, resumable(args.resume))
         if args.gui and not args.scan:
             if args.fast:
                 raise ValueError("Use --duration to time a GUI ride. --fast is for offline replay.")

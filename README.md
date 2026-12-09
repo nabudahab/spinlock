@@ -114,6 +114,12 @@ The built-in **intervals** workout is 30 minutes, including a five-minute warmup
 
 The recorder saves timestamped GPX files in `exports/` with the virtual coordinates and elevation, sensor power, cadence and heart rate. A pause creates a separate track segment. Missing measurements are omitted. Use `--output path/to/new.gpx` to pick a destination. An existing file is protected from overwrite.
 
+### Resume a stopped ride
+
+Beside each GPX file the recorder keeps a ride journal with the same name and a `.spin` suffix. It is a compact binary log, far smaller than the GPX, holding the course and seed, the workout steps in watts, FTP, mass, sensors and one 24-byte record per second. It is written as you ride and synced to disk every 30 seconds, so a crash, a closed window or a power cut loses at most the last few samples.
+
+To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The terminal garage offers **[3] Resume** and the GUI setup screen shows a **Resume** button when a ride can be continued. Add `--gui` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass and demo mode. `--trainer` and `--hr` can replace the saved sensors on a live ride, and `--duration` counts the additional active seconds. A ride whose workout is complete cannot be resumed.
+
 For a real trainer session, use Strava's file upload. Check the activity classification, since Strava controls eligibility for Virtual Ride. If it appears as an outdoor ride, tag it **Indoor** to remove it from outdoor segment leaderboards. Simulator recordings have a **Demo** title and simulated sensor readings. [Strava's GPX extensions](https://developers.strava.com/docs/uploads/) · [Strava's virtual trainer guidance](https://support.strava.com/en-us/articles/15401857-virtual-trainer-activities-on-strava)
 
 ## Verify locally
