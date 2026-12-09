@@ -6,6 +6,7 @@ sensors) followed by one fixed-size binary record per sample. Positions are not 
 course and the distance ridden reproduce latitude, longitude and elevation, which is why a
 sample takes 24 bytes against roughly 200 in GPX.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
@@ -13,9 +14,12 @@ import math
 import os
 from pathlib import Path
 import struct
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
 import zlib
 
-from .ride import Ride
+from .ride import GpxLog, Ride, utc_stamp
+from .terrain import make_route
 from .workouts import Step, Workout
 
 MAGIC = b"SPNL\x01"
@@ -108,6 +112,8 @@ def read(path: Path) -> Journal:
             settings = json.loads(zlib.decompress(file.read(size)))
         except (zlib.error, ValueError) as exc:
             raise ValueError(f"{path} has a damaged header.") from exc
+        if not isinstance(settings, dict):
+            raise ValueError(f"{path} has a damaged header.")
         start = file.tell()
         body = file.read()
     samples = []
@@ -130,10 +136,111 @@ def replay(journal: Journal, route, log):
         log.append(journal.start + timedelta(seconds=sample.wall), route.at(sample.distance), sample)
 
 
-def latest(folder=Path("exports")) -> Path | None:
-    """The most recently written journal in *folder*, if any."""
-    journals = [p for p in Path(folder).glob("*" + SUFFIX) if p.is_file()]
-    return max(journals, key=lambda p: p.stat().st_mtime, default=None)
+@contextmanager
+def claim(path):
+    """Keep live recording, resume, export and removal mutually exclusive."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    busy = f"{path.name} is in use by another ride."
+    if os.name == "nt":
+        # Windows removes the exclusively created file even if the process dies.
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
+        except (FileExistsError, PermissionError) as exc:
+            raise ValueError(busy) from exc
+        try:
+            yield
+        finally:
+            os.close(fd)
+    else:
+        import fcntl
+        with lock.open("a") as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(busy) from exc
+            # Another owner could have unlinked this inode between open and flock.
+            if not os.fstat(file.fileno()).st_nlink:
+                raise ValueError(busy)
+            try:
+                yield
+            finally:
+                lock.unlink()
+
+
+def _export_is_complete(target, saved):
+    """Keep the original full-precision GPX if it contains the whole ride."""
+    ns = "{http://www.topografix.com/GPX/1/1}"
+    count = 0
+    start = last = None
+    try:
+        with target.open("r+b") as file:
+            for _, element in ET.iterparse(file):
+                if element.tag == ns + "metadata":
+                    start = element.findtext(ns + "time")
+                elif element.tag == ns + "trkpt":
+                    count += 1
+                    last = element.findtext(ns + "time")
+                    element.clear()
+            if start != utc_stamp(saved.start) or count != len(saved.samples) or not last:
+                return False
+            expected = saved.start + timedelta(seconds=saved.samples[-1].wall)
+            # Journal offsets are rounded to milliseconds, GPX timestamps truncated.
+            if abs((datetime.fromisoformat(last.replace("Z", "+00:00")) - expected).total_seconds()) > .002:
+                return False
+            os.fsync(file.fileno())
+            return True
+    except (FileNotFoundError, ET.ParseError, ValueError, TypeError):
+        return False
+
+
+def export_saved(path, *, completed_only=False):
+    """Publish the complete GPX before removing the only recovery copy."""
+    with claim(path):
+        saved = read(path)
+        if completed_only and not saved.finished:
+            return
+        if not saved.samples:
+            raise ValueError("This ride has no samples to export.")
+        target = saved.gpx
+        if target == path or target.with_suffix(SUFFIX) != path:
+            raise ValueError("The journal and its export must share a filename stem.")
+        if not _export_is_complete(target, saved):
+            route = make_route(saved.settings["route"], saved.settings["seed"])
+            with TemporaryDirectory(dir=path.parent) as tmp:
+                staged = Path(tmp) / target.name
+                with GpxLog(staged, saved.settings["name"], saved.settings["demo"], saved.start) as log:
+                    replay(saved, route, log)
+                    log.sync()
+                staged.replace(target)
+        path.unlink()
+        return target
+
+
+def cached_rides(folder=Path("exports")):
+    """Most recently modified first. Finish exports left by earlier versions."""
+    entries = []
+    for path in Path(folder).glob("*" + SUFFIX):
+        try:
+            if not path.is_file():
+                continue
+            modified = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+        label = path.name
+        try:
+            saved = read(path)
+            label = saved.summary()
+            if saved.finished and export_saved(path, completed_only=True):
+                continue
+        except FileNotFoundError:
+            if not path.exists():
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            # Keep a damaged or busy journal visible for the rider to manage.
+            pass
+        entries.append((modified, path, label))
+    return [(label, path) for _, path, label in sorted(entries, reverse=True)]
 
 
 def settings_for(args, route_name, seed, workout, gpx: Path, start: datetime) -> dict:

@@ -991,7 +991,7 @@ def _render_ascii_fallback(route, ride, workout, mode, paused, w, height, target
     step = workout.at(ride.elapsed) if workout else None
     state = "PAUSED" if paused else mode.upper()
     timer = clock(ride.elapsed)
-    controls = "[space] pause / resume    [q] save & finish"
+    controls = "[space] pause/resume   [q] save for later   [f] finish"
 
     chart = 2 if height < 22 else 3 if height < 32 else 4 if height < 44 else 5
     bars = chart if workout and height >= 22 else 0
@@ -1110,7 +1110,7 @@ def render(route, ride, workout, mode, paused, width, height, color=False, targe
 
     state = "PAUSED" if paused else mode.upper()
     timer = clock(ride.elapsed)
-    controls = "[space] pause / resume    [q] save & finish"
+    controls = "[space] pause/resume   [q] save for later   [f] finish"
 
     if height < 17 or w < 57:
         rows = [
@@ -1123,7 +1123,7 @@ def render(route, ride, workout, mode, paused, width, height, color=False, targe
         if step:
             effort = f"{target} W" if target is not None else "self-paced"
             rows.append((f"{clock(math.ceil(step.remaining))}  {effort}  {step.label}", GOLD))
-        rows.append(("[space] pause/resume  [q] save & quit", DIM))
+        rows.append(("[space] pause  [q] save  [f] finish", DIM))
         rows = rows[:max(1, height - 2)] if len(rows) >= height else rows
         c = Canvas(w, len(rows))
         for y, (text, fg) in enumerate(rows):

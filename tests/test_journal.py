@@ -61,10 +61,10 @@ class JournalTests(unittest.TestCase):
 
         # Riding on to the end of the workout leaves nothing to resume.
         self.assertEqual(quiet(["--resume", str(self.spin), "--fast", "--duration", "5000"])[0], 0)
-        self.assertTrue(journal.read(self.spin).finished)
-        code, err = quiet(["--resume", str(self.spin), "--fast", "--duration", "5"])
-        self.assertEqual(code, 1)
-        self.assertIn("already complete", err)
+        self.assertFalse(self.spin.exists())
+        final_stamps, segments = points(self.output)
+        self.assertGreater(len(final_stamps), len(stamps))
+        self.assertEqual(segments, 3)
 
     def test_a_torn_tail_is_dropped_and_new_samples_stay_aligned(self):
         self.assertEqual(quiet([*RIDE, "--duration", "20", "--output", str(self.output)])[0], 0)
@@ -106,14 +106,43 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("No saved ride", err)
             self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
-            older = journal.latest()
+            older = journal.cached_rides()[0][1]
             os.utime(older, (1, 1))
             self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
-            newest = journal.latest()
+            newest = journal.cached_rides()[0][1]
             self.assertNotEqual(newest, older)
             self.assertEqual(quiet(["--resume", "--fast", "--duration", "2"])[0], 0)
             self.assertEqual(journal.read(newest).samples[-1].elapsed, 5)
             self.assertEqual(len(journal.read(older).samples), 4)
+
+    def test_failed_export_and_busy_ride_preserve_both_files(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        self.output.write_bytes(b"<gpx")  # interrupted export needs rebuilding
+        original = self.output.read_bytes()
+        samples = journal.read(self.spin).samples
+        with journal.claim(self.spin), self.assertRaisesRegex(ValueError, "in use"):
+            journal.export_saved(self.spin)
+        with patch.object(Path, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            journal.export_saved(self.spin)
+        self.assertEqual(self.output.read_bytes(), original)
+        self.assertEqual(journal.read(self.spin).samples, samples)
+        self.output.unlink()
+        self.assertEqual(journal.export_saved(self.spin), self.output)
+        self.assertEqual(len(points(self.output)[0]), len(samples))
+        self.assertFalse(self.spin.exists())
+
+    def test_discovery_purges_old_completed_workouts_after_export(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        saved = journal.read(self.spin)
+        completed = self.spin.with_name("completed.spin")
+        settings = dict(saved.settings, gpx="completed.gpx")
+        ride = saved.ride()
+        ride.elapsed = saved.workout.duration
+        with journal.JournalWriter(completed, settings) as writer:
+            writer.append(saved.start, ride, False)
+        self.assertEqual([p for _, p in journal.cached_rides(self.spin.parent)], [self.spin])
+        self.assertFalse(completed.exists())
+        self.assertEqual(len(points(completed.with_suffix(".gpx"))[0]), 1)
 
     def test_output_cannot_take_the_journal_suffix(self):
         code, err = quiet([*RIDE, "--duration", "3", "--output", str(self.spin)])
@@ -122,11 +151,39 @@ class JournalTests(unittest.TestCase):
         self.assertFalse(self.spin.exists())
 
     @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
+    def test_manage_cached_rides_from_the_window(self):
+        from unittest.mock import AsyncMock
+        from spinlock.gui import Window
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            a, b = Path("exports/a.spin"), Path("exports/b.spin")
+            for path in (a, b):
+                self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(path.with_suffix(".gpx"))])[0], 0)
+            b.write_bytes(b"damaged")
+            window = Window(options().parse_args(["--gui"]))
+            self.addCleanup(window.close)
+            selections = iter([a, "finish", b, "remove", "cancel", b, "remove", "remove"])
+
+            async def select(title, choices, *args):
+                choice = next(selections)
+                self.assertTrue(choice == "cancel" or choice in [value for _, value in choices])
+                return choice
+
+            originals = {p: p.read_bytes() for p in Path("exports").glob("*.gpx")}
+            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            self.assertEqual(list(Path("exports").glob("*.spin")), [])
+            self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
     def test_garage_resume_button(self):
         from spinlock.gui import Window, pg
 
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
             self.assertEqual(quiet([*RIDE, "--route", "sugar-crash", "--seed", "3", "--duration", "3"])[0], 0)
+            earlier = journal.cached_rides()[0][1]
+            os.utime(earlier, (1, 1))
+            self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
             args = options().parse_args(["--gui"])
             window = Window(args)
             self.addCleanup(window.close)
@@ -134,11 +191,19 @@ class JournalTests(unittest.TestCase):
 
             def setup(*values):
                 original(*values)
-                self.assertIn("resume", window.buttons)
-                window.focus = "resume"
+                self.assertIn("rides", window.buttons)
+                window.focus = "rides"
                 pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_RETURN, mod=0))
 
-            with patch.object(window, "setup", setup):
+            choose = window.choose
+
+            async def select(title, choices, *args):
+                value = earlier if title == "Select a saved ride" else "resume"
+                index = next(i for i, (_, v) in enumerate(choices) if v == value)
+                pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_0 + index, mod=0))
+                return await choose(title, choices, *args)
+
+            with patch.object(window, "setup", setup), patch.object(window, "choose", select):
                 route = asyncio.run(asyncio.wait_for(window.garage(), 15))
             self.assertEqual((args.route, args.seed, args.demo), ("sugar-crash", 3, True))
             self.assertEqual(route.name, "Sugar Crash")

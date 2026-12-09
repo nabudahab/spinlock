@@ -209,7 +209,7 @@ fn demo(args: &[String]) {
         let mut key = [0u8; 1];
         if saved.is_some() && stdin.read(&mut key).unwrap_or(0) == 1 {
             match key[0] {
-                b'q' | b'Q' | 3 => break,
+                b'q' | b'Q' | b'f' | b'F' | 3 => break,
                 b' ' | b'p' | b'P' => {
                     paused = !paused;
                     if paused {

@@ -1157,7 +1157,7 @@ fn render_ascii_fallback(
     let step = workout.map(|wk| wk.at(ride.elapsed));
     let state = if paused { "PAUSED".to_string() } else { upper(mode) };
     let timer = clock(ride.elapsed);
-    let controls = "[space] pause / resume    [q] save & finish";
+    let controls = "[space] pause/resume   [q] save for later   [f] finish";
 
     let chart = if height < 22 {
         2
@@ -1406,7 +1406,7 @@ pub fn render(
 
     let state = if paused { "PAUSED".to_string() } else { upper(mode) };
     let timer = clock(ride.elapsed);
-    let controls = "[space] pause / resume    [q] save & finish";
+    let controls = "[space] pause/resume   [q] save for later   [f] finish";
     let tl = clen(&timer);
 
     if height < 17 || w < 57 {
@@ -1427,7 +1427,7 @@ pub fn render(
             };
             rows.push((format!("{}  {}  {}", clock(step.remaining.ceil()), effort, step.label), GOLD));
         }
-        rows.push(("[space] pause/resume  [q] save & quit".into(), DIM));
+        rows.push(("[space] pause  [q] save  [f] finish".into(), DIM));
         if rows.len() as i64 >= height {
             rows.truncate(1i64.max(height - 2) as usize);
         }

@@ -9,6 +9,7 @@ import secrets
 import sys
 import time
 
+from . import journal
 from .bluetooth import scan_devices
 from .ride import Ride
 from .screen import Canvas, _render_world_hd, clock
@@ -228,7 +229,9 @@ class Window:
 
     def key(self):
         action = self.action()
-        if action in ("quit", "q", "finish"):
+        if action in ("f", "finish"):
+            return "f"
+        if action in ("quit", "q", "save"):
             return "q"
         if action in ("space", "p", "pause", "escape"):
             return " "
@@ -321,8 +324,9 @@ class Window:
         self.text(clock(ride.elapsed), 536, 568, 29)
         self.text(f"{route.at(ride.distance).grade:+.1%} grade", 640, 548, 19)
         self.text(f"{ride.gain:.0f} m climbed", 640, 576, 18, MUTED)
-        self.button("pause", (760, 554, 81, 34), "Resume" if paused else "Pause")
-        self.button("finish", (851, 554, 95, 34), "Finish ride")
+        self.button("pause", (752, 544, 81, 26), "Resume" if paused else "Pause")
+        self.button("finish", (841, 544, 105, 26), "Finish ride")
+        self.button("save", (752, 573, 194, 26), "Save for later")
         if paused or workout:
             step = workout.at(ride.elapsed) if workout else None
             label = "Paused" if paused else f"{step.label}   {clock(step.remaining)}"
@@ -335,7 +339,7 @@ class Window:
         if self.stats:
             self.stats.frame()
 
-    def setup(self, route, preview, source, workout, resume=False):
+    def setup(self, route, preview, source, workout):
         self.header("RIDE SETUP")
         self.page.blit(preview, GARAGE_ROAD)
         self.text(route.name.split(" (")[0], 16, 488, 34)
@@ -349,8 +353,7 @@ class Window:
         self.button("source", (80, 558, 251, 35), source)
         self.text("WORKOUT", 353, 569, 16, MUTED)
         self.button("workout", (430, 558, 230, 35), workout)
-        if resume:
-            self.button("resume", (672, 558, 110, 35), "Resume")
+        self.button("rides", (672, 558, 110, 35), "Saved rides")
         self.button("start", (792, 558, 151, 35), "Start ride    >", primary=True)
         self.present()
 
@@ -404,16 +407,21 @@ class Window:
                 with suppress(asyncio.CancelledError):
                     await task
 
-    async def choose(self, title, choices):
-        """Page through named sensors with mouse, Tab/Enter, or the arrow keys."""
+    async def choose(self, title, choices, section="SENSORS", detail=None):
+        """Choose a row using the mouse, keyboard focus or page arrows."""
         page = 0
+        if section != "SENSORS":
+            self.focus = "cancel"
         while not self.closed:
-            self.header("SENSORS")
-            self.text(title, 24, 69, 42)
+            self.header(section)
+            self.text(title, 24, 52, 42)
+            if detail:
+                self.text(detail, 24, 99, 21, MUTED)
             for row, (label, value) in enumerate(choices[page*6:page*6+6]):
                 self.button(str(page*6+row), (24, 133+row*54, 912, 44), label)
             self.button("cancel", (24, 523, 108, 40), "Back")
-            self.button("rescan", (147, 523, 108, 40), "Rescan")
+            if section == "SENSORS":
+                self.button("rescan", (147, 523, 108, 40), "Rescan")
             if page:
                 self.button("left", (681, 523, 120, 40), "Previous")
             if (page+1)*6 < len(choices):
@@ -485,14 +493,55 @@ class Window:
                 return int(value)
         return None
 
+    async def saved_rides(self):
+        """Manage recovery files without pairing sensors or starting a ride."""
+        while not self.closed:
+            self.notice("Saved rides", "Reading ride cache…", button=None)
+            entries = await self.during(asyncio.to_thread(journal.cached_rides))
+            if entries is None:
+                return None
+            if not entries:
+                self.notice("No saved rides", "Stopped rides in exports/ will appear here.", "Back")
+                await self.dismiss()
+                return None
+            path = await self.choose("Select a saved ride", entries, "SAVED RIDES")
+            if path == "cancel":
+                return None
+            try:
+                saved = journal.read(path)
+                detail = saved.summary()
+                actions = [] if saved.finished else [("Resume ride", "resume")]
+                actions.append(("Finish ride and export GPX", "finish"))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                detail = f"Cannot read ride: {exc}"
+                actions = []
+            actions.append(("Remove from ride cache", "remove"))
+            action = await self.choose(path.name, actions, "SAVED RIDES", detail)
+            try:
+                if action == "resume":
+                    return saved
+                if action == "finish":
+                    self.notice("Finishing ride", "Writing GPX…", button=None)
+                    target = await self.during(asyncio.to_thread(journal.export_saved, path))
+                    if target is None:
+                        return None
+                    self.notice("Ride exported", str(target), "Back")
+                    await self.dismiss()
+                if action == "remove":
+                    confirm = await self.choose("Remove this cached ride?", [("Remove cached ride", "remove")],
+                                                "SAVED RIDES", f"{path.name} will be deleted. Any GPX is kept.")
+                    if confirm == "remove":
+                        with journal.claim(path):
+                            path.unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.notice("Cannot update ride", exc, "Back")
+                await self.dismiss()
+        return None
+
     async def garage(self):
-        from .__main__ import restore, resumable
+        from .__main__ import restore
 
         args = self.args
-        try:
-            saved = resumable()
-        except (ValueError, OSError):
-            saved = None
         courses = list(COURSES)
         workouts = list(dict.fromkeys([None, "intervals", args.workout]))
         sensor = "Demo / scan sensors"
@@ -507,7 +556,7 @@ class Window:
                 loaded = args.route
             ftp = "set FTP" if args.trainer and not args.ftp else f"{args.ftp or 200} W"
             workout = "Free ride" if not args.workout else f"{Path(args.workout).stem} / {ftp}"
-            self.setup(route, preview, sensor, workout, saved is not None)
+            self.setup(route, preview, sensor, workout)
             while not (action := self.action()):
                 await asyncio.sleep(.05)
             if action in ("quit", "q", "escape"):
@@ -520,13 +569,16 @@ class Window:
             elif action == "source":
                 sensor = await self.sensors() or sensor
                 self.focus = "source"
-            elif action == "resume" and saved:
+            elif action == "rides":
+                saved = await self.saved_rides()
+                self.focus = "rides"
+                if saved is None:
+                    continue
                 try:
                     restore(args, saved)
                 except ValueError as exc:
                     self.notice("Cannot resume", exc)
                     await self.dismiss()
-                    self.focus = "resume"
                     continue
                 return make_route(args.route, args.seed)
             elif action == "start":
