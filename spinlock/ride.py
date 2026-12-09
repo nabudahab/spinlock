@@ -50,11 +50,12 @@ def utc_stamp(when):
 
 class GpxLog:
     """Crash-safe GPX 1.1 writer that rewrites closing tags after every sample."""
-    __slots__ = ("path", "start", "name", "file", "count", "new_segment")
+    __slots__ = ("path", "start", "name", "file", "count", "new_segment", "replace")
     footer = b'</trkseg></trk></gpx>\n'
 
-    def __init__(self, path: Path, name: str, demo: bool, start: datetime):
+    def __init__(self, path: Path, name: str, demo: bool, start: datetime, replace=False):
         self.path = path
+        self.replace = replace
         self.start = start
         self.name = ("Demo - " if demo else "Virtual ride - ") + name
         self.file = None
@@ -64,7 +65,8 @@ class GpxLog:
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive create ("xb") guarantees we never overwrite an existing ride file.
-        self.file = self.path.open("xb")
+        # A resumed ride rebuilds its own GPX from the journal, so it replaces it.
+        self.file = self.path.open("wb" if self.replace else "xb")
         try:
             self.file.write((
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -114,5 +116,5 @@ class GpxLog:
         if self.file is not None:
             self.file.close()
             self.file = None
-        if not self.count:
+        if not self.count and not self.replace:
             self.path.unlink(missing_ok=True)
