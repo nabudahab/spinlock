@@ -1,0 +1,110 @@
+"""Drive the SDL garage and ride with real keyboard and mouse events."""
+import asyncio
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+from spinlock.__main__ import options
+
+
+@unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
+class GuiTests(unittest.TestCase):
+    def test_select_course_pause_resume_and_save(self):
+        from spinlock.gui import Window, launch, pg
+
+        states = []
+        previews = []
+        notices = []
+        setup, draw, notice = Window.setup, Window.draw, Window.notice
+
+        def key(code):
+            pg.event.post(pg.event.Event(pg.KEYDOWN, key=code, mod=0))
+
+        def show_setup(window, route, *args):
+            setup(window, route, *args)
+            previews.append(route.name)
+            key(pg.K_RIGHT if len(previews) == 1 else pg.K_RETURN)
+
+        def ride_frame(window, route, ride, workout, mode, paused, **kwargs):
+            draw(window, route, ride, workout, mode, paused, **kwargs)
+            states.append(paused)
+            if len(states) <= 2:
+                key(pg.K_SPACE)
+            else:
+                area = window.area
+                x, y = window.buttons["finish"].center
+                pos = (area.x + x * area.w // 960, area.y + y * area.h // 600)
+                pg.event.post(pg.event.Event(pg.MOUSEBUTTONDOWN, button=1, pos=pos))
+
+        def message(window, title, *args, **kwargs):
+            notice(window, title, *args, **kwargs)
+            notices.append(title)
+            if title == "Ride saved":
+                key(pg.K_RETURN)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            output = Path(tmp) / "gui.gpx"
+            args = options().parse_args(["--gui", "--seed", "425", "--output", str(output)])
+            with patch.object(Window, "setup", show_setup), patch.object(Window, "draw", ride_frame), \
+                 patch.object(Window, "notice", message), redirect_stdout(io.StringIO()):
+                self.assertEqual(asyncio.run(asyncio.wait_for(launch(args), 20)), 0)
+            self.assertEqual(args.route, "rolling")
+            self.assertEqual(len(previews), 2)
+            self.assertEqual(states, [False, True, False])
+            self.assertIn("Ride saved", notices)
+            self.assertEqual(len(ET.parse(output).findall(".//{*}trkseg")), 2)
+
+    def test_without_native_library(self):
+        from spinlock.gui import launch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            output = Path(tmp) / "python.gpx"
+            args = options().parse_args(["--gui", "--demo", "--duration", "0.15",
+                                         "--workout", "intervals", "--output", str(output)])
+            with patch("spinlock.gui.native_engine", return_value=None), redirect_stdout(io.StringIO()):
+                self.assertEqual(asyncio.run(launch(args)), 0)
+            self.assertTrue(ET.parse(output).findall(".//{*}trkpt"))
+
+    def test_live_setup_requires_ftp_and_can_pair_a_strap(self):
+        from spinlock.bluetooth import Device
+        from spinlock.gui import Window, pg
+        from unittest.mock import AsyncMock
+
+        args = options().parse_args(["--gui", "--workout", "intervals"])
+        devices = [Device("Bike", "bike", ("trainer",)), Device("Chest strap", "hr", ("heart-rate",)),
+                   Device("Headset", "headset", ())]
+        with patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            window = Window(args)
+            self.addCleanup(window.close)
+            stages = iter(["source", "start"])
+            original_setup, original_notice = window.setup, window.notice
+
+            def setup(*values):
+                original_setup(*values)
+                window.focus = next(stages)
+                pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_RETURN, mod=0))
+
+            async def choose(title, choices):
+                self.assertNotIn("headset", dict(choices).values())
+                return choices[1][1]
+
+            prompted = False
+            def notice(title, *values, **kwargs):
+                nonlocal prompted
+                original_notice(title, *values, **kwargs)
+                if title == "Functional threshold power" and not prompted:
+                    prompted = True
+                    for code in (pg.K_2, pg.K_3, pg.K_5, pg.K_RETURN):
+                        pg.event.post(pg.event.Event(pg.KEYDOWN, key=code, mod=0))
+
+            with patch.object(window, "setup", setup), patch.object(window, "choose", choose), \
+                 patch.object(window, "notice", notice), patch("spinlock.gui.scan_devices", AsyncMock(return_value=devices)):
+                self.assertIsNotNone(asyncio.run(asyncio.wait_for(window.garage(), 15)))
+            self.assertTrue(prompted)
+            self.assertEqual((args.demo, args.trainer, args.hr, args.ftp), (False, "bike", "hr", 235))

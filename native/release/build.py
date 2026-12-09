@@ -4,7 +4,7 @@
 
 Needs Rust (cargo) and, in the running Python, PyInstaller and Spinlock's dependencies:
 
-    python -m pip install pyinstaller .
+    python -m pip install pyinstaller ".[gui]"
 
 The result is ``build/release/spinlock-<version>-<os>-<arch>.zip`` on Windows (``spinlock.exe``)
 and ``.tar.gz`` elsewhere (``spinlock``), each with the instructions in README.md. PyInstaller

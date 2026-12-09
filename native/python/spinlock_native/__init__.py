@@ -81,6 +81,10 @@ class Engine:
                                         ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_double,
                                         ctypes.c_void_p, ctypes.c_size_t]
         lib.sl_render_world.restype = ctypes.c_int64
+        self.landscape_supported = hasattr(lib, "sl_render_world_layer")
+        if self.landscape_supported:
+            lib.sl_render_world_layer.argtypes = [*lib.sl_render_world.argtypes, ctypes.c_int32]
+            lib.sl_render_world_layer.restype = ctypes.c_int64
         self.version = lib.sl_version().decode()
         # Engine copies of the most recent routes and workouts, by object identity. Route and
         # Workout use __slots__ and take no weak references, so each entry holds its object (and
@@ -185,14 +189,19 @@ class Engine:
             raise self._error("render failed")
         return ctypes.string_at(frame, size.value).decode()
 
-    def render_world(self, route, ride, workout, paused, width, height, ftp=None):
+    def render_world(self, route, ride, workout, paused, width, height, ftp=None, *, landscape_only=False):
         """The 3D world's pixel rows (``width`` x ``2 * height`` RGB bytes), as ``_render_world_hd`` paints them."""
         need = width * height * 2 * 3
         out = (ctypes.c_uint8 * need)()
         ride_c = self._ride(ride)
-        rows = self.lib.sl_render_world(self.route(route), self.workout(workout), ctypes.byref(ride_c),
-                                        1 if paused else 0, width, height, 1 if ftp else 0,
-                                        float(ftp) if ftp else 0.0, out, need)
+        args = (self.route(route), self.workout(workout), ctypes.byref(ride_c), int(paused),
+                width, height, int(bool(ftp)), float(ftp or 0), out, need)
+        if landscape_only:
+            if not self.landscape_supported:
+                raise Unsupported("This renderer predates the GUI landscape layer")
+            rows = self.lib.sl_render_world_layer(*args, 1)
+        else:
+            rows = self.lib.sl_render_world(*args)
         if rows < 0:
             raise self._error("render_world failed")
         return bytes(out)

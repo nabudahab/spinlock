@@ -1,0 +1,564 @@
+"""A small SDL cycling display. Both ride screens share the same ride loop."""
+import asyncio
+from contextlib import suppress
+from itertools import chain
+import os
+from pathlib import Path
+import platform
+import secrets
+import sys
+import time
+
+from .bluetooth import scan_devices
+from .ride import Ride
+from .screen import Canvas, _render_world_hd, clock
+from .terrain import COURSES, make_route
+from .workouts import MAX_WATTS
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+try:
+    import pygame as pg
+except ImportError as exc:
+    raise RuntimeError("Install the GUI extra with python -m pip install -e '.[gui]'.") from exc
+
+W, H = 960, 600
+GARAGE_ROAD = pg.Rect(0, 36, W, 444)
+ROAD = pg.Rect(0, 36, W, 504)
+INK, DECK, LINE = "#12231f", "#1d322c", "#3c5147"
+PAPER, MUTED, ORANGE, MINT = "#f6f0d6", "#bbcbba", "#ffa064", "#b4dc9a"
+
+
+def native_engine():
+    try:
+        try:
+            from spinlock_native import Engine
+        except ModuleNotFoundError:
+            from native.python.spinlock_native import Engine
+    except ImportError:
+        return None
+    override = os.getenv("SPINLOCK_ENGINE")
+    candidates = [override]
+    if not override and sys.platform == "linux" and platform.machine() == "aarch64":
+        colab = Path(__file__).resolve().parents[1] / "build/gui/libspinlock_engine.so"
+        if colab.is_file():
+            candidates.insert(0, colab)
+    if not override:
+        names = {"win32": "spinlock_engine.dll", "darwin": "libspinlock_engine.dylib"}
+        local = Path(__file__).resolve().parents[1] / "native/target/release" / names.get(sys.platform, "libspinlock_engine.so")
+        if local.is_file():
+            candidates.insert(-1, local)
+    for candidate in candidates:
+        try:
+            engine = Engine(candidate)
+        except OSError:
+            continue
+        if engine.landscape_supported:
+            engine.KEEP = 1
+            return engine
+        engine.close()
+    return None
+
+
+def rider_sprite(phase, blink):
+    """Rear view at the GUI's pixel pitch. The feet are half a crank turn apart."""
+    sprite = pg.Surface((25, 32), pg.SRCALPHA)
+    tire, bib, seam = "#17232a", "#283545", "#465263"
+    skin, light, shoe = "#bf8264", "#f0bf94", "#efe8d6"
+    pg.draw.ellipse(sprite, (12, 20, 20, 100), (3, 28, 20, 3))
+    pg.draw.ellipse(sprite, tire, (10, 17, 5, 13))
+    pg.draw.line(sprite, "#849198", (12, 23), (12, 28))
+    for side, offset in ((-1, (0, -2, -4, -2)[phase]), (1, (-4, -2, 0, -2)[phase])):
+        x = 12 + side*4
+        pg.draw.line(sprite, seam, (12, 20), (x, 25+offset), 2)
+        pg.draw.line(sprite, bib, (12+side*3, 15), (x, 20+offset//2), 4)
+        pg.draw.line(sprite, skin, (x, 20+offset//2), (x, 24+offset), 3)
+        pg.draw.line(sprite, light, (x-1, 21+offset//2), (x-1, 23+offset))
+        pg.draw.rect(sprite, shoe, (x-1, 24+offset, 4, 2))
+    pg.draw.rect(sprite, tire, (8, 17, 9, 2))
+    pg.draw.rect(sprite, "#ed5143" if blink else "#872f32", (11, 19, 3, 1))
+    # Left-lit helmet, jersey pockets and bent elbows, in the TUI rider's colors.
+    colors = {"w":"#fff3db", "h":"#cbd3cf", "v":"#788489", "n":skin,
+              "a":light, "o":"#ed792d", "s":"#ba4d25", "y":"#ffac58",
+              "b":bib, "d":tire, "g":seam}
+    body = (
+        ".......wwwh......", "......wwvwhh.....", "......whvwhv.....",
+        ".......hnnv......", "......yanaso.....", "....yyoooooss....",
+        "...yyyooooooss...", "..ayyoowwwwooso..", "..aaoyyyyyyossn..",
+        ".aannooooooosnna.", ".an.oyyyyyoss.na.", ".nd.oyooyooss.dn.",
+        "..d..sssssss..d..", ".....gbbbbbs.....", ".....gbbbbbb.....",
+        "......bbdbb......",
+    )
+    for y, row in enumerate(body):
+        for x, pixel in enumerate(row):
+            if pixel != ".":
+                sprite.set_at((x+4, y+1), colors[pixel])
+    return pg.transform.scale(sprite, (75, 96))
+
+
+class FrameStats:
+    """Count presented frames and sample Linux resource counters every five seconds."""
+
+    @staticmethod
+    def system_cpu():
+        with open("/proc/stat") as source:
+            # guest and guest_nice are already included in user and nice.
+            ticks = [int(n) for n in source.readline().split()[1:9]]
+        return sum(ticks), ticks[3] + ticks[4]
+
+    def reset(self):
+        self.wall, self.cpu, self.frames = time.monotonic(), time.process_time(), 0
+        if sys.platform.startswith("linux"):
+            self.total, self.idle = self.system_cpu()
+
+    def frame(self):
+        self.frames += 1
+        dt = time.monotonic() - self.wall
+        if dt < 5:
+            return
+        usage = (time.process_time() - self.cpu) * 100 / dt
+        fields = [f"{self.frames / dt:.1f} FPS", f"process CPU {usage:.1f}%"]
+        if sys.platform.startswith("linux"):
+            total, idle = self.system_cpu()
+            busy = 1 - (idle - self.idle) / max(1, total - self.total)
+            fields.append(f"system CPU {busy:.1%}")
+            for filename, key, name in (("/proc/self/status", "VmRSS:", "RSS"),
+                                        ("/proc/meminfo", "MemAvailable:", "system available")):
+                with open(filename) as source:
+                    value = next(int(line.split()[1]) for line in source if line.startswith(key))
+                fields.append(f"{name} {value / 1024:.1f} MiB")
+        print(" | ".join(fields), flush=True)
+        self.reset()
+
+
+class Window:
+    def __init__(self, args):
+        self.args = args
+        pg.display.init()
+        pg.font.init()
+        self.engine = native_engine()
+        self.frame_period = 1 / 30
+        self.canvas = Canvas(320, 1)
+        if self.engine is None:
+            self.use_python("Native GUI renderer unavailable")
+        self.page = pg.Surface((W, H), depth=32)
+        self.riders = {(p, b): rider_sprite(p, b) for p in range(4) for b in (False, True)}
+        self.graph_route = None
+        self.stats = FrameStats() if args.gui_stats else None
+        self.buttons = {}
+        self.focus = None
+        self.closed = False
+        desktop = pg.display.get_desktop_sizes()[0]
+        scale = min(1, desktop[0] / W, desktop[1] / H)
+        self.display = pg.display.set_mode((int(W * scale), int(H * scale)), pg.RESIZABLE)
+        pg.display.set_caption("Spinlock")
+        if pg.display.get_driver() in ("dummy", "offscreen") and not os.environ.get("SDL_VIDEODRIVER"):
+            raise RuntimeError("No display is connected. Open Spinlock from a graphical session.")
+        self.windowed = self.display.get_size()
+        self.fullscreen = False
+        self.area = self.display.get_rect()
+        self.fonts = {}
+
+    def use_python(self, reason):
+        if self.engine:
+            self.engine.close()
+        self.engine = None
+        self.frame_period = 1 / 15
+        self.canvas = Canvas(160, 1)
+        print(f"{reason}. Using the Python renderer. Run native/tools/colab-pi.sh for the Pi renderer.",
+              file=sys.stderr, flush=True)
+
+    def close(self):
+        if self.engine:
+            self.engine.close()
+        pg.quit()
+
+    def text(self, value, x, y, size=15, color=PAPER, right=False):
+        # The aliased SDL font stays sharp when enlarged with the scene.
+        if size not in self.fonts:
+            self.fonts[size] = pg.font.Font(None, size)
+        label = self.fonts[size].render(str(value), False, color)
+        self.page.blit(label, (x - label.get_width() if right else x, y))
+        return label.get_width()
+
+    def present(self):
+        bounds = self.display.get_rect()
+        pitch = min(bounds.w // 320, bounds.h // 200)
+        self.area = (pg.Rect(0, 0, 320*pitch, 200*pitch) if pitch else self.page.get_rect().fit(bounds))
+        self.area.center = bounds.center
+        if bounds.size == self.page.get_size():
+            self.display.blit(self.page, (0, 0))
+        elif self.area.width and self.area.height:
+            self.display.fill(INK)
+            pg.transform.scale(self.page, self.area.size, self.display.subsurface(self.area))
+        pg.display.flip()
+
+    def action(self):
+        """One user action per tick. Preserve queued input following that action."""
+        while event := pg.event.poll():
+            if event.type == pg.QUIT:
+                self.closed = True
+                return "quit"
+            if event.type in (pg.WINDOWEXPOSED, pg.WINDOWRESIZED, pg.WINDOWRESTORED):
+                self.present()
+            if event.type == pg.KEYDOWN:
+                if event.key == pg.K_F11:
+                    if not self.fullscreen:
+                        self.windowed = self.display.get_size()
+                    self.fullscreen = not self.fullscreen
+                    size = (0, 0) if self.fullscreen else self.windowed
+                    self.display = pg.display.set_mode(size, pg.FULLSCREEN if self.fullscreen else pg.RESIZABLE)
+                    self.present()
+                    continue
+                if event.key == pg.K_TAB and self.buttons:
+                    keys = list(self.buttons)
+                    index = keys.index(self.focus) if self.focus in keys else -1
+                    self.focus = keys[(index + (-1 if event.mod & pg.KMOD_SHIFT else 1)) % len(keys)]
+                    return "focus"
+                if event.key == pg.K_RETURN:
+                    return self.focus or "start"
+                return pg.key.name(event.key)
+            if event.type == pg.MOUSEBUTTONDOWN and event.button == 1 and self.area.collidepoint(event.pos):
+                point = ((event.pos[0] - self.area.x) * W / self.area.w,
+                         (event.pos[1] - self.area.y) * H / self.area.h)
+                for name, rect in self.buttons.items():
+                    if rect.collidepoint(point):
+                        self.focus = name
+                        return name
+        return ""
+
+    def key(self):
+        action = self.action()
+        if action in ("quit", "q", "finish"):
+            return "q"
+        if action in ("space", "p", "pause", "escape"):
+            return " "
+        return ""
+
+    def button(self, name, bounds, title, primary=False):
+        rect = self.buttons[name] = pg.Rect(bounds)
+        fill = ORANGE if primary else DECK
+        pg.draw.rect(self.page, fill, rect)
+        pg.draw.rect(self.page, PAPER if self.focus == name else (ORANGE if primary else LINE), rect, 1)
+        clip = self.page.get_clip()
+        self.page.set_clip(rect.inflate(-8, 0))
+        self.text(title, rect.x + 10, rect.centery - 8, 21, INK if primary else PAPER)
+        self.page.set_clip(clip)
+
+    def header(self, mode, course=""):
+        self.buttons.clear()
+        self.page.fill(INK)
+        for x in (14, 22, 30):
+            pg.draw.polygon(self.page, ORANGE, [(x, 24), (x+6, 11), (x+10, 11), (x+4, 24)])
+        self.text("SPINLOCK", 49, 6, 31)
+        if course:
+            pg.draw.line(self.page, LINE, (188, 8), (188, 28))
+            self.text(course, 201, 10, 21)
+        self.text(mode, W - 17, 10, 20, MINT, right=True)
+
+    def world(self, route, ride, workout=None, paused=True, area=ROAD):
+        w = self.canvas.w
+        rows = round(area.height * w / (2 * area.width))
+        if self.engine:
+            try:
+                pixels = self.engine.render_world(route, ride, workout, paused, w, rows, self.args.ftp,
+                                                  landscape_only=True)
+            except RuntimeError as exc:
+                self.use_python(str(exc))
+                return self.world(route, ride, workout, paused, area)
+        else:
+            step = workout.at(ride.elapsed) if workout else None
+            buffer = _render_world_hd(self.canvas, 0, rows, route, ride, paused, step, workout,
+                                      self.args.ftp, landscape_only=True)
+            pixels = bytes(chain.from_iterable(chain.from_iterable(buffer.px)))
+        scene = pg.image.frombuffer(pixels, (w, rows * 2), "RGB")
+        pg.transform.scale(scene.convert(self.page), area.size, self.page.subsurface(area))
+        phase = 0 if paused else int(ride.elapsed * (ride.cadence or 0) / 15) % 4
+        sway = 0
+        if not paused and route.at(ride.distance).grade >= .06 and (ride.watts or 0) >= 170:
+            sway = (-2, 0, 2, 0)[phase]
+        blink = not paused and int(ride.elapsed * 3.5) % 2 == 0
+        rider = self.riders[phase, blink]
+        self.page.blit(rider, rider.get_rect(midbottom=(area.centerx + area.w//10 + sway, area.bottom-13)))
+
+    def profile(self, route, distance, x, y, width=207, height=28):
+        """Cache the course silhouette. Only its position marker moves."""
+        if self.graph_route != (route, width, height):
+            self.graph_route = (route, width, height)
+            self.graph = pg.Surface((width, height))
+            self.graph.fill(INK)
+            heights = [route.at(route.length * i / (width-1)).elevation for i in range(width)]
+            low, high = min(heights), max(heights)
+            for i, h in enumerate(heights):
+                top = height-2 - round((h - low) * (height-4) / max(high - low, 1))
+                pg.draw.line(self.graph, LINE, (i, top), (i, height-1))
+                self.graph.set_at((i, top), MINT)
+        self.page.blit(self.graph, (x, y))
+        mark = x + round((distance % route.length) / route.length * (width-1))
+        pg.draw.line(self.page, ORANGE, (mark, y), (mark, y+height-1), 2)
+
+    def draw(self, route, ride, workout, mode, paused, target=None):
+        self.header("PAUSED" if paused else mode, route.name.split(" (")[0])
+        self.world(route, ride, workout, paused)
+        self.text(f"LAP {1 + int(ride.distance // route.length):02d}    {ride.distance/1000:.2f} KM",
+                  490, 11, 18, MUTED)
+        self.profile(route, ride.distance, 651, 8, 118, 20)
+        for x, label, value, unit, color in (
+            (14, "POWER", ride.watts, "W", ORANGE),
+            (149, "SPEED", f"{ride.speed * 3.6:.1f}", "km/h", PAPER),
+            (285, "CADENCE", ride.cadence, "rpm", PAPER),
+            (407, "HEART RATE", ride.hr, "bpm", MINT)
+        ):
+            if x != 14:
+                pg.draw.line(self.page, LINE, (x-10, 548), (x-10, 592))
+            self.text(label, x, 546, 17, MUTED)
+            if value is None:
+                value = "--"
+            elif isinstance(value, float):
+                value = round(value)
+            width = self.text(value, x, 560, 43, color)
+            self.text(unit, x + width + 4, 577, 19, MUTED)
+        self.text("RIDE TIME", 536, 546, 17, MUTED)
+        self.text(clock(ride.elapsed), 536, 568, 29)
+        self.text(f"{route.at(ride.distance).grade:+.1%} grade", 640, 548, 19)
+        self.text(f"{ride.gain:.0f} m climbed", 640, 576, 18, MUTED)
+        self.button("pause", (760, 554, 81, 34), "Resume" if paused else "Pause")
+        self.button("finish", (851, 554, 95, 34), "Finish ride")
+        if paused or workout:
+            step = workout.at(ride.elapsed) if workout else None
+            label = "Paused" if paused else f"{step.label}   {clock(step.remaining)}"
+            if target is not None and not paused:
+                label += f"   {target} W"
+            width = min(W - 30, 20 + self.fonts[20].size(label)[0])
+            pg.draw.rect(self.page, INK, (14, 49, width, 27))
+            self.text(label, 24, 55, 20, ORANGE)
+        self.present()
+        if self.stats:
+            self.stats.frame()
+
+    def setup(self, route, preview, source, workout):
+        self.header("RIDE SETUP")
+        self.page.blit(preview, GARAGE_ROAD)
+        self.text(route.name.split(" (")[0], 16, 488, 34)
+        self.text(f"{route.length/1000:.2f} KM    /    {route.gain_between(0, route.length):.0f} M ASCENT",
+                  17, 524, 17, MUTED)
+        self.button("left", (387, 496, 49, 37), " <")
+        self.button("right", (444, 496, 49, 37), " >")
+        self.profile(route, 0, 735, 501)
+        pg.draw.rect(self.page, DECK, (0, 551, W, H-551))
+        self.text("SENSORS", 16, 569, 16, MUTED)
+        self.button("source", (80, 558, 251, 35), source)
+        self.text("WORKOUT", 353, 569, 16, MUTED)
+        self.button("workout", (430, 558, 230, 35), workout)
+        self.button("start", (792, 558, 151, 35), "Start ride    >", primary=True)
+        self.present()
+
+    def notice(self, title, detail, button="Continue"):
+        self.header("")
+        self.text(title, 32, 170, 49, ORANGE)
+        self.text_block(str(detail), 33, 230)
+        if button:
+            self.focus = "continue"
+            self.button("continue", (775, 532, 168, 44), button, primary=True)
+        self.present()
+
+    def text_block(self, text, x, y):
+        font = pg.font.Font(None, 25)
+        line = ""
+        for word in text.split():
+            if font.size(line + " " + word)[0] > W-2*x:
+                self.text(line, x, y, 25)
+                y += 27
+                line = ""
+            while font.size(word)[0] > W-2*x:
+                self.text(word[:50], x, y, 25)
+                y += 27
+                word = word[50:]
+            line = (line + " " + word).strip()
+        self.text(line, x, y, 25)
+
+    async def dismiss(self):
+        while not self.closed and self.action() not in ("continue", "escape", "q", "space", "quit"):
+            await asyncio.sleep(.05)
+
+    async def during(self, operation):
+        """Keep SDL responsive while BlueZ scans, connects or waits for an acknowledgement."""
+        task = asyncio.create_task(operation)
+        try:
+            while not task.done():
+                await asyncio.wait((task,), timeout=.08)
+                if task.done():
+                    break
+                # A running ride and its normal controls consume their own key events.
+                if pg.event.peek(pg.QUIT):
+                    self.closed = True
+                    return None
+                if not self.buttons:
+                    if self.action() in ("quit", "escape", "q"):
+                        return None
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    async def choose(self, title, choices):
+        """Page through named sensors with mouse, Tab/Enter, or the arrow keys."""
+        page = 0
+        while not self.closed:
+            self.header("SENSORS")
+            self.text(title, 24, 69, 42)
+            for row, (label, value) in enumerate(choices[page*6:page*6+6]):
+                self.button(str(page*6+row), (24, 133+row*54, 912, 44), label)
+            self.button("cancel", (24, 523, 108, 40), "Back")
+            self.button("rescan", (147, 523, 108, 40), "Rescan")
+            if page:
+                self.button("left", (681, 523, 120, 40), "Previous")
+            if (page+1)*6 < len(choices):
+                self.button("right", (816, 523, 120, 40), "Next")
+            self.present()
+            while not (action := self.action()):
+                await asyncio.sleep(.05)
+            if action.isdecimal() and action in self.buttons:
+                return choices[int(action)][1]
+            if action in ("quit", "escape", "q", "cancel"):
+                return "cancel"
+            if action == "rescan":
+                return action
+            if action == "left" and page:
+                page -= 1
+            if action == "right" and (page+1)*6 < len(choices):
+                page += 1
+        return "cancel"
+
+    async def sensors(self):
+        while not self.closed:
+            self.notice("Finding sensors", "Wake your trainer and heart-rate strap. Esc cancels.", button=None)
+            try:
+                devices = await self.during(scan_devices())
+            except (OSError, RuntimeError) as exc:
+                self.notice("Scan failed", exc)
+                await self.dismiss()
+                return
+            if devices is None:
+                return
+            def choices(role):
+                return [(f"{d.name[:48]}    {d.address}", d.address) for d in devices if role in d.roles]
+            self.focus = "0"
+            trainers = [("Demo sensors", None), *choices("trainer")]
+            trainer = await self.choose("Select a trainer" if len(trainers) > 1 else "No FTMS trainers found", trainers)
+            if trainer == "rescan":
+                continue
+            if trainer == "cancel":
+                return
+            straps = choices("heart-rate")
+            hr = self.args.hr
+            if trainer and straps:
+                self.focus = "0"
+                hr = await self.choose("Heart-rate source", [("Trainer heart rate", None), *straps])
+                if hr == "rescan":
+                    continue
+                if hr == "cancel":
+                    return
+            self.args.trainer, self.args.hr = trainer, hr if trainer else None
+            return next((d.name for d in devices if d.address == trainer), "Demo / scan sensors")
+
+    async def enter_ftp(self):
+        value = ""
+        self.focus = "continue"
+        while not self.closed:
+            self.notice("Functional threshold power", "Enter your FTP in watts for this trainer workout. Esc goes back.",
+                        button="Use FTP")
+            self.text((value or "—") + " W", 33, 298, 44, ORANGE)
+            self.present()
+            while not (action := self.action()):
+                await asyncio.sleep(.05)
+            if action in ("quit", "q", "escape"):
+                return None
+            if action.isdecimal() and len(value) < 5:
+                value += action
+            if action == "backspace":
+                value = value[:-1]
+            if action == "continue" and value and 0 < int(value) <= MAX_WATTS:
+                return int(value)
+        return None
+
+    async def garage(self):
+        args = self.args
+        courses = list(COURSES)
+        workouts = list(dict.fromkeys([None, "intervals", args.workout]))
+        sensor = "Demo / scan sensors"
+        seed = args.seed if args.seed is not None else secrets.randbelow(1_000_000)
+        loaded = None
+        self.focus = "start"
+        while not self.closed:
+            if loaded != args.route:
+                route = make_route(args.route, seed)
+                self.world(route, Ride(distance=route.length * .18), area=GARAGE_ROAD)
+                preview = self.page.subsurface(GARAGE_ROAD).copy()
+                loaded = args.route
+            ftp = "set FTP" if args.trainer and not args.ftp else f"{args.ftp or 200} W"
+            workout = "Free ride" if not args.workout else f"{Path(args.workout).stem} / {ftp}"
+            self.setup(route, preview, sensor, workout)
+            while not (action := self.action()):
+                await asyncio.sleep(.05)
+            if action in ("quit", "q", "escape"):
+                return None
+            if action in ("left", "right"):
+                offset = -1 if action == "left" else 1
+                args.route = courses[(courses.index(args.route) + offset) % len(courses)]
+            elif action == "workout":
+                args.workout = workouts[(workouts.index(args.workout) + 1) % len(workouts)]
+            elif action == "source":
+                sensor = await self.sensors() or sensor
+                self.focus = "source"
+            elif action == "start":
+                args.demo = args.trainer is None
+                if args.workout and args.trainer and args.ftp is None:
+                    args.ftp = await self.enter_ftp()
+                    if args.ftp is None:
+                        self.focus = "start"
+                        continue
+                return route
+        return None
+
+
+async def launch(args):
+    from .__main__ import run
+
+    window = None
+    try:
+        window = Window(args)
+        direct = args.demo or args.trainer
+        route = None if direct else await window.garage()
+        if not direct and route is None:
+            return 0
+        window.focus = "pause"
+        window.notice("Starting ride", args.trainer or COURSES[args.route], button=None)
+        if window.stats:
+            renderer = "native" if window.engine else "Python"
+            print(f"{renderer} renderer | {window.canvas.w} x {round(ROAD.h * window.canvas.w / (2*W)) * 2} scene pixels",
+                  flush=True)
+            window.stats.reset()
+        if args.trainer and args.workout and args.ftp is None:
+            args.ftp = await window.enter_ftp()
+            if args.ftp is None:
+                return 0
+            window.notice("Connecting", args.trainer, button=None)
+        path = await window.during(run(args, screen=window, route=route))
+        if path and not window.closed and not args.duration:
+            window.notice("Ride saved", path, "Close")
+            await window.dismiss()
+        return 0
+    except pg.error as exc:
+        raise RuntimeError(f"Could not open the cycling display: {exc}") from exc
+    except (ValueError, RuntimeError, OSError) as exc:
+        if window and not window.closed and not args.duration:
+            window.notice("Ride stopped", exc, "Close")
+            await window.dismiss()
+        raise
+    finally:
+        if window:
+            window.close()
+        else:
+            pg.quit()

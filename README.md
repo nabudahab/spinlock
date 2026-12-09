@@ -6,6 +6,29 @@ Ride six Indiana courses or a seeded rolling circuit from a behind-the-rider 3D 
 
 ![Kerber Hill climb in the terminal](docs/ride.png)
 
+## Pixel-art GUI on Raspberry Pi
+
+From a graphical session in this checkout, open the ride setup with:
+
+    .venv/bin/python -m spinlock --gui
+
+![Kerber Hill in the graphical cycling display](docs/gui.png)
+
+Use the arrows to preview a course. Select **Sensors** to scan for a trainer or leave it on demo. Choose a workout and select **Start ride**. Select a separate heart-rate strap after the trainer if desired. The mouse and Tab/Enter operate the controls. F11 toggles fullscreen. During a ride, Space pauses or resumes, and Q finishes and saves the GPX. To go straight into a ride or supply a heart-rate strap, FTP or workout file, use the usual ride options:
+
+    .venv/bin/python -m spinlock --gui --demo --route urban-sprawl --gui-stats
+    .venv/bin/python -m spinlock --gui --trainer "Trainer name" --hr "Strap name" --workout intervals --ftp 230
+
+The native renderer targets 30 FPS with a 320 × 168 road scene and nearest-neighbor scaling. The GUI also has a lower-resolution Python renderer. Add `--gui-stats` to print presented FPS, process CPU, total Pi CPU, resident memory and available system memory every five seconds. For an offscreen measurement, set `SDL_VIDEODRIVER=dummy` and supply `--demo --duration 30`.
+
+On a fresh 64-bit Raspberry Pi OS checkout, install the runtime wheels and build the native renderer on a standard Google Colab CPU:
+
+    python3 -m venv .venv
+    .venv/bin/pip install --only-binary=:all: pygame-ce 'bleak>=3,<4' 'garmin-fit-sdk>=21.200.0,<22'
+    native/tools/colab-pi.sh
+
+The script uses an authenticated Google Colab CLI (`colab` on PATH, or set `COLAB_CLI` to its executable). It sends the working source and tests to a dedicated standard-CPU session, runs the test suites, cross-compiles the ARM64 library, downloads it to `build/gui/` and stops the session. Account compute-unit rates and quotas apply. An installed Python package can use that library by setting `SPINLOCK_ENGINE` to its absolute path.
+
 ## Start on Ubuntu
 
 From this checkout, you can try the simulator immediately with Python 3.10 or newer.

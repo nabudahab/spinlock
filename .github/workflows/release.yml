@@ -33,7 +33,7 @@ jobs:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - name: Install PyInstaller and Spinlock's dependencies
-        run: python -m pip install pyinstaller .
+        run: python -m pip install pyinstaller ".[gui]"
       - name: Build
         run: python native/release/build.py
       - name: Smoke test
@@ -44,6 +44,8 @@ jobs:
           "$exe" --engine-version
           "$exe" --demo --fast --duration 60 --route kerber --workout intervals --output smoke.gpx < /dev/null
           test -s smoke.gpx
+          SDL_VIDEODRIVER=dummy "$exe" --gui --demo --duration 0.2 --output gui-smoke.gpx
+          test -s gui-smoke.gpx
       - uses: actions/upload-artifact@v4
         with:
           name: spinlock-${{ matrix.target }}

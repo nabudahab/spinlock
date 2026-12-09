@@ -291,6 +291,27 @@ pub unsafe extern "C" fn sl_render_world(
     out: *mut u8,
     cap: usize,
 ) -> i64 {
+    sl_render_world_layer(route, workout, ride, paused, width, height, has_ftp, ftp, out, cap, 0)
+}
+
+/// The RGB renderer with an optional separate foreground rider for the graphical display.
+///
+/// # Safety
+/// Same pointer and output-buffer requirements as `sl_render_world`.
+#[no_mangle]
+pub unsafe extern "C" fn sl_render_world_layer(
+    route: *const Route,
+    workout: *const Workout,
+    ride: *const SlRide,
+    paused: i32,
+    width: i64,
+    height: i64,
+    has_ftp: i32,
+    ftp: f64,
+    out: *mut u8,
+    cap: usize,
+    landscape_only: i32,
+) -> i64 {
     guard(-1, || {
         let route = route.as_ref().ok_or("unexpected NULL route")?;
         let ride = ride.as_ref().ok_or("unexpected NULL ride")?.ride();
@@ -301,7 +322,16 @@ pub unsafe extern "C" fn sl_render_world(
         if cap < need || out.is_null() {
             return Ok(-(need as i64));
         }
-        let pb = crate::render_world(route, &ride, workout.as_ref(), paused != 0, width, height, (has_ftp != 0).then_some(ftp));
+        let workout = workout.as_ref();
+        let ftp = (has_ftp != 0).then_some(ftp);
+        let pb = if landscape_only != 0 {
+            let mut canvas = crate::Canvas::new(width, 0);
+            let step = workout.map(|w| w.at(ride.elapsed));
+            crate::screen::render_scene(&mut canvas, 0, height, route, &ride, paused != 0,
+                step.as_ref(), workout, crate::screen::effective_ftp(workout, ftp), true)
+        } else {
+            crate::render_world(route, &ride, workout, paused != 0, width, height, ftp)
+        };
         let out = std::slice::from_raw_parts_mut(out, need);
         for (dst, px) in out.chunks_exact_mut(3).zip(&pb.px) {
             dst.copy_from_slice(&[px.0, px.1, px.2]);

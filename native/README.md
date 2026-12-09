@@ -102,7 +102,7 @@ course data and the engine library in a single program that needs neither Python
 won't load. `spinlock --engine-version` tells which.
 
 ```sh
-python -m pip install pyinstaller .        # from the repository root
+python -m pip install pyinstaller ".[gui]"        # from the repository root
 python native/release/build.py             # -> build/release/spinlock-<version>-<os>-<arch>.tar.gz/.zip
 ```
 

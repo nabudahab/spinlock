@@ -44,6 +44,8 @@ pacer names and, from 96 columns wide, a route map.
 
 You can also start directly:
 
+    spinlock --gui                                         # open the graphical ride setup
+    spinlock --gui --demo --gui-stats                      # ride and print FPS, CPU and RAM
     spinlock --demo --route kerber --workout intervals     # try it without a trainer
     spinlock --scan                                        # list nearby Bluetooth devices
     spinlock --trainer "Trainer name" --hr "Strap name" --route nicotine

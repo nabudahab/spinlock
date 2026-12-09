@@ -411,6 +411,22 @@ pub fn render_world_hd(
     workout: Option<&Workout>,
     ftp: Option<f64>,
 ) -> PixelBuffer {
+    render_scene(c, top, h, route, ride, paused, step, workout, ftp, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_scene(
+    c: &mut Canvas,
+    top: i64,
+    h: i64,
+    route: &Route,
+    ride: &Ride,
+    paused: bool,
+    step: Option<&StepView>,
+    workout: Option<&Workout>,
+    ftp: Option<f64>,
+    landscape_only: bool,
+) -> PixelBuffer {
     let w = c.w;
     let wf = w as f64;
     let mut pb = PixelBuffer::new(w, h);
@@ -684,6 +700,10 @@ pub fn render_world_hd(
                 pb.blend_px(rx + 3 - dx, ly, rgb(236, 246, 255), alpha);
             }
         }
+    }
+
+    if landscape_only {
+        return pb;
     }
 
     // 7. The hero rear-view cyclist centred on the road.

@@ -510,7 +510,7 @@ def _draw_alpine_horizon(pb, hy, pan, period, d, sun_x):
                 px_buf[py][px] = ((34, 88, 54), (46, 108, 64), (58, 126, 74))[min(2, dy)]
 
 
-def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ftp=None):
+def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ftp=None, *, landscape_only=False):
     """Render the full 2x-resolution true-color pixel world and return the PixelBuffer."""
     W = c.w
     pb = PixelBuffer(W, H)
@@ -712,6 +712,9 @@ def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ft
                 alpha = 0.55 - dx * 0.12
                 pb.blend_px(lx + dx, ly, (236, 246, 255), alpha)
                 pb.blend_px(rx + 3 - dx, ly, (236, 246, 255), alpha)
+
+    if landscape_only:
+        return pb
 
     phase = sway = 0
     if ride.cadence and not paused:

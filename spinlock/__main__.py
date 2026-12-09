@@ -22,6 +22,8 @@ def options():
     mode.add_argument("--demo", action="store_true", help="ride with simulated trainer and HR data")
     mode.add_argument("--trainer", metavar="NAME_OR_ADDRESS", help="connect to this FTMS smart trainer")
     mode.add_argument("--scan", action="store_true", help="list nearby Bluetooth devices and exit")
+    p.add_argument("--gui", action="store_true", help="open the pixel-art cycling window")
+    p.add_argument("--gui-stats", action="store_true", help="print GUI frame rate, CPU and RAM use every five seconds")
     p.add_argument("--hr", metavar="NAME_OR_ADDRESS", help="pair a separate heart-rate monitor")
     p.add_argument("--route", choices=tuple(COURSES), default="kerber", help="course (default: kerber)")
     p.add_argument("--seed", type=int, help="reproduce a generated rolling route")
@@ -207,6 +209,8 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen):
             # Wake precisely on the next interval boundary for sub-second imports.
             until_boundary = min(end - ride.elapsed, step.remaining if step else math.inf)
             delay = min(0.25 if args.fast else 0.1, until_boundary)
+            if not args.fast and hasattr(screen, "frame_period"):
+                delay = max(0, min(screen.frame_period, until_boundary) - (get_time() - previous_tick))
             await asyncio.sleep(0 if args.fast else delay)
             now = get_time()
             dt = delay if args.fast else min(now - previous_tick, until_boundary)
@@ -222,7 +226,7 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen):
             record(previous_tick)
 
 
-async def run(args):
+async def run(args, screen=None, route=None):
     if args.scan:
         devices = await scan_devices()
         device_list(devices)
@@ -242,7 +246,7 @@ async def run(args):
     if args.workout and args.ftp is None:
         if args.demo:
             args.ftp = 200
-        elif sys.stdin.isatty():
+        elif screen is None and sys.stdin.isatty():
             raw_ftp = input("FTP in watts (use your JOIN FTP) > ").strip()
             if not raw_ftp.isdecimal():
                 raise ValueError("FTP must be a positive whole number of watts.")
@@ -251,7 +255,8 @@ async def run(args):
             raise ValueError("Supply --ftp in watts for a live workout.")
     workout = load_workout(args.workout, args.ftp) if args.workout else None
     seed = args.seed if args.seed is not None else secrets.randbelow(1_000_000)
-    route = make_route(args.route, seed)
+    if route is None:
+        route = make_route(args.route, seed)
     if not args.demo and not args.trainer:
         if sys.stdin.isatty():
             await choose_devices(args)
@@ -271,12 +276,14 @@ async def run(args):
             name = route.name + (f" / {workout.name}" if workout else "")
             log = stack.enter_context(GpxLog(path, name, args.demo, start))
             print(f"{clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}", flush=True)
-            screen = stack.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
+            if screen is None:
+                screen = stack.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
             await ride_loop(args, route, workout, trainer, log, ride, screen)
     finally:
         if log and log.count:
             print(f"Saved {log.path}  |  {clock(ride.elapsed)} active  |  "
                   f"{ride.distance/1000:.2f} km  |  {ride.gain:.0f} m climbed")
+    return log.path if log and log.count else None
 
 
 def main(argv=None):
@@ -284,6 +291,13 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     try:
+        if args.gui_stats and not args.gui:
+            raise ValueError("--gui-stats requires --gui.")
+        if args.gui and not args.scan:
+            if args.fast:
+                raise ValueError("Use --duration to time a GUI ride. --fast is for offline replay.")
+            from .gui import launch
+            return asyncio.run(launch(args))
         if not argv:
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 parser.print_help()

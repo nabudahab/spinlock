@@ -9,10 +9,14 @@ description = "a busy-waiting implementation for human beings"
 requires-python = ">=3.10"
 dependencies = ["bleak>=3,<4", "garmin-fit-sdk>=21.200.0,<22"]
 
+[project.optional-dependencies]
+gui = ["pygame-ce>=2.5.4,<3"]
+
 [project.scripts]
 spinlock = "spinlock.__main__:main"
 
 [tool.setuptools.packages.find]
+where = [".", "native/python"]
 include = ["spinlock*"]
 
 [tool.setuptools.package-data]
