@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 
-from . import TAGLINE, config, journal
+from . import TAGLINE, config, journal, strava
 from .bluetooth import Trainer, TrainerError, scan_devices
 from .ride import DemoSensors, GpxLog, Ride
 from .screen import Terminal, clean, clock
@@ -36,6 +36,10 @@ def options():
     p.add_argument("--fast", action="store_true", help="run a finite demo without waiting in real time")
     p.add_argument("--resume", nargs="?", const="latest", metavar="RIDE.spin",
                    help="carry on a stopped or crashed ride (default: the latest in exports/)")
+    account = p.add_mutually_exclusive_group()
+    account.add_argument("--strava-link", action="store_true", help="connect your own Strava API app and exit")
+    account.add_argument("--strava-unlink", action="store_true", help="disconnect Strava and exit")
+    account.add_argument("--strava-upload", type=Path, metavar="RIDE.gpx", help="upload a saved ride to Strava and exit")
     return p
 
 
@@ -448,6 +452,23 @@ async def run(args, screen=None, route=None):
     return log.path if log and log.count else None
 
 
+def finished(path):
+    """A ride is finished once its GPX is final and its journal is gone; Save for later keeps the journal."""
+    return bool(path) and not Path(path).with_suffix(journal.SUFFIX).exists()
+
+
+def upload(path):
+    """Send a finished ride to Strava. Returns False if it did not get there."""
+    print("Uploading to Strava...", flush=True)
+    try:
+        print(f"On Strava: {strava.upload(path)}")
+    except strava.StravaError as exc:
+        print(f"Strava: {clean(exc)}" + (f" {exc.url}" if exc.url else
+              f" The ride stays in {path}. Retry with: spinlock --strava-upload {path}"), file=sys.stderr)
+        return bool(exc.url)
+    return True
+
+
 def main(argv=None):
     parser = options()
     argv = sys.argv[1:] if argv is None else argv
@@ -455,6 +476,15 @@ def main(argv=None):
     try:
         if args.gui_stats and not args.gui:
             raise ValueError("--gui-stats requires --gui.")
+        if args.strava_link:
+            strava.link_terminal()
+            return 0
+        if args.strava_unlink:
+            strava.disconnect()
+            print(f"Strava disconnected. Your API app keys stay in {strava.path()}.")
+            return 0
+        if args.strava_upload:
+            return 0 if upload(args.strava_upload) else 1
         if args.resume:
             clash = [f"--{name}" for name in RESTORED if getattr(args, name) != parser.get_default(name)]
             if clash:
@@ -471,7 +501,9 @@ def main(argv=None):
                 return 0
             if not garage(args):
                 return 0
-        asyncio.run(run(args))
+        path = asyncio.run(run(args))
+        if finished(path) and strava.wants_upload(args.demo):
+            upload(path)
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         print(f"Spinlock: {clean(exc)}", file=sys.stderr)
         return 1

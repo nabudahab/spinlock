@@ -342,10 +342,86 @@ class JournalTests(unittest.TestCase):
                 return choice
 
             originals = {p: p.read_bytes() for p in Path("exports").glob("*.gpx")}
-            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()):
+            upload = AsyncMock()
+            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True):
                 asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            upload.assert_awaited_once_with(a.with_suffix(".gpx"))  # finishing here uploads like F does
             self.assertEqual(list(Path("exports").glob("*.spin")), [])
             self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
+    def test_escape_during_an_export_still_uploads(self):
+        import time
+        from unittest.mock import AsyncMock
+        from spinlock.gui import Window, pg
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            ride = Path("exports/a.spin")
+            self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(ride.with_suffix(".gpx"))])[0], 0)
+            window = Window(options().parse_args(["--gui"]))
+            self.addCleanup(window.close)
+            selections = iter([ride, "finish", "cancel"])
+            export = journal.export_saved
+
+            def slow(path, **options):
+                time.sleep(.4)
+                return export(path, **options)
+
+            async def select(*args):
+                choice = next(selections)
+                if choice == "finish":
+                    pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_ESCAPE, mod=0))
+                return choice
+
+            upload = AsyncMock()
+            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True), \
+                 patch.object(journal, "export_saved", slow):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            upload.assert_awaited_once_with(ride.with_suffix(".gpx"))
+
+            # Esc keeps the window waiting and handling events: closing it still closes it.
+            ride = Path("exports/b.spin")
+            self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(ride.with_suffix(".gpx"))])[0], 0)
+            selections = iter([ride, "finish", "cancel"])
+
+            async def close_during_export(*args):
+                choice = next(selections)
+                if choice == "finish":
+                    pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_ESCAPE, mod=0))
+                    asyncio.get_running_loop().call_later(.15, pg.event.post, pg.event.Event(pg.QUIT))
+                return choice
+
+            upload.reset_mock()
+            with patch.object(window, "choose", close_during_export), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True), \
+                 patch.object(journal, "export_saved", slow):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            self.assertTrue(window.closed)
+            upload.assert_not_awaited()
+
+            # A close that arrives just as the export completes also skips the upload.
+            window.closed = False
+            pg.event.clear()
+            ride = Path("exports/c.spin")
+            self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(ride.with_suffix(".gpx"))])[0], 0)
+            selections = iter([ride, "finish", "cancel"])
+
+            def close_as_it_finishes(path, **options):
+                target = export(path, **options)
+                pg.event.post(pg.event.Event(pg.QUIT))
+                return target
+
+            async def pick(*args):
+                return next(selections)
+
+            with patch.object(window, "choose", pick), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True), \
+                 patch.object(journal, "export_saved", close_as_it_finishes):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            self.assertTrue(window.closed)
+            upload.assert_not_awaited()
 
     @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
     def test_garage_resume_button(self):
