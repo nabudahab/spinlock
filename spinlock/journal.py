@@ -42,6 +42,10 @@ def _decode(value, missing):
     return None if value == missing else value
 
 
+# Wall offsets are 32-bit milliseconds, which a ride resumed weeks later would overflow.
+MAX_WALL = 0xFFFFFFFF / 1000 - 7 * 86400  # keep a week to ride in after resuming
+
+
 @dataclass(frozen=True, slots=True)
 class Sample:
     wall: float
@@ -117,12 +121,13 @@ def read(path: Path) -> Journal:
         start = file.tell()
         body = file.read()
     samples = []
-    wall = elapsed = -1
+    wall = elapsed = distance = climb = -1
     for offset in range(0, len(body) - RECORD.size + 1, RECORD.size):
         sync, flags, wall_ms, active_ms, mm, cm, speed, watts, cadence, hr = RECORD.unpack_from(body, offset)
-        if sync != SYNC or wall_ms < wall or active_ms < elapsed:
+        # Every counter only grows, so a record that steps any of them back is a torn or zero-filled tail.
+        if sync != SYNC or wall_ms < wall or active_ms < elapsed or mm < distance or cm < climb:
             break
-        wall, elapsed = wall_ms, active_ms
+        wall, elapsed, distance, climb = wall_ms, active_ms, mm, cm
         samples.append(Sample(wall_ms / 1000, active_ms / 1000, mm / 1000, cm / 100, speed / 1000,
                               _decode(watts, MISSING16), _decode(cadence, MISSING8), _decode(hr, MISSING8),
                               bool(flags & SEGMENT)))
@@ -134,6 +139,26 @@ def replay(journal: Journal, route, log):
     for sample in journal.samples:
         log.new_segment = log.new_segment or sample.segment
         log.append(journal.start + timedelta(seconds=sample.wall), route.at(sample.distance), sample)
+
+
+def sync_dir(folder):
+    """Make a rename or new file in *folder* survive a power cut. Windows has no directory handles."""
+    if os.name == "nt":
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def busy(path) -> bool:
+    """Whether another ride, export or removal holds *path* right now."""
+    try:
+        with claim(path):
+            return False
+    except ValueError:
+        return True
 
 
 @contextmanager
@@ -213,6 +238,7 @@ def export_saved(path, *, completed_only=False):
                     replay(saved, route, log)
                     log.sync()
                 staged.replace(target)
+        sync_dir(target.parent)  # the GPX must be durable before its only recovery copy goes
         path.unlink()
         return target
 
@@ -293,6 +319,27 @@ class JournalWriter:
     def _sync(self):
         self.file.flush()
         os.fsync(self.file.fileno())
+
+    def update(self, **changes):
+        """Rewrite the header with changed settings (weight, CdA, FTP edited mid-ride), keeping every record."""
+        self.settings = {**self.settings, **changes}
+        self._sync()
+        self.file.close()
+        self.file = None
+        old = self.path.read_bytes()
+        size = HEADER_SIZE.unpack_from(old, len(MAGIC))[0]
+        header = zlib.compress(json.dumps(self.settings, separators=(",", ":")).encode(), 9)
+        staged = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        try:
+            with staged.open("xb") as out:
+                out.write(MAGIC + HEADER_SIZE.pack(len(header)) + header + old[len(MAGIC) + HEADER_SIZE.size + size:])
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(staged, self.path)  # Windows cannot replace an open file, hence the close above
+            sync_dir(self.path.parent)
+        finally:
+            staged.unlink(missing_ok=True)
+            self.file = self.path.open("ab")
 
     def append(self, when: datetime, ride: Ride, segment: bool):
         wall = max(0, (when - self.start) / timedelta(milliseconds=1))

@@ -1,5 +1,6 @@
 """Settings file, the CdA estimate, and how settings reach a ride."""
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -83,9 +84,40 @@ class ConfigTests(unittest.TestCase):
         from spinlock.__main__ import restore
         args = options().parse_args([])
         saved = journal.Journal(Path("old.spin"), {"route": "kerber", "seed": 1, "ftp": None, "mass": 80,
-                                                   "demo": True, "source": None}, [], 0)
+                                                   "demo": True, "source": None,
+                                                   "start": datetime.now(timezone.utc).isoformat()}, [], 0)
         restore(args, saved)  # journals from before settings have no "cda"
         self.assertEqual((args.mass, args.cda), (80, config.FALLBACK_CDA))
+
+    def test_a_fully_specified_ride_ignores_a_broken_file_and_notes_what_it_filled(self):
+        config.path().parent.mkdir(parents=True, exist_ok=True)
+        config.path().write_text("{broken")
+        args = options().parse_args(["--ftp", "250", "--mass", "80", "--cda", "0.4"])
+        config.apply(args)  # nothing to fill, so the file is never read
+        self.assertEqual((args.ftp, args.mass, args.cda), (250, 80, 0.4))
+        with self.assertRaises(ValueError):
+            config.apply(options().parse_args([]))
+        config.path().unlink()
+        args = config.apply(options().parse_args(["--cda", "0.5"]))
+        self.assertEqual(args.from_settings, {"ftp", "mass"})
+
+    def test_resume_replaces_trainer_and_strap_independently(self):
+        from spinlock.__main__ import restore
+        settings = {"route": "kerber", "seed": 1, "ftp": 200, "mass": 80, "demo": False, "source": None,
+                    "trainer": "old bike", "hr": "old strap", "start": datetime.now(timezone.utc).isoformat()}
+        for argv, expected in ((["--hr", "new strap"], ("old bike", "new strap")),
+                               (["--trainer", "new bike"], ("new bike", "old strap")), ([], ("old bike", "old strap"))):
+            args = options().parse_args(argv)
+            restore(args, journal.Journal(Path("live.spin"), settings, [], 0))
+            self.assertEqual((args.trainer, args.hr), expected)
+
+    def test_a_ride_too_old_for_its_time_offsets_is_not_resumed(self):
+        from spinlock.__main__ import restore
+        start = datetime.now(timezone.utc) - timedelta(days=45)
+        settings = {"route": "kerber", "seed": 1, "ftp": None, "mass": 80, "demo": True, "source": None,
+                    "start": start.isoformat()}
+        with self.assertRaisesRegex(ValueError, "too long ago"):
+            restore(options().parse_args([]), journal.Journal(Path("old.spin"), settings, [], 0))
 
 
 if __name__ == "__main__":

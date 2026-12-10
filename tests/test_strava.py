@@ -34,6 +34,18 @@ GPX = ('<?xml version="1.0" encoding="UTF-8"?>\n<gpx><trk><name>{name}</name><ty
        '</trkseg></trk></gpx>\n')
 
 
+class Pauses(list):
+    """Stands in for upload's stop event: records each wait and never stops unless told to."""
+
+    def __init__(self, stop=False):
+        super().__init__()
+        self.stop = stop
+
+    def wait(self, seconds):
+        self.append(seconds)
+        return self.stop
+
+
 class FakeStrava:
     """Stands in for urlopen: records each request and answers with the next reply.
 
@@ -117,24 +129,30 @@ class StravaTests(Folder):
                              ("12345", "code", "auto"))
             self.assertIn("activity:write", query["scope"].split(","))
             redirect = urllib.parse.urlsplit(query["redirect_uri"])
-            self.assertEqual(redirect.hostname, "localhost")
-            # The browser's redirect, sent straight to the listener.
-            address = f"http://127.0.0.1:{redirect.port}/strava?state={login.state}&code=c0de&scope=read,activity:write"
+            self.assertEqual(redirect.hostname, "127.0.0.1")  # the address the listener is bound to
             pages = []
 
-            def visit():
-                connection = http.client.HTTPConnection("127.0.0.1", redirect.port, timeout=5)
-                connection.request("GET", address.split(str(redirect.port), 1)[1])
+            def visit(target):
+                # Exactly where the browser goes: the advertised host and port.
+                connection = http.client.HTTPConnection(redirect.hostname, redirect.port, timeout=5)
+                connection.request("GET", target)
                 pages.append(connection.getresponse().status)
                 connection.close()
 
-            browser = threading.Thread(target=visit)
-            browser.start()
-            deadline = time.monotonic() + 5
-            while (reply := login.poll()) is None and time.monotonic() < deadline:
-                time.sleep(.01)
-            browser.join(5)
-            self.assertEqual(pages, [200])
+            def answer(target):
+                browser = threading.Thread(target=visit, args=(target,))
+                browser.start()
+                deadline = time.monotonic() + 5
+                while (reply := login.poll()) is None and browser.is_alive() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                browser.join(5)
+                return reply
+
+            # A stray request or another attempt's redirect leaves the listener waiting for the real one.
+            self.assertIsNone(answer("/favicon.ico"))
+            self.assertIsNone(answer("/strava?state=forged&code=evil&scope=read,activity:write"))
+            reply = answer(f"/strava?state={login.state}&code=c0de&scope=read,activity:write")
+            self.assertEqual(pages, [404, 404, 200])
             data = login.finish(reply)
         self.assertEqual(fake.form(0), {"client_id": "12345", "client_secret": SECRET, "code": "c0de",
                                         "grant_type": "authorization_code"})
@@ -153,6 +171,7 @@ class StravaTests(Folder):
                 (f"http://localhost:1/strava?state={login.state}&error=access_denied", "not granted"),
                 (f"http://localhost:1/strava?state={login.state}&code=c0de&scope=read", "upload"),
                 ("http://localhost:1/strava", "code="),
+                ("0123456789abcdef0123456789abcdef", "code="),  # a bare code carries no state to check
             ):
                 with self.subTest(answer=answer), self.assertRaisesRegex(strava.StravaError, words):
                     login.finish(answer)
@@ -172,8 +191,8 @@ class StravaTests(Folder):
              "status": "Your activity is ready."},
         )
         gpx = self.ride()
-        pauses = []
-        self.assertEqual(strava.upload(gpx, sleep=pauses.append), "https://www.strava.com/activities/555")
+        pauses = Pauses()
+        self.assertEqual(strava.upload(gpx, stop=pauses), "https://www.strava.com/activities/555")
         self.assertEqual(fake.form(0)["grant_type"], "refresh_token")
         self.assertEqual(fake.form(0)["refresh_token"], "r0")
         self.assertEqual(fake.requests[1].get_header("Authorization"), "Bearer a2")
@@ -202,12 +221,56 @@ class StravaTests(Folder):
         self.serve(upload, {**upload, "error": "ride.gpx.gz duplicate of activity 21234316"},
                    {**upload, "error": "Time information is missing from file."})
         with self.assertRaises(strava.StravaError) as caught:
-            strava.upload(self.ride(), sleep=lambda seconds: None)
+            strava.upload(self.ride(), stop=Pauses())
         self.assertEqual(str(caught.exception), "This ride is already on Strava.")
         self.assertEqual(caught.exception.url, "https://www.strava.com/activities/21234316")
         with self.assertRaisesRegex(strava.StravaError, "could not import the ride: Time information") as caught:
-            strava.upload(self.ride(), sleep=lambda seconds: None)
+            strava.upload(self.ride(), stop=Pauses())
         self.assertIsNone(caught.exception.url)
+
+    def test_stopping_ends_the_wait_for_processing(self):
+        self.link()
+        fake = self.serve({"id": 7, "id_str": "7", "error": None, "activity_id": None})
+        with self.assertRaisesRegex(strava.StravaError, "still processing"):
+            strava.upload(self.ride(), stop=Pauses(stop=True))
+        self.assertEqual(len(fake.requests), 1)  # the upload went; no status checks after the stop
+
+    def test_unfinished_unknown_and_demo_rides_never_upload(self):
+        self.link()
+        fake = self.serve()
+        saved = self.ride(stem="saved")
+        saved.with_suffix(".spin").write_bytes(b"")
+        stranger = self.folder / "stranger.gpx"
+        stranger.write_text('<?xml version="1.0"?><gpx><trk><trkseg/></trk></gpx>')
+        # A workout name may hold a line break; the name is read as XML, not by pattern.
+        demo = self.ride(name="Demo - Kerber Hill / Two\nlines")
+        for gpx, words in ((saved, "Finish it first"), (stranger, "not a ride Spinlock recorded"), (demo, "Demo rides")):
+            with self.subTest(gpx=gpx.name), self.assertRaisesRegex(strava.StravaError, words):
+                strava.upload(gpx)
+            with self.subTest(gpx=gpx.name), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--strava-upload", str(gpx)]), 1)
+        self.assertFalse(fake.requests)
+
+    def test_a_token_refresh_keeps_changes_made_meanwhile(self):
+        self.link(expires_at=time.time() + 60)
+        snapshot = strava.load()  # an upload thread's copy, taken before the rider turned uploads off
+        strava.change(auto_upload=False)
+        self.serve({"access_token": "a2", "refresh_token": "r2", "expires_at": 4_000_000_000})
+        self.assertEqual(strava.access_token(snapshot), "a2")
+        saved = strava.load()
+        self.assertEqual((saved["access_token"], saved["auto_upload"]), ("a2", False))
+        # A disconnect made meanwhile stands as well.
+        self.serve({})
+        strava.disconnect()
+        self.serve({"access_token": "a3", "refresh_token": "r3", "expires_at": 4_000_000_000})
+        strava.access_token(dict(snapshot, refresh_token="r2"), refresh=True)
+        self.assertFalse(strava.linked(strava.load()))
+
+    def test_entering_keys_repairs_an_unreadable_file(self):
+        strava.path().parent.mkdir(parents=True, exist_ok=True)
+        strava.path().write_text("{broken")
+        strava.set_app("12345", SECRET)
+        self.assertEqual(strava.load()["client_id"], "12345")
 
     def test_rejected_token_refreshes_once_then_asks_to_relink(self):
         self.link()

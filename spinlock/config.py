@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 from .workouts import MAX_WATTS
 
@@ -25,6 +26,22 @@ def directory() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Spinlock"
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "spinlock"
+
+
+def write(file: Path, text: str):
+    """Replace *file* atomically with *text*. The new file is readable by its owner only (mode 0600).
+
+    Each write stages under its own unique name, so two writers never trip over one temporary file.
+    """
+    file.parent.mkdir(parents=True, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=file.name + ".", suffix=".tmp", dir=file.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+        os.replace(staged, file)
+    except BaseException:
+        Path(staged).unlink(missing_ok=True)
+        raise
 
 
 def path() -> Path:
@@ -122,10 +139,7 @@ def save(settings: Settings) -> Path:
     except ValueError:
         data = {}
     data.update(asdict(settings))
-    file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = file.with_name(file.name + ".tmp")
-    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, file)
+    write(file, json.dumps(data, indent=2) + "\n")
     return file
 
 
@@ -141,12 +155,14 @@ def update(**changes) -> Settings:
 
 def apply(args, settings: Settings | None = None):
     """Fill the ride options the command line left unset from the settings file."""
+    unset = {name for name in ("ftp", "mass", "cda") if getattr(args, name, None) is None}
+    if not unset:
+        return args  # nothing to fill, so a broken file cannot stop a fully specified ride
     settings = settings or load()
-    if getattr(args, "ftp", None) is None:
-        args.ftp = settings.ftp
-    if getattr(args, "mass", None) is None:
-        args.mass = settings.mass
-    if getattr(args, "cda", None) is None:
-        args.cda = settings.drag_area
+    values = {"ftp": settings.ftp, "mass": settings.mass, "cda": settings.drag_area}
+    for name in unset:
+        setattr(args, name, values[name])
+    # Remember what came from the file: a Settings edit may refresh those, never a command-line value.
+    args.from_settings = getattr(args, "from_settings", set()) | unset
     return args
 

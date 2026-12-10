@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import secrets
 import sys
+import threading
 import time
 
 from . import config, journal, strava
@@ -542,7 +543,8 @@ class Window:
                 self.button("continue", (775, 532, 168, 44), button, primary=True)
                 self.present()
                 submit = False
-                for event in pg.event.get():
+                events = pg.event.get()
+                for index, event in enumerate(events):
                     if self.window_event(event):
                         continue
                     if self.closed:
@@ -572,6 +574,8 @@ class Window:
                         submit = submit or name == "continue"
                     value = value[:200]
                     if submit:
+                        for later in events[index + 1:]:
+                            pg.event.post(later)  # a close or keypress after Enter belongs to the next screen
                         break
                 if submit:
                     try:
@@ -670,11 +674,16 @@ class Window:
             except (OSError, ValueError) as exc:
                 problem = f"Could not save settings: {exc}"
                 continue
+            # Change only what this edit determines, so a --mass or --cda given for this ride stands.
             if action == "ftp":
                 if settings.ftp or not riding:  # a ride keeps some FTP for its zone colours
                     args.ftp = settings.ftp
+            elif action in ("rider_kg", "bike_kg"):
+                args.mass = settings.mass
+                if action == "rider_kg" and settings.cda is None and "cda" in getattr(args, "from_settings", ()):
+                    args.cda = settings.drag_area
             else:
-                args.mass, args.cda = settings.mass, settings.drag_area
+                args.cda = settings.drag_area
 
     async def saved_rides(self):
         """Manage recovery files without pairing sensors or starting a ride."""
@@ -708,8 +717,11 @@ class Window:
                     target = await self.during(asyncio.to_thread(journal.export_saved, path))
                     if target is None:
                         return None
-                    self.notice("Ride exported", str(target), "Back")
-                    await self.dismiss()
+                    if strava.wants_upload(saved.settings.get("demo", True)):
+                        await self.upload(target)
+                    else:
+                        self.notice("Ride exported", str(target), "Back")
+                        await self.dismiss()
                 if action == "remove":
                     confirm = await self.choose("Remove this cached ride?", [("Remove cached ride", "remove")],
                                                 "SAVED RIDES", f"{path.name} will be deleted. Any GPX is kept.")
@@ -855,8 +867,12 @@ class Window:
         """Send a finished ride to Strava and show where it went. The GPX stays on disk either way."""
         while not self.closed:
             self.notice("Uploading to Strava", f"Saved {path}. Esc stops waiting.", button=None)
+            stop = threading.Event()
             try:
-                url = await self.during(asyncio.to_thread(strava.upload, path))
+                try:
+                    url = await self.during(asyncio.to_thread(strava.upload, path, stop=stop))
+                finally:
+                    stop.set()  # after Esc, the worker stops polling instead of holding up exit
                 if url is None:
                     return
                 title, detail, extra = "On Strava", f"{url}    The GPX stays in {path}.", "view"
@@ -930,6 +946,7 @@ class Window:
                     if args.ftp is None:
                         self.focus = "start"
                         continue
+                args.seed = seed  # record and replay the rolling course this preview showed
                 return route
         return None
 
@@ -940,7 +957,14 @@ async def launch(args):
     window = None
     try:
         window = Window(args)
-        config.apply(args)
+        try:
+            config.apply(args)
+        except ValueError as exc:
+            # Ride on defaults so Settings stays reachable to repair the file.
+            config.apply(args, config.Settings())
+            window.notice("Settings file unreadable", f"{exc} Spinlock uses default settings for now. "
+                          "Saving any setting replaces the file.", "Continue")
+            await window.dismiss()
         direct = args.demo or args.trainer
         route = None if direct else await window.garage()
         if not direct and route is None:
@@ -958,10 +982,10 @@ async def launch(args):
                 return 0
             window.notice("Connecting", args.trainer, button=None)
         path = await window.during(run(args, screen=window, route=route))
-        if path and not window.closed and not args.duration:
+        if path and not window.closed:
             if finished(path) and strava.wants_upload(args.demo):
-                await window.upload(path)
-            else:
+                await window.upload(path)  # F pressed or workout done: someone finished it, even with --duration
+            elif not args.duration:
                 window.notice("Ride saved", path, "Close")
                 await window.dismiss()
         return 0

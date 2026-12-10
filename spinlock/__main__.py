@@ -53,7 +53,7 @@ def resumable(path="latest"):
         for _, candidate in journal.cached_rides():
             try:
                 saved = journal.read(candidate)
-                if not saved.finished:
+                if not saved.finished and not journal.busy(candidate):  # skip a ride another window is riding
                     return saved
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -70,14 +70,19 @@ def restore(args, saved):
     settings = saved.settings
     if args.trainer and settings["demo"]:
         raise ValueError("That ride used demo sensors. Resume it without --trainer.")
+    if (datetime.now(timezone.utc) - saved.start).total_seconds() > journal.MAX_WALL:
+        raise ValueError(f"{saved.path.name} started too long ago to continue. "
+                         "Finish it from Saved rides in the GUI to export its GPX.")
     for name in ("route", "seed", "ftp", "mass", "demo"):
         setattr(args, name, settings[name])
     args.cda = settings.get("cda", config.FALLBACK_CDA)  # journals before settings used 0.32
+    args.from_settings = set()  # the journal, not the settings file, supplies these now
     args.workout = settings["source"]
     if settings["demo"]:
         args.trainer = args.hr = None
-    elif not args.trainer:
-        args.trainer, args.hr = settings["trainer"], settings["hr"]
+    else:  # --trainer and --hr each replace only their own saved sensor
+        args.trainer = args.trainer or settings["trainer"]
+        args.hr = args.hr or settings["hr"]
     args.resume = saved
 
 
@@ -245,6 +250,9 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
             settings = key == "s" and hasattr(screen, "settings")
             if key in (" ", "p") or (settings and not paused):
                 if not paused:
+                    # Close the segment at the last active moment, not when the pause ends.
+                    if last_time is not None and ride.elapsed > last_sample + 0.001:
+                        record(previous_tick)
                     if trainer:
                         await trainer.pause()
                     ride.speed = 0
@@ -257,8 +265,10 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
                 previous_tick = get_time()
             if settings:
                 # Settings open over a paused ride; weight and CdA changes reach the next tick.
+                before = args.mass, args.cda, args.ftp
                 await screen.settings(riding=True)
-                previous_tick = get_time()
+                if journal_log and (args.mass, args.cda, args.ftp) != before:
+                    journal_log.update(mass=args.mass, cda=args.cda, ftp=args.ftp)  # a resume keeps the edit
             if paused:
                 draw("PAUSED", control.last[1] if control.last and control.last[0] == "ERG" else None)
                 await asyncio.sleep(0.12)
@@ -354,11 +364,17 @@ async def run(args, screen=None, route=None):
                 raise ValueError(f"--output cannot end in {journal.SUFFIX}; that name is kept for the ride journal.")
             journal_path = saved.path if saved else path.with_suffix(journal.SUFFIX)
             stack.enter_context(journal.claim(journal_path))
+            if saved:
+                # Read again under the lock. A copied or renamed journal still names the original GPX,
+                # which another ride may be recording, so only a journal beside its own GPX resumes.
+                saved = journal.read(journal_path)
+                path = saved.gpx
+                if path == journal_path or path.with_suffix(journal.SUFFIX) != journal_path:
+                    raise ValueError(f"{journal_path.name} was renamed. Resume a journal under its own name.")
             name = route.name + (f" / {workout.name}" if workout else "")
             origin = None
             with ExitStack() as files:
                 if saved:
-                    saved = journal.read(journal_path)
                     ride = saved.ride()
                     ride.speed = 0
                     start, name = saved.start, saved.settings["name"]
@@ -381,6 +397,7 @@ async def run(args, screen=None, route=None):
                 if finished and log.count:
                     log.sync()
             if finished and log.count:
+                journal.sync_dir(path.parent)  # the GPX must be durable before its recovery copy goes
                 journal_path.unlink()
     finally:
         if log and log.count:

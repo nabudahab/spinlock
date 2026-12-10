@@ -113,6 +113,70 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(args.mass, 98)
         self.assertAlmostEqual(args.cda, config.estimate_cda(90))
 
+    def test_mid_ride_edit_keeps_other_overrides_and_survives_a_resume(self):
+        import time
+        from spinlock import config, journal
+        from spinlock.gui import Window, launch, pg
+
+        frames, visits = [], []
+        setup, settings_page, draw = Window.setup, Window.settings_page, Window.draw
+
+        def key(code):
+            pg.event.post(pg.event.Event(pg.KEYDOWN, key=code, mod=0))
+
+        def show_setup(window, route, *args):
+            setup(window, route, *args)
+            key(pg.K_RIGHT if "Rolling" not in route.name else pg.K_RETURN)  # a rolling course, no --seed
+
+        def show_settings(window, settings, riding, problem=""):
+            settings_page(window, settings, riding, problem)
+            visits.append(settings.bike_kg)
+            if len(visits) == 1:
+                time.sleep(.6)  # time in the menu must not count as riding time
+                window.focus = "bike_kg"
+                key(pg.K_RETURN)
+                pg.event.post(pg.event.Event(pg.TEXTINPUT, text="12"))
+                key(pg.K_RETURN)
+            else:
+                window.focus = "done"
+                key(pg.K_RETURN)
+
+        def ride_frame(window, route, ride, workout, mode, paused, **kwargs):
+            draw(window, route, ride, workout, mode, paused, **kwargs)
+            frames.append(paused)
+            if len(frames) == 3:
+                key(pg.K_s)
+            elif paused:
+                key(pg.K_q)  # save for later
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SPINLOCK_CONFIG_DIR=tmp):
+            output = Path(tmp) / "ride.gpx"
+            args = options().parse_args(["--gui", "--cda", "0.5", "--duration", "60", "--output", str(output)])
+            with patch.object(Window, "setup", show_setup), patch.object(Window, "settings_page", show_settings), \
+                 patch.object(Window, "draw", ride_frame), redirect_stdout(io.StringIO()):
+                self.assertEqual(asyncio.run(asyncio.wait_for(launch(args), 20)), 0)
+            self.assertEqual((args.mass, args.cda), (87, 0.5))  # rider 75 + bike 12; --cda stands
+            saved = journal.read(output.with_suffix(".spin"))
+            self.assertEqual((saved.settings["mass"], saved.settings["cda"]), (87, 0.5))
+            # The course recorded is the course previewed and ridden.
+            self.assertIn(f"(seed {saved.settings['seed']})", ET.parse(output).find(".//{*}trk/{*}name").text)
+            last = saved.samples[-1]
+            self.assertLess(last.wall - last.elapsed, .5)  # the segment ends when the ride paused
+            self.assertEqual(config.load().bike_kg, 12)
+
+    def test_a_prompt_leaves_a_later_close_for_the_window(self):
+        from spinlock.gui import Window, pg
+
+        with patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            window = Window(options().parse_args(["--gui"]))
+            self.addCleanup(window.close)
+            pg.event.post(pg.event.Event(pg.TEXTINPUT, text="7"))
+            pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_RETURN, mod=0))
+            pg.event.post(pg.event.Event(pg.QUIT))
+            self.assertEqual(asyncio.run(window.prompt("Value", "detail")), "7")
+            self.assertTrue(pg.event.peek(pg.QUIT))
+
     def test_without_native_library(self):
         from spinlock.gui import launch
 

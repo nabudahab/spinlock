@@ -1,6 +1,6 @@
 """Ride journals: compact storage, crash recovery and resuming a stopped ride."""
 import asyncio
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
 from importlib.util import find_spec
 import io
@@ -18,6 +18,17 @@ from spinlock.__main__ import main, options
 os.environ.setdefault("SPINLOCK_CONFIG_DIR", os.path.join(tempfile.gettempdir(), f"spinlock-tests-{os.getpid()}"))
 
 NS = {"g": "http://www.topografix.com/GPX/1/1"}
+
+
+@contextmanager
+def chdir(path):
+    """contextlib.chdir arrived in Python 3.11; Spinlock supports 3.10."""
+    before = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(before)
 RIDE = ["--demo", "--route", "kerber", "--workout", "intervals", "--ftp", "210", "--fast"]
 
 
@@ -85,6 +96,43 @@ class JournalTests(unittest.TestCase):
         stamps, segments = points(self.output)
         self.assertEqual((len(stamps), segments), (len(samples), 2))
 
+    def test_a_zero_filled_record_cannot_rewind_the_distance(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "10", "--output", str(self.output)])[0], 0)
+        intact = journal.read(self.spin).samples
+        last = intact[-1]
+        # A torn write keeps the start of a record with later times and zeros where the distance was.
+        torn = journal.RECORD.pack(journal.SYNC, 0, round(last.wall * 1000) + 1000, round(last.elapsed * 1000) + 1000,
+                                   0, 0, 0, 0, 0, 0)
+        with self.spin.open("ab") as file:
+            file.write(torn)
+        self.assertEqual(journal.read(self.spin).samples, intact)
+
+    def test_a_renamed_journal_does_not_resume_over_another_rides_gpx(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        backup = self.spin.with_name("backup.spin")
+        backup.write_bytes(self.spin.read_bytes())  # still names ride.gpx inside
+        original = self.output.read_bytes()
+        with journal.claim(self.spin):  # ride.spin is being ridden
+            code, err = quiet(["--resume", str(backup), "--fast", "--duration", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("renamed", err)
+        self.assertEqual(self.output.read_bytes(), original)
+
+    def test_finishing_syncs_the_folder_before_the_journal_goes(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        self.output.unlink()  # rebuilt by the export
+        synced = []
+
+        def sync_dir(folder):
+            self.assertTrue(self.spin.exists())
+            self.assertTrue(self.output.exists())
+            synced.append(Path(folder))
+
+        with patch.object(journal, "sync_dir", sync_dir):
+            journal.export_saved(self.spin)
+        self.assertEqual(synced, [self.output.parent])
+        self.assertFalse(self.spin.exists())
+
     def test_resume_takes_its_settings_from_the_journal(self):
         self.assertEqual(quiet([*RIDE, "--seed", "7", "--mass", "70", "--duration", "5",
                                 "--output", str(self.output)])[0], 0)
@@ -117,6 +165,10 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(quiet(["--resume", "--fast", "--duration", "2"])[0], 0)
             self.assertEqual(journal.read(newest).samples[-1].elapsed, 5)
             self.assertEqual(len(journal.read(older).samples), 4)
+            # A ride another window holds is skipped for the next one that is free.
+            with journal.claim(newest):
+                self.assertEqual(quiet(["--resume", "--fast", "--duration", "2"])[0], 0)
+            self.assertEqual(journal.read(older).samples[-1].elapsed, 5)
 
     def test_failed_export_and_busy_ride_preserve_both_files(self):
         self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
@@ -173,8 +225,11 @@ class JournalTests(unittest.TestCase):
                 return choice
 
             originals = {p: p.read_bytes() for p in Path("exports").glob("*.gpx")}
-            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()):
+            upload = AsyncMock()
+            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True):
                 asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            upload.assert_awaited_once_with(a.with_suffix(".gpx"))  # finishing here uploads like F does
             self.assertEqual(list(Path("exports").glob("*.spin")), [])
             self.assertEqual({p: p.read_bytes() for p in originals}, originals)
 

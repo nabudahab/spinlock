@@ -16,13 +16,16 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from xml.etree import ElementTree as ET
 
 from . import config
+from .journal import SUFFIX
 
 FILE = "strava.json"
 APP_PAGE = "https://www.strava.com/settings/api"
@@ -33,6 +36,7 @@ UPLOADS = "https://www.strava.com/api/v3/uploads"
 ACTIVITY = "https://www.strava.com/activities/"
 SCOPE = "read,activity:write"  # read: the athlete's name for "Connected as"
 TIMEOUT = 60
+POLL_TIMEOUT = 15  # a status check is small; keep Esc from waiting long on one
 RELINK = "Strava no longer accepts Spinlock's access. Connect again in Settings > Strava."
 UPLOAD_BOX = "Keep the \"Upload your activities from Spinlock to Strava\" box ticked."
 
@@ -66,12 +70,7 @@ def load() -> dict:
 def save(data: dict) -> Path:
     """Write *data* atomically into a file that only this user can read or write."""
     file = path()
-    file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = file.with_name(file.name + ".tmp")
-    temporary.unlink(missing_ok=True)  # O_CREAT keeps an old file's mode, so start afresh
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
-        out.write(json.dumps(data, indent=2) + "\n")
-    os.replace(temporary, file)
+    config.write(file, json.dumps(data, indent=2) + "\n")  # a fresh 0600 file, never an old file's mode
     return file
 
 
@@ -95,7 +94,10 @@ def check_secret(text):
 def set_app(client_id, client_secret):
     """Save the rider's API application keys. New keys drop any link made with the old ones."""
     client_id, client_secret = check_client_id(client_id), check_secret(client_secret)
-    data = load()
+    try:
+        data = load()
+    except StravaError:
+        data = {}  # entering keys is how the rider repairs an unreadable file
     if (data.get("client_id"), data.get("client_secret")) != (client_id, client_secret):
         data = {"auto_upload": data.get("auto_upload", True)}
     data.update(client_id=client_id, client_secret=client_secret)
@@ -103,10 +105,14 @@ def set_app(client_id, client_secret):
     return data
 
 
+_saving = threading.Lock()  # an upload thread may refresh tokens while the GUI changes settings
+
+
 def change(**values):
-    data = load()
-    data.update(values)
-    save(data)
+    with _saving:
+        data = load()
+        data.update(values)
+        save(data)
     return data
 
 
@@ -134,7 +140,7 @@ def open_browser(url) -> bool:
         return False
 
 
-def _call(url, form=None, body=None, kind=None, token=None, basic=None):
+def _call(url, form=None, body=None, kind=None, token=None, basic=None, timeout=TIMEOUT):
     """POST *form* or *body* (GET without either) and return the JSON reply."""
     headers = {"Accept": "application/json"}
     if form is not None:
@@ -147,7 +153,7 @@ def _call(url, form=None, body=None, kind=None, token=None, basic=None):
         headers["Authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode()
     request = urllib.request.Request(url, body, headers, method="GET" if body is None else "POST")
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             reply = response.read()
     except urllib.error.HTTPError as exc:
         raise _refused(exc) from None
@@ -208,10 +214,13 @@ class Login:
             timeout = 5
 
             def do_GET(self):
-                query = urllib.parse.urlsplit(self.path).query
-                found = urllib.parse.parse_qs(query).keys() & {"code", "error"}
+                address = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(address.query)
+                # Only Strava's redirect for this attempt counts; anything else leaves the listener waiting.
+                found = (address.path == "/strava" and query.keys() & {"code", "error"}
+                         and query.get("state") == [login.state])
                 if found:
-                    login.reply = query
+                    login.reply = address.query
                 page = ("<h1>Spinlock received Strava's answer</h1><p>Close this tab and return to Spinlock.</p>"
                         if found else "<h1>Spinlock</h1><p>Waiting for Strava.</p>")
                 self.send_response(200 if found else 404)
@@ -226,7 +235,8 @@ class Login:
         self.server.timeout = 0
         port = self.server.server_address[1]
         self.url = AUTHORIZE + "?" + urllib.parse.urlencode({
-            "client_id": data["client_id"], "redirect_uri": f"http://localhost:{port}/strava",
+            # The address the listener is bound to; Strava allows 127.0.0.1 as well as localhost.
+            "client_id": data["client_id"], "redirect_uri": f"http://127.0.0.1:{port}/strava",
             "response_type": "code", "approval_prompt": "auto", "scope": SCOPE, "state": self.state,
         })
 
@@ -243,14 +253,13 @@ class Login:
         return self.reply
 
     def code(self, answer):
-        """The approval code from a redirect query, a pasted address or a bare code.
+        """The approval code from a redirect query or a pasted address.
 
         Raises StravaError if the rider declined, the answer belongs to another attempt or the
-        upload permission was unticked.
+        upload permission was unticked. A bare code is refused: without its state it could come
+        from another attempt, or another athlete.
         """
         answer = answer.strip()
-        if re.fullmatch(r"[0-9a-fA-F]{20,}", answer):
-            return answer  # a bare code: nothing to check the state or scope against
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(answer).query or answer)
         value = {key: values[0] for key, values in query.items()}
         if value.get("error"):
@@ -289,6 +298,7 @@ def access_token(data, refresh=False):
     if not linked(data):
         raise StravaError("Strava is not connected. Connect it in Settings > Strava.")
     if refresh or data.get("expires_at", 0) - 600 < time.time():
+        refresh_token = data["refresh_token"]
         try:
             reply = _call(TOKEN, {"client_id": data["client_id"], "client_secret": data["client_secret"],
                                   "grant_type": "refresh_token", "refresh_token": data["refresh_token"]})
@@ -297,7 +307,15 @@ def access_token(data, refresh=False):
                 raise StravaError(RELINK, 401) from None
             raise
         data.update(_tokens(reply))
-        save(data)
+        with _saving:
+            # Merge into the file as it is now: a disconnect or auto-upload change made meanwhile stands.
+            try:
+                current = load()
+            except StravaError:
+                current = None
+            if current is not None and current.get("refresh_token") == refresh_token:
+                current.update(_tokens(reply))
+                save(current)
     return data["access_token"]
 
 
@@ -335,10 +353,16 @@ def disconnect():
 
 def ride_name(gpx: Path):
     """The track name in a Spinlock GPX file, or None."""
-    with gpx.open("rb") as source:
-        head = source.read(4096).decode("utf-8", "replace")
-    found = re.search(r"<trk><name>(.*?)</name>", head)
-    return html.unescape(found.group(1)) if found else None
+    try:
+        for _, element in ET.iterparse(gpx, events=("end",)):
+            tag = element.tag.rpartition("}")[2]
+            if tag == "name" and element.text is not None:
+                return element.text  # Spinlock writes no metadata name, so the first is the track's
+            if tag == "trkpt":
+                return None
+    except ET.ParseError:
+        return None
+    return None
 
 
 def multipart(fields, filename, content):
@@ -353,12 +377,21 @@ def multipart(fields, filename, content):
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def upload(gpx, patience=120, sleep=time.sleep) -> str:
-    """Upload a finished ride and return its Strava activity address. Demo rides are refused."""
+def upload(gpx, patience=120, stop=None) -> str:
+    """Upload a finished ride and return its Strava activity address. Demo rides are refused.
+
+    Setting the *stop* event ends the wait for Strava's processing early.
+    """
     gpx = Path(gpx)
-    name = ride_name(gpx) or gpx.stem
-    if name.startswith("Demo - "):
-        raise StravaError("Demo rides use simulated sensors, so Spinlock never uploads them to Strava.")
+    stop = threading.Event() if stop is None else stop
+    if gpx.with_suffix(SUFFIX).exists():
+        raise StravaError("This ride is saved for later and can still be resumed. Finish it first "
+                          "(F during the ride, or Saved rides > Finish ride).")
+    name = ride_name(gpx)
+    if name is None or not name.startswith("Virtual ride - "):
+        raise StravaError("Demo rides use simulated sensors, so Spinlock never uploads them to Strava."
+                          if name and name.startswith("Demo - ") else
+                          f"{gpx.name} is not a ride Spinlock recorded from a trainer.")
     data = load()
     if not linked(data):
         raise StravaError("Strava is not connected. Connect it in Settings > Strava.")
@@ -379,10 +412,10 @@ def upload(gpx, patience=120, sleep=time.sleep) -> str:
             raise StravaError(f"Strava could not import the ride: {html.unescape(re.sub('<[^>]+>', '', error))}")
         if status.get("activity_id"):
             return ACTIVITY + str(status["activity_id"])
-        if time.monotonic() > deadline:
+        # Strava asks for at most one status check a second.
+        if time.monotonic() > deadline or stop.wait(2):
             raise StravaError("Strava is still processing the ride. It should appear in your feed shortly.")
-        sleep(2)  # Strava asks for at most one status check a second
-        status = _api(data, f"{UPLOADS}/{status.get('id_str') or status['id']}")
+        status = _api(data, f"{UPLOADS}/{status.get('id_str') or status['id']}", timeout=POLL_TIMEOUT)
 
 
 def link_terminal():
