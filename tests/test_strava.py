@@ -353,6 +353,21 @@ class StravaTests(Folder):
                 self.assertRaisesRegex(strava.StravaError, "Stopped"):
             strava._api(strava.load(), strava.UPLOADS + "/7", stop=stop)
 
+    def test_a_late_refresh_never_overwrites_a_newer_rotation(self):
+        self.link(expires_at=time.time() + 60)
+        snapshot = strava.load()  # two uploads of one login both hold r0
+        later = {"access_token": "a1", "refresh_token": "r1", "expires_at": 4_000_000_000}
+
+        def network(request, timeout=None):
+            # The second upload's refresh rotates r0 to r1 while the first's reply is still on its way.
+            strava.save(dict(strava.load(), **later))
+            return io.BytesIO(json.dumps({"access_token": "a0b", "refresh_token": "r0",
+                                          "expires_at": 4_000_000_000}).encode())
+
+        with patch("urllib.request.urlopen", network):
+            self.assertEqual(strava.access_token(dict(snapshot)), "a0b")  # its own token works for this call
+        self.assertEqual(strava.load()["refresh_token"], "r1")  # the valid, newer token stays
+
     def test_a_refresh_never_adopts_another_athletes_login(self):
         self.link(expires_at=time.time() + 60)
         snapshot = strava.load()  # rider A's upload

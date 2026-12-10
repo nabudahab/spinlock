@@ -338,8 +338,10 @@ def access_token(data, refresh=False):
                 current = load()
             except StravaError:
                 current = None
-            # Only while this login is still the linked one: never after a disconnect or another login.
-            if current is not None and linked(current) and current.get("login") == data.get("login"):
+            # Only while this login is still the linked one (never after a disconnect or another login),
+            # and only over the token this refresh used: a later refresh may already have rotated it.
+            if (current is not None and linked(current) and current.get("login") == data.get("login")
+                    and current["refresh_token"] == refresh_token):
                 current.update(_tokens(reply))
                 save(current)
     return data["access_token"]
