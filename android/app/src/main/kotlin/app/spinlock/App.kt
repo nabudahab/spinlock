@@ -1,13 +1,16 @@
 package app.spinlock
 
-import android.app.Activity
 import android.graphics.Bitmap
+import android.util.Log
 import android.graphics.Rect
 import java.io.File
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -30,13 +33,16 @@ interface Screen {
  * The desktop GUI's screens (`spinlock/gui.py`) on the 960 x 600 page: ride setup, the ride itself,
  * settings, a number prompt and saved rides. Everything here runs on the render thread.
  */
-class App(private val activity: Activity, val dataDir: File, val exports: File, val configFile: File) {
+class App(val host: Host, val dataDir: File, val exports: File, val configFile: File, val workoutsDir: File) {
     val page = Page()
     val courses: List<Pair<String, String>> = Engine.courses().lines().map { it.substringBefore('\t') to it.substringAfter('\t') }
     var settings = Settings()
     var settingsProblem = ""
     var course = 0
-    var intervals = false
+    var workout: String? = null  // null for a free ride, "intervals", or a file in [workoutsDir]
+    var trainer: String? = null  // the chosen trainer's address; null rides demo sensors
+    var hr: String? = null       // a separate heart-rate strap's address
+    var sensorName = DEMO_SENSORS
     val seed = java.security.SecureRandom().nextInt(1_000_000).toLong()
     lateinit var screen: Screen
     var ride: RideScreen? = null  // the ride in progress, even while its settings are open
@@ -64,7 +70,7 @@ class App(private val activity: Activity, val dataDir: File, val exports: File, 
     /** Demo workouts ride at the saved FTP, or 200 W as on the desktop. */
     val ftp: Int get() = settings.ftp ?: DEMO_FTP
 
-    fun exit() = activity.runOnUiThread { activity.finish() }
+    fun exit() = host.exit()
 
     /** The app went to the background: stop the ride clock. */
     fun background() = ride?.pause()
@@ -147,18 +153,109 @@ class App(private val activity: Activity, val dataDir: File, val exports: File, 
         page.canvas.drawBitmap(sprite, x.toFloat(), (area.bottom - 13 - sprite.height).toFloat(), null)
     }
 
-    /** Opens a ride session for the course and workout chosen on the setup screen. */
-    fun startRide() {
+    /** The setup screen's workout chip (`gui.garage`): the workout and the FTP it rides at. */
+    fun workoutLabel(): String {
+        val name = workout ?: return "Free ride"
+        val watts = if (trainer != null && settings.ftp == null) "set FTP" else "${settings.ftp ?: DEMO_FTP} W"
+        return "${name.substringBeforeLast('.')} / $watts"
+    }
+
+    /** Workout files imported earlier, newest first. */
+    fun workoutFiles(): List<String> = workoutsDir.listFiles { f -> f.isFile }.orEmpty()
+        .sortedByDescending { it.lastModified() }.map { it.name }
+
+    /** Keeps a picked FIT or ZWO file once it loads, and rides it. */
+    fun imported(file: Imported) {
+        val back = { Setup(this) }
+        attempt("Cannot use workout", back) {
+            file.problem?.let { throw IllegalArgumentException(it) }
+            // Keep only the last path part of the name and nothing that would hide or escape the folder.
+            val name = file.name.substringAfterLast('/').replace(Regex("[\\u0000-\\u001f\\\\:*?\"<>|]"), "_").trimStart('.')
+            Workouts.load(name, file.bytes!!, settings.ftp ?: DEMO_FTP)  // reject a broken file now, not at the start
+            workoutsDir.mkdirs()
+            val staged = File(workoutsDir, ".$name.tmp")
+            staged.writeBytes(file.bytes)
+            if (!staged.renameTo(File(workoutsDir, name))) throw java.io.IOException("Could not save $name.")
+            workout = name
+            screen = Setup(this)
+        }
+    }
+
+    /** Loads the chosen workout into [session] at [ftp] watts. */
+    private fun useWorkout(session: Long, ftp: Int) {
+        when (val name = workout) {
+            null -> Unit
+            "intervals" -> Engine.useIntervals(session, ftp.toDouble())
+            else -> {
+                val file = File(workoutsDir, name)
+                if (!file.isFile) throw IllegalArgumentException("$name is no longer in Spinlock's workouts. Import it again.")
+                val loaded = Workouts.load(name, file.readBytes(), ftp)
+                val numbers = DoubleArray(loaded.steps.size * 4)
+                for ((i, step) in loaded.steps.withIndex()) {
+                    numbers[i * 4] = step.duration
+                    numbers[i * 4 + 1] = step.startWatts ?: Double.NaN
+                    numbers[i * 4 + 2] = step.endWatts ?: Double.NaN
+                    numbers[i * 4 + 3] = if (step.flatRoad) 1.0 else 0.0
+                }
+                Engine.useWorkout(session, ftp.toDouble(), loaded.name, loaded.steps.joinToString("\n") { it.label.replace('\n', ' ') }, numbers)
+            }
+        }
+    }
+
+    /**
+     * Checks every ERG target in the session's workout against the trainer before the ride starts
+     * (`__main__.preflight`), so an unreachable target fails now rather than mid-interval.
+     */
+    private fun preflight(session: Long, trainer: Trainer) {
+        val numbers = Engine.workoutNumbers(session)
+        for (i in numbers.indices step 4) {
+            if (numbers[i + 1].isNaN()) continue
+            if (!trainer.canErg) throw TrainerError(trainer.controlIssue ?: "This trainer does not support ERG target power.")
+            for (endpoint in listOf(numbers[i + 1], numbers[i + 2])) trainer.supportedPower(Math.rint(endpoint))
+        }
+    }
+
+    /**
+     * Finds and connects [selector] (and a strap) on the Bluetooth thread behind a notice, then
+     * hands the trainer to [then]. Back stops waiting and disconnects it once the attempt ends.
+     */
+    fun connect(selector: String, strap: String?, label: String, back: () -> Screen, then: (Trainer) -> Unit) {
+        val trainer = Trainer(host.appContext, selector, strap)
+        val attempt = Bluetooth.submit { trainer.open() }
+        screen = Waiting(app = this, title = "Connecting", detail = "$label. Back cancels.", future = attempt,
+            cancel = {
+                release(trainer)
+                screen = back()
+            },
+            failed = { e -> screen = Notice(this, "Cannot connect", e.message ?: e.toString(), "Back") { screen = back() } },
+        ) {
+            try {
+                then(trainer)
+            } catch (e: Exception) {
+                release(trainer)
+                throw e
+            }
+        }
+    }
+
+    /** Opens a ride session for the course and workout chosen on the setup screen, with [trainer] or demo sensors. */
+    fun startRide(trainer: Trainer?) {
         val (key, _) = courses[course]
         val session = Engine.open(dataDir.path, key, seed)
         try {
-            if (intervals) Engine.useIntervals(session, ftp.toDouble())
+            // Trainer workouts need the rider's FTP (asked for before connecting); demos ride at 200 W without one.
+            val ftp = if (workout == null) settings.ftp else settings.ftp ?: if (trainer == null) DEMO_FTP else
+                throw IllegalArgumentException("Enter your FTP in watts.")
+            if (ftp != null) useWorkout(session, ftp)
+            if (trainer != null) preflight(session, trainer)
             val start = Instant.now()
-            val stem = "demo-" + DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSSSSS").withZone(ZoneId.of("UTC")).format(start)
+            val prefix = if (trainer == null) "demo-" else "ride-"
+            val stem = prefix + DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSSSSS").withZone(ZoneId.of("UTC")).format(start)
             val name = Engine.routeName(session)
             val labels = Engine.workoutLabels(session).lines()
             val numbers = Engine.workoutNumbers(session)
-            val workout = if (!intervals) JSONObject.NULL else JSONObject().apply {
+            val riding = workout != null
+            val workout = if (!riding) JSONObject.NULL else JSONObject().apply {
                 put("name", labels[0])
                 put("steps", JSONArray().apply {
                     for (i in 1 until labels.size) {
@@ -172,33 +269,52 @@ class App(private val activity: Activity, val dataDir: File, val exports: File, 
             // The desktop journal's header (`journal.settings_for`), so either app can resume or export it.
             val header = JSONObject().apply {
                 put("start", Journal.isoformat(start))
-                put("name", name + if (intervals) " / ${labels[0]}" else "")
+                put("name", name + if (riding) " / ${labels[0]}" else "")
                 put("route", key)
                 put("seed", seed)
                 put("workout", workout)
-                put("source", if (intervals) "intervals" else JSONObject.NULL)
-                put("ftp", if (intervals) ftp else settings.ftp ?: JSONObject.NULL)
+                put("source", this@App.workout ?: JSONObject.NULL)
+                put("ftp", ftp ?: JSONObject.NULL)
                 put("mass", settings.mass)
                 put("cda", settings.dragArea)
-                put("demo", true)
-                put("trainer", JSONObject.NULL)
-                put("hr", JSONObject.NULL)
+                put("demo", trainer == null)
+                put("trainer", trainer?.selector ?: JSONObject.NULL)
+                put("hr", trainer?.hrSelector ?: JSONObject.NULL)
                 put("gpx", "$stem.gpx")
             }
             val writer = JournalWriter.create(File(exports, stem + Journal.SUFFIX), header)
-            screen = RideScreen(this, session, writer, start, settings.mass, settings.dragArea, resumed = false)
+            screen = RideScreen(this, session, writer, start, settings.mass, settings.dragArea, resumed = false, trainer = trainer)
         } catch (e: Exception) {
             Engine.close(session)
             throw e
         }
     }
 
-    /** Carries a saved ride on from its last sample, with its own course, workout, mass and CdA. */
-    fun resume(saved: Journal) {
+    /**
+     * Carries a saved ride on from its last sample, with its own course, workout, mass and CdA. A
+     * trainer ride first reconnects the trainer and strap it was ridden with.
+     */
+    fun resume(saved: Journal, back: () -> Screen) {
         val s = saved.settings
-        if (!s.optBoolean("demo", false)) {
-            throw IllegalArgumentException("That ride used a Bluetooth trainer. Resume it in the desktop app.")
+        if (s.optBoolean("demo", true)) {
+            resume(saved, null)
+            return
         }
+        val selector = s.optString("trainer").takeIf { !s.isNull("trainer") && it.isNotEmpty() }
+            ?: throw IllegalArgumentException("That ride names no trainer to reconnect.")
+        val strap = s.optString("hr").takeIf { !s.isNull("hr") && it.isNotEmpty() }
+        connect(selector, strap, "Resuming with $selector", back) { trainer ->
+            try {
+                resume(saved, trainer)
+            } catch (e: Exception) {
+                release(trainer)
+                screen = Notice(this, "Cannot resume", e.message ?: e.toString(), "Back") { screen = back() }
+            }
+        }
+    }
+
+    private fun resume(saved: Journal, trainer: Trainer?) {
+        val s = saved.settings
         val session = Engine.open(dataDir.path, s.getString("route"), s.getLong("seed"))
         try {
             val ftp = if (s.isNull("ftp")) 0.0 else s.getDouble("ftp")
@@ -216,6 +332,7 @@ class App(private val activity: Activity, val dataDir: File, val exports: File, 
                 }
                 Engine.useWorkout(session, ftp, workout.getString("name"), labels, numbers)
             }
+            if (trainer != null) preflight(session, trainer)
             val last = saved.samples.lastOrNull()
             if (last != null) {
                 Engine.setRide(session, last.elapsed, last.distance, last.gain, last.watts?.toDouble() ?: Double.NaN,
@@ -227,16 +344,26 @@ class App(private val activity: Activity, val dataDir: File, val exports: File, 
             val after = saved.start.plusMillis(((last?.wall ?: 0.0) * 1000).toLong() + if (last != null) 1000 else 0)
             val origin = maxOf(Instant.now(), after)
             val writer = JournalWriter.resume(saved)
-            screen = RideScreen(this, session, writer, origin, mass, cda, resumed = true)
+            screen = RideScreen(this, session, writer, origin, mass, cda, resumed = true, trainer = trainer)
         } catch (e: Exception) {
             Engine.close(session)
             throw e
         }
     }
 
+    /** Leaves [trainer] at no load and disconnects it, on the Bluetooth thread. */
+    fun release(trainer: Trainer) {
+        Bluetooth.submit { trainer.close()?.let { Log.w("Spinlock", it) } }
+    }
+
     companion object {
         const val SCENE_WIDTH = 320  // the desktop GUI's native scene width
         const val DEMO_FTP = 200
+        const val DEMO_SENSORS = "Demo / scan sensors"
+        private val background = Executors.newCachedThreadPool { Thread(it, "spinlock-work").apply { isDaemon = true } }
+
+        /** Runs network or file work off the render thread. */
+        fun <T> work(task: () -> T): Future<T> = background.submit<T> { task() }
         val GARAGE_ROAD = Rect(0, 36, Page.W, 36 + 444)
         val ROAD = Rect(0, 36, Page.W, 36 + 504)
 
@@ -244,10 +371,14 @@ class App(private val activity: Activity, val dataDir: File, val exports: File, 
     }
 }
 
-/** A message with one button, or none while work is under way (`gui.notice`). */
+/**
+ * A message with one button, or none while work is under way (`gui.notice`). [extra] adds a
+ * second button left of it, as the upload result's View on Strava or Retry.
+ */
 class Notice(
     private val app: App, private val title: String, private val detail: String,
-    private val button: String?, private val done: () -> Unit,
+    private val button: String?, private val extra: String? = null, private val onExtra: () -> Unit = {},
+    private val done: () -> Unit,
 ) : Screen {
     override fun draw(now: Long) {
         val p = app.page
@@ -255,10 +386,43 @@ class Notice(
         p.text(title, 32f, 170f, 49, Page.ORANGE)
         p.textBlock(detail, 33, 230)
         if (button != null) p.button("continue", 775, 532, 168, 44, button, primary = true)
+        if (extra != null) p.button("extra", 595, 532, 168, 44, extra)
     }
 
     override fun action(name: String) {
         if (button != null && name in setOf("continue", "escape")) done()
+        if (extra != null && name == "extra") onExtra()
+    }
+}
+
+/**
+ * A notice while [future] runs off the render thread (`gui.during`). Its result goes to [done], or
+ * its failure to [failed]; Back calls [cancel], if given, and the result is then ignored.
+ */
+class Waiting<T>(
+    private val app: App, private val title: String, private val detail: String, private val future: Future<T>,
+    private val cancel: (() -> Unit)? = null, private val failed: (Throwable) -> Unit, private val done: (T) -> Unit,
+) : Screen {
+    override fun draw(now: Long) {
+        val p = app.page
+        p.header("")
+        p.text(title, 32f, 170f, 49, Page.ORANGE)
+        p.textBlock(detail, 33, 230)
+        if (!future.isDone || app.screen !== this) return
+        val result = try {
+            future.get()
+        } catch (e: ExecutionException) {
+            failed(e.cause ?: e)
+            return
+        } catch (e: Exception) {
+            failed(e)
+            return
+        }
+        done(result)
+    }
+
+    override fun action(name: String) {
+        if (name == "escape" && cancel != null) cancel.invoke()
     }
 }
 
@@ -278,9 +442,9 @@ class Setup(private val app: App) : Screen {
         p.profile(app.previewName, app.previewElevations, 0.0, 735, 501)
         p.rect(0, 551, Page.W, Page.H - 551, Page.DECK)
         p.text("SENSORS", 16f, 569f, 16, Page.MUTED)
-        p.button("source", 80, 558, 251, 35, "Demo sensors")
+        p.button("source", 80, 558, 251, 35, app.sensorName)
         p.text("WORKOUT", 353f, 569f, 16, Page.MUTED)
-        p.button("workout", 430, 558, 230, 35, if (app.intervals) "intervals / ${app.ftp} W" else "Free ride")
+        p.button("workout", 430, 558, 230, 35, app.workoutLabel())
         p.button("rides", 672, 558, 110, 35, "Saved rides")
         p.button("start", 792, 558, 151, 35, "Start ride    >", primary = true)
     }
@@ -291,31 +455,142 @@ class Setup(private val app: App) : Screen {
             "escape" -> app.exit()
             "left" -> app.course = (app.course - 1 + n) % n
             "right" -> app.course = (app.course + 1) % n
-            "workout" -> app.intervals = !app.intervals
-            "source" -> app.screen = Notice(app, "Demo sensors",
-                "The Android app rides with simulated sensors. Pairing a Bluetooth trainer and heart-rate strap " +
-                    "is in the desktop app for now.", "Back") { app.screen = this }
+            "workout" -> chooseWorkout()
+            "source" -> Sensors(app) { app.screen = this }.start()
             "settings" -> app.screen = SettingsScreen(app, riding = false) { app.screen = this }
             "rides" -> app.screen = SavedRides(app) { app.screen = this }
-            "start" -> app.attempt("Cannot start ride", { this }) { app.startRide() }
+            "start" -> start()
         }
+    }
+
+    /** Free ride, the built-in intervals, an imported FIT or ZWO file, or a new import. */
+    private fun chooseWorkout() {
+        val choices = listOf("Free ride" to "", "Intervals" to "intervals") +
+            app.workoutFiles().map { it to it } + ("Import a FIT or ZWO file..." to IMPORT)
+        app.screen = Choose(app, "Workout", choices, "WORKOUT",
+            "Imported files stay here. FIT workouts from JOIN and ZWO files work.") { picked ->
+            when (picked) {
+                null -> Unit
+                IMPORT -> app.host.pickWorkout()
+                else -> app.workout = picked.ifEmpty { null }
+            }
+            app.screen = this
+        }
+    }
+
+    /** Asks for an FTP a trainer workout needs, connects the trainer, then starts (`gui.garage` start). */
+    private fun start() {
+        val address = app.trainer
+        if (address == null) {
+            app.attempt("Cannot start ride", { this }) { app.startRide(null) }
+            return
+        }
+        if (app.workout != null && app.settings.ftp == null) {
+            app.screen = Prompt(app, "Functional threshold power",
+                "Enter your FTP in watts for this trainer workout. It is saved in your settings.", "", "W",
+                check = { Settings.check("ftp", it) ?: throw IllegalArgumentException("Enter your FTP in watts.") },
+                button = "Use FTP") { saved, value ->
+                app.screen = this
+                if (saved && value != null) {
+                    app.attempt("Could not save settings", { this }) {
+                        val updated = app.settings.with("ftp", value)
+                        Settings.save(app.configFile, updated)
+                        app.settings = updated
+                        start()
+                    }
+                }
+            }
+            return
+        }
+        app.connect(address, app.hr, app.sensorName, { this }) { trainer ->
+            app.attempt("Cannot start ride", { this }) {
+                try {
+                    app.startRide(trainer)
+                } catch (e: Exception) {
+                    app.release(trainer)
+                    throw e
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val IMPORT = "\u0000import"
     }
 }
 
 /**
- * A demo ride (`gui.draw` and `__main__.ride_loop`): the world and rider, the header with lap and
+ * Sends trainer targets (`__main__.RideControl`): at most one write a second while a ramp or the
+ * road changes, but at once at a step or mode boundary. Writes run on the Bluetooth thread, one at
+ * a time; a failed one surfaces through [check] and stops the ride.
+ */
+class RideControl(private val trainer: Trainer?) {
+    var last: Pair<String, Double?>? = null
+    private var lastChange = Double.NEGATIVE_INFINITY
+    private var stepIndex: Int? = null
+    private val inflight = ArrayDeque<Future<*>>()
+
+    /** Runs [op] on the Bluetooth thread after the writes already queued. */
+    fun send(op: (Trainer) -> Unit) {
+        val t = trainer ?: return
+        inflight.addLast(Bluetooth.submit { op(t) })
+    }
+
+    /** Rethrows the failure of any finished write. */
+    fun check() {
+        while (inflight.isNotEmpty() && inflight.first().isDone) {
+            try {
+                inflight.removeFirst().get()
+            } catch (e: ExecutionException) {
+                throw e.cause as? TrainerError ?: TrainerError(e.cause?.message ?: "Trainer write failed.", e.cause)
+            }
+        }
+    }
+
+    /** Applies the step's target (NaN [watts] for none) or the road [grade]. Returns the mode and setting in force. */
+    fun apply(watts: Double, flatRoad: Boolean, index: Int?, grade: Double, elapsed: Double): Pair<String, Double?>? {
+        check()
+        if (inflight.isNotEmpty()) return last  // the trainer is still taking the previous write
+        val command: Pair<String, Double?> = when {
+            !watts.isNaN() -> "ERG" to (trainer?.supportedPower(watts)?.toDouble() ?: watts)
+            trainer == null || trainer.canSimulate -> "SLOPE" to (if (flatRoad) 0.0 else Math.rint(grade * 1000) / 1000 + 0.0)
+            else -> "METERS ONLY" to null
+        }
+        val previous = last
+        if (command != previous) {
+            val boundary = previous == null || previous.first != command.first || stepIndex != index
+            if (boundary || elapsed - lastChange >= 1) {
+                when (command.first) {
+                    "ERG" -> send { it.setPower(command.second!!.toInt()) }
+                    "SLOPE" -> send { it.setGrade(command.second!!) }
+                    else -> send { it.freeRide() }
+                }
+                last = command
+                lastChange = elapsed
+            }
+        }
+        stepIndex = index
+        return last
+    }
+}
+
+/**
+ * A ride (`gui.draw` and `__main__.ride_loop`): the world and rider, the header with lap and
  * course profile, the stats bar, and Pause, Finish and Save for later. Samples go to the ride
- * journal about once a second.
+ * journal about once a second. With a [trainer], readings come from it and workout targets or the
+ * road's grade go to it; without one, the engine's demo sensors ride.
  */
 class RideScreen(
     private val app: App, private val session: Long, private val writer: JournalWriter,
     private val origin: Instant, var mass: Double, var cda: Double, resumed: Boolean,
+    private val trainer: Trainer? = null,
 ) : Screen {
     private val s = DoubleArray(Engine.STATS)
     private val info = DoubleArray(2)
     private val elevations = DoubleArray(118)
     private val course: String
     private val offset = Duration.between(writer.start, origin).toNanos() / 1e9  // wall seconds at startClock
+    private val control = RideControl(trainer)
     private var startClock = 0L
     private var previous = 0L
     private var lastSample = Double.NEGATIVE_INFINITY
@@ -345,39 +620,61 @@ class RideScreen(
 
     fun pause() {
         if (paused || ended) return
+        // Close the segment at the last active moment, not when the pause ends.
+        if (lastWall != null && s[Engine.ELAPSED] > lastSample + 0.001) record(previous)
+        control.send { it.pause() }
         Engine.stop(session)
         Engine.stats(session, s)
         paused = true
     }
 
     private fun unpause(now: Long) {
+        control.last = null  // reapply this block's target before the trainer resumes
         paused = false
         newSegment = true
         previous = now
     }
 
+    private fun readings(dt: Double) {
+        val t = trainer
+        if (t == null) {
+            Engine.tickDemo(session, dt, mass, cda)
+        } else {
+            val (watts, cadence, hr) = t.telemetry()
+            Engine.tickLive(session, dt, mass, cda, watts ?: Double.NaN, cadence ?: Double.NaN, hr ?: Double.NaN)
+        }
+        Engine.stats(session, s)
+    }
+
     private fun tick(now: Long) {
+        if (trainer != null && (!trainer.connected || trainer.controlLost)) {
+            throw TrainerError("Trainer disconnected or control was lost. Ride stopped.")
+        }
+        control.check()
+        if (paused) return
+        val index = s[Engine.STEP_INDEX].takeIf { !it.isNaN() }?.toInt()
+        control.apply(s[Engine.TARGET], s[Engine.FLAT_ROAD] == 1.0, index, s[Engine.GRADE], s[Engine.ELAPSED])
         if (startClock == 0L) {
             startClock = now
             previous = now
-            Engine.tickDemo(session, 0.0, mass, cda)  // the first sensor reading
-            Engine.stats(session, s)
+            readings(0.0)  // the first sensor reading
             record(now)
             return
         }
-        if (paused) return
         val end = if (s[Engine.WORKOUT_LEN].isNaN()) Double.POSITIVE_INFINITY else s[Engine.WORKOUT_LEN]
         val boundary = min(end - s[Engine.ELAPSED], if (s[Engine.STEP_LEFT].isNaN()) Double.POSITIVE_INFINITY else s[Engine.STEP_LEFT])
         // Stop exactly on step boundaries; cap long gaps so a stalled frame does not leap ahead.
         val dt = min(min((now - previous) / 1e9, MAX_STEP), boundary)
         previous = now
-        Engine.tickDemo(session, max(0.0, dt), mass, cda)
-        Engine.stats(session, s)
+        readings(max(0.0, dt))
         if (s[Engine.ELAPSED] - lastSample >= 1) record(now)
         if (s[Engine.ELAPSED] >= end) end(finish = true)
     }
 
-    /** Finish (sync, export the GPX and drop the journal) or save for later (keep the journal). */
+    /**
+     * Finish (sync, export the GPX and drop the journal, then upload it if Strava wants it) or save
+     * for later (keep the journal). Either way the trainer is left at no load and disconnected.
+     */
     fun end(finish: Boolean, quietly: Boolean = false) {
         if (ended) return
         ended = true
@@ -387,6 +684,7 @@ class RideScreen(
             writer.close()
         } finally {
             Engine.close(session)
+            trainer?.let { app.release(it) }
         }
         if (quietly) return
         val setup = { Setup(app) }
@@ -395,7 +693,11 @@ class RideScreen(
                 app.screen = Setup(app)
             } else if (finish) {
                 val gpx = Journal.export(Journal.read(writer.file))
-                app.screen = Notice(app, "Ride saved", gpx.path, "Close") { app.screen = Setup(app) }
+                if (Strava.wantsUpload(trainer == null)) {
+                    Upload(app, gpx) { app.screen = Setup(app) }.start()
+                } else {
+                    app.screen = Notice(app, "Ride saved", gpx.path, "Close") { app.screen = Setup(app) }
+                }
             } else {
                 app.screen = Notice(app, "Saved for later",
                     "Resume it from Saved rides on the setup screen. ${writer.file.path}", "Close") { app.screen = Setup(app) }
@@ -403,13 +705,26 @@ class RideScreen(
         }
     }
 
+    /** A trainer failure: keep the ride for later and say why it stopped (`gui.launch`). */
+    private fun stopped(e: TrainerError) {
+        end(finish = false, quietly = true)
+        val kept = if (writer.file.exists()) " The ride is saved; resume it from Saved rides." else ""
+        app.screen = Notice(app, "Ride stopped", (e.message ?: e.toString()) + kept, "Close") { app.screen = Setup(app) }
+    }
+
     override fun draw(now: Long) {
-        tick(now)
+        try {
+            tick(now)
+        } catch (e: TrainerError) {
+            stopped(e)
+            return
+        }
         if (ended) return
         val p = app.page
-        val target = s[Engine.TARGET]
-        val mode = if (target.isNaN()) "SLOPE" else "ERG"
-        p.header(if (paused) "PAUSED" else "DEMO / $mode", course.substringBefore(" ("))
+        val setting = control.last
+        val target = if (setting?.first == "ERG") setting.second ?: Double.NaN else Double.NaN
+        val source = if (trainer == null) "DEMO" else "LIVE"
+        p.header(if (paused) "PAUSED" else "$source / ${setting?.first ?: "SLOPE"}", course.substringBefore(" ("))
         app.world(session, paused, App.ROAD)
         app.rider(App.ROAD, s, paused)
         val laps = 1 + floor(s[Engine.DISTANCE] / info[0]).toInt()
@@ -495,6 +810,15 @@ class SettingsScreen(private val app: App, private val riding: Boolean, private 
             p.button(key, 220, y, 250, 44, shown)
             p.text(hints.getValue(key), 490f, y + 14f, 19, Page.MUTED)
         }
+        val account = try {
+            val data = Strava.load()
+            if (Strava.linked(data)) "On: ${data.optString("athlete")}" else "Set up"
+        } catch (e: StravaError) {
+            "Needs attention"
+        }
+        p.text("Strava", 24f, 372f, 25)
+        p.button("strava", 220, 360, 250, 44, account)
+        p.text("Upload finished rides to your Strava account", 490f, 374f, 19, Page.MUTED)
         if (riding) p.text("Weight and CdA apply now. Workout targets keep the FTP the ride started with.", 24f, 424f, 19, Page.MINT)
         if (app.settingsProblem.isNotEmpty()) p.textBlock(app.settingsProblem, 24, 452)
         p.text("Saved in ${app.configFile.path}", 24f, 510f, 17, Page.MUTED)
@@ -506,11 +830,15 @@ class SettingsScreen(private val app: App, private val riding: Boolean, private 
             done()
             return
         }
+        if (name == "strava") {
+            app.screen = StravaScreen(app) { app.screen = this }
+            return
+        }
         val field = Settings.FIELDS[name] ?: return
         var detail = "From ${Settings.g(field.low)} to ${Settings.g(field.high)} ${field.unit}."
         if (field.optional) {
             detail += if (name == "cda") " Leave it empty to estimate it from rider weight."
-            else " Leave it empty to ride demo workouts at ${App.DEMO_FTP} W."
+            else " Leave it empty to be asked before a trainer workout. Demos ride at ${App.DEMO_FTP} W."
         }
         val current = app.settings[name]
         app.screen = Prompt(app, field.label, detail, current?.let { Settings.g(it) } ?: "", field.unit,
@@ -531,16 +859,20 @@ class SettingsScreen(private val app: App, private val riding: Boolean, private 
 }
 
 /**
- * Edits one number with an on-screen keypad (`gui.prompt`). The current value starts selected,
- * so typing replaces it. [check] throws IllegalArgumentException to keep the prompt open.
+ * Edits one line with an on-screen keypad (`gui.prompt`). The current value starts selected, so
+ * typing replaces it. [check] throws IllegalArgumentException to keep the prompt open. [keys] is
+ * the keypad; [paste] adds a Paste button for the clipboard, and [secret] shows stars.
  */
-class Prompt(
+class Prompt<T>(
     private val app: App, private val title: String, private val detail: String, start: String, private val unit: String,
-    private val check: (String) -> Double?, private val done: (saved: Boolean, value: Double?) -> Unit,
+    private val check: (String) -> T, private val keys: List<String> = NUMBER_KEYS, private val paste: Boolean = false,
+    private val secret: Boolean = false, private val button: String = "Save",
+    private val done: (saved: Boolean, value: T?) -> Unit,
 ) : Screen {
     private var value = start
     private var selected = start.isNotEmpty()
     private var problem = ""
+    private val longest = if (keys === NUMBER_KEYS) 12 else 200
 
     override fun draw(now: Long) {
         val p = app.page
@@ -552,24 +884,41 @@ class Prompt(
         p.rect(x, y, Page.W - 66, 58, Page.DECK)
         p.rect(x, y, Page.W - 66, 1, Page.ORANGE); p.rect(x, y + 57, Page.W - 66, 1, Page.ORANGE)
         p.rect(x, y, 1, 58, Page.ORANGE); p.rect(Page.W - 34, y, 1, 58, Page.ORANGE)
-        if (selected) p.rect(x + 10, y + 10, p.textWidth(value, 38).toInt() + 8, 36, Page.LINE)
-        val width = p.text(value, x + 14f, y + 15f, 38)
+        val shown = (if (secret) "*".repeat(value.length) else value).takeLast(44)
+        if (selected) p.rect(x + 10, y + 10, p.textWidth(shown, 38).toInt() + 8, 36, Page.LINE)
+        val width = p.text(shown, x + 14f, y + 15f, 38)
         if (!selected && (now / 500_000_000L) % 2 == 0L) p.rect(x + 16 + width.toInt(), y + 13, 3, 32, Page.ORANGE)
         if (unit.isNotEmpty()) p.text(unit, Page.W - 47f, y + 19f, 25, Page.MUTED, right = true)
         if (problem.isNotEmpty()) p.text(problem, 33f, 372f, 21, Page.ORANGE)
-        for ((i, key) in KEYS.withIndex()) p.button("key$key", 33 + i * 74, 404, 70, 56, key, size = 30, center = true)
+        if (keys.size <= 12) {
+            for ((i, key) in keys.withIndex()) p.button("key$key", 33 + i * 74, 404, 70, 56, key, size = 30, center = true)
+        } else {
+            for ((i, key) in keys.withIndex()) {
+                p.button("key$key", 33 + i % 12 * 74, 400 + i / 12 * 58, 70, 52, key, size = 30, center = true)
+            }
+        }
         p.button("cancel", 33, 532, 120, 44, "Back")
         p.button("clear", 166, 532, 120, 44, "Clear")
-        p.button("continue", 775, 532, 168, 44, "Save", primary = true)
+        if (paste) p.button("paste", 299, 532, 120, 44, "Paste")
+        p.button("continue", 775, 532, 168, 44, button, primary = true)
     }
 
     override fun action(name: String) {
         when {
             name == "cancel" || name == "escape" -> done(false, null)
             name == "clear" -> { value = ""; selected = false }
+            name == "paste" && paste -> {
+                val text = app.host.clipboard()?.filter { !it.isISOControl() }
+                if (text.isNullOrEmpty()) {
+                    problem = "The clipboard is empty. Copy the value first."
+                } else {
+                    value = ((if (selected) "" else value) + text).take(longest)
+                    selected = false
+                }
+            }
             name == "keyDel" -> { value = if (selected) "" else value.dropLast(1); selected = false }
             name.startsWith("key") -> {
-                value = ((if (selected) "" else value) + name.removePrefix("key")).take(12)
+                value = ((if (selected) "" else value) + name.removePrefix("key")).take(longest)
                 selected = false
             }
             name == "continue" -> try {
@@ -581,15 +930,18 @@ class Prompt(
         }
     }
 
-    private companion object {
-        val KEYS = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ".", "Del")
+    companion object {
+        val NUMBER_KEYS = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ".", "Del")
+        val DIGIT_KEYS = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "Del")
+        val HEX_KEYS = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "a", "b", "c", "d", "e", "f", "Del")
     }
 }
 
 /** Rows to pick from, six a page (`gui.choose`). [picked] gets the row's value, or null for Back. */
 class Choose<T>(
     private val app: App, private val title: String, private val choices: List<Pair<String, T>>,
-    private val section: String, private val detail: String? = null, private val picked: (T?) -> Unit,
+    private val section: String, private val detail: String? = null,
+    private val extra: String? = null, private val onExtra: () -> Unit = {}, private val picked: (T?) -> Unit,
 ) : Screen {
     private var page = 0
 
@@ -602,6 +954,7 @@ class Choose<T>(
             p.button("${page * 6 + row}", 24, 133 + row * 54, 912, 44, choice.first)
         }
         p.button("cancel", 24, 523, 108, 40, "Back")
+        if (extra != null) p.button("extra", 147, 523, 108, 40, extra)
         if (page > 0) p.button("left", 681, 523, 120, 40, "Previous")
         if ((page + 1) * 6 < choices.size) p.button("right", 816, 523, 120, 40, "Next")
     }
@@ -611,6 +964,7 @@ class Choose<T>(
         when {
             index != null && index in choices.indices -> picked(choices[index].second)
             name == "cancel" || name == "escape" -> picked(null)
+            name == "extra" && extra != null -> onExtra()
             name == "left" && page > 0 -> page -= 1
             name == "right" && (page + 1) * 6 < choices.size -> page += 1
         }
@@ -638,7 +992,7 @@ class SavedRides(private val app: App, private val back: () -> Unit) : Screen {
     private fun list(): Screen {
         val entries = Journal.cached(app.exports)
         if (entries.isEmpty()) {
-            return Notice(app, "No saved rides", "Rides you save for later appear here.", "Back", back)
+            return Notice(app, "No saved rides", "Rides you save for later appear here.", "Back", done = back)
         }
         return Choose(app, "Select a saved ride", entries, "SAVED RIDES") { file -> if (file == null) back() else open(file) }
     }
@@ -660,10 +1014,14 @@ class SavedRides(private val app: App, private val back: () -> Unit) : Screen {
             app.attempt("Cannot update ride", { this.also { next = null } }) {
                 when (action) {
                     null -> again()
-                    "resume" -> app.resume(saved!!)
+                    "resume" -> app.resume(saved!!) { this.also { next = null } }
                     "finish" -> {
                         val gpx = Journal.export(saved!!)
-                        app.screen = Notice(app, "Ride exported", gpx.path, "Back") { again() }
+                        if (Strava.wantsUpload(saved.settings.optBoolean("demo", true))) {
+                            Upload(app, gpx) { again() }.start()
+                        } else {
+                            app.screen = Notice(app, "Ride exported", gpx.path, "Back") { again() }
+                        }
                     }
                     "remove" -> app.screen = Choose(app, "Remove this cached ride?", listOf("Remove cached ride" to true),
                         "SAVED RIDES", "${file.name} will be deleted. Any GPX is kept.") { confirm ->

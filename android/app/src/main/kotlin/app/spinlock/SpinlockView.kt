@@ -24,8 +24,8 @@ class SpinlockView(context: Context, private val app: App) : SurfaceView(context
         keepScreenOn = true
     }
 
-    /** Queues a named action ("escape", "background") for the render thread. */
-    fun send(action: String) = events.add(action)
+    /** Queues a named action ("escape", "background", "permissions") or an [Imported] file for the render thread. */
+    fun send(action: Any) = events.add(action)
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -60,6 +60,7 @@ class SpinlockView(context: Context, private val app: App) : SurfaceView(context
         val name = when (event) {
             is FloatArray -> app.page.hit(event[0], event[1]) ?: return
             "background" -> { app.background(); return }
+            is Imported -> { app.imported(event); return }
             else -> event as String
         }
         app.screen.action(name)

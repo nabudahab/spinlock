@@ -301,6 +301,31 @@ pub unsafe extern "C" fn Java_app_spinlock_Engine_tickDemo(
     })
 }
 
+/// `tickLive(session, seconds, mass, cda, watts, cadence, hr)`: advance the ride with readings
+/// from a real trainer and strap. NaN marks a missing reading, which counts as no power.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn Java_app_spinlock_Engine_tickLive(
+    env: *mut JNIEnv,
+    _this: jobject,
+    handle: jlong,
+    seconds: jdouble,
+    mass: jdouble,
+    cda: jdouble,
+    watts: jdouble,
+    cadence: jdouble,
+    hr: jdouble,
+) {
+    guard(env, (), || {
+        let s = session(handle)?;
+        if mass.is_nan() || cda.is_nan() || mass <= 0.0 || cda <= 0.0 {
+            return Err("mass and CdA must be positive".into());
+        }
+        s.ride.tick(&s.route, mass, cda, seconds, (optional(watts), optional(cadence), optional(hr)));
+        Ok(())
+    })
+}
+
 /// `render(session, paused, width, rows, out)`: draw the world without its rider, `rows`
 /// half-block rows tall, into `out` as ARGB pixels (`width * rows * 2` of them). Returns the pixel height.
 #[no_mangle]
@@ -332,7 +357,8 @@ pub unsafe extern "C" fn Java_app_spinlock_Engine_render(
 
 /// `stats(session, out)`: the live numbers for the HUD, NaN where a sensor or target is missing:
 /// elapsed s, distance m, gain m, speed m/s, watts, cadence rpm, heart rate bpm, grade (fraction),
-/// ERG target watts, seconds left in the step, workout length s.
+/// ERG target watts, seconds left in the step, workout length s, the step's index and whether the
+/// step rides a flat road (1 or 0; NaN after the last step or on a free ride).
 #[no_mangle]
 pub unsafe extern "C" fn Java_app_spinlock_Engine_stats(env: *mut JNIEnv, _this: jobject, handle: jlong, out: jdoubleArray) {
     guard(env, (), || {
@@ -351,6 +377,8 @@ pub unsafe extern "C" fn Java_app_spinlock_Engine_stats(env: *mut JNIEnv, _this:
             step.as_ref().and_then(|v| v.watts).map_or(f64::NAN, |w| w as f64),
             step.as_ref().map_or(f64::NAN, |v| v.remaining),
             s.workout.as_ref().map_or(f64::NAN, |w| w.duration()),
+            step.as_ref().and_then(|v| v.index).map_or(f64::NAN, |i| i as f64),
+            step.as_ref().filter(|v| v.index.is_some()).map_or(f64::NAN, |v| v.flat_road as u8 as f64),
         ])
     })
 }

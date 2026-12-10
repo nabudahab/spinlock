@@ -8,34 +8,45 @@ The app shows the desktop GUI's screens (`spinlock/gui.py`) on the same 960 x 60
 scaled to fit the display:
 
 - **Ride setup**: course preview with the rider, `<` `>` to change course, the course profile,
-  Free ride or the built-in intervals, Settings, Saved rides and Start ride.
+  sensors, the workout, Settings, Saved rides and Start ride.
+- **Sensors**: scans for FTMS trainers and heart-rate straps, as the desktop GUI does. Pick Demo
+  sensors or a trainer, then the trainer's own heart rate or a strap. Android asks for the Nearby
+  devices permission first (Location on Android 11 and older).
+- **Workouts**: Free ride, the built-in intervals, or a JOIN `.fit` or `.zwo` file picked from the
+  phone's files. Imported files stay in the list. The loader follows `spinlock/workouts.py`.
 - **Ride**: the landscape with the sprite rider, the header with lap, distance and course profile,
   the power, speed, cadence, heart rate, time, grade and climbing bar, the workout chip, and Pause,
-  Finish, Save for later and a settings cog. The Back button pauses, as Esc does on the desktop.
-  Leaving the app pauses the ride.
+  Finish, Save for later and a settings cog. With a trainer, workout steps set ERG power and free
+  riding sends the road's grade, at most once a second except at step boundaries
+  (`__main__.RideControl`). Pausing pauses the trainer. A lost connection or lost control stops the
+  ride and keeps it for later. The Back button pauses, as Esc does on the desktop. Leaving the app
+  pauses the ride.
 - **Settings**: rider weight, bike weight, FTP and CdA in `config.json`, with the desktop app's
   keys, limits and CdA estimate. Values are typed on a pixel keypad. Weight and CdA apply to a ride
-  in progress.
-- **Saved rides**: resume, finish and export GPX, or remove a saved ride.
+  in progress. A trainer workout without an FTP asks for one first.
+- **Strava**: the desktop's setup with your own Strava API application. Type the Client ID, paste
+  the Client Secret, then Connect: the phone's browser hands the approval back to Spinlock on
+  `127.0.0.1`. Finished trainer rides upload, and Upload a finished ride sends one again. Demo
+  rides never upload.
+- **Saved rides**: resume, finish and export GPX, or remove a saved ride. A trainer ride reconnects
+  the trainer and strap it was ridden with.
 
 Rides record a `.spin` ride journal, byte-compatible with the desktop app's, so Save for later can
 resume after the app closes or crashes. Finish writes the GPX in the desktop layout and removes the
 journal. Both live in `Android/data/app.spinlock/files/exports/`. A journal copied to the desktop's
 `exports/` resumes or exports there too.
 
-Not in the Android app yet:
-
-- **Bluetooth sensors.** Rides use simulated sensors only. Pairing an FTMS trainer and heart-rate
-  strap is desktop-only.
-- **Strava upload.** All Android rides use simulated sensors, and Spinlock never uploads demo rides
-  to Strava, on the desktop either. This arrives with Bluetooth sensors.
-- **FIT and ZWO workouts.** Only Free ride and the built-in intervals.
+Not tested on hardware yet: the Bluetooth code follows the desktop's FTMS logic and its protocol
+parts have JVM tests, but it has not met a real trainer, strap or phone. If the app is closed
+mid-ride without Save for later, Android may end the process before the trainer is told to stop.
 
 ```
 android/
   app/src/main/kotlin/app/spinlock/   MainActivity, SpinlockView (render thread), App (screens), Page (drawing),
-                                      Settings (config.json), Journal (.spin and GPX), Engine (JNI declarations)
-  app/src/test/                       JVM tests for Settings and Journal, against a journal written by Python
+                                      Settings (config.json), Journal (.spin and GPX), Engine (JNI declarations),
+                                      Ftms and Bluetooth (trainer and strap), Sensors (scan screens),
+                                      Workouts (FIT and ZWO), Strava and StravaScreens
+  app/src/test/                       JVM tests for Settings, Journal, FTMS parsing and workout files
   rust/                               the JNI bridge crate (its own workspace; only dependency: jni-sys)
   build-native.sh                     cross-compiles the bridge with the NDK; Gradle runs it before each build
   colab-build.sh                      builds the APK on a Colab CPU

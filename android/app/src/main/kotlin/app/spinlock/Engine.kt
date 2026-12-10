@@ -49,12 +49,16 @@ object Engine {
     /** Advances the ride by [seconds] with the simulated trainer and heart-rate strap. */
     external fun tickDemo(session: Long, seconds: Double, mass: Double, cda: Double)
 
+    /** Advances the ride by [seconds] with real sensor readings; NaN marks a missing one. */
+    external fun tickLive(session: Long, seconds: Double, mass: Double, cda: Double, watts: Double, cadence: Double, hr: Double)
+
     /** Draws the world without its rider as ARGB into [out] (`width * rows * 2` pixels); returns the pixel height. */
     external fun render(session: Long, paused: Boolean, width: Int, rows: Int, out: IntArray): Int
 
     /**
-     * Fills [out] (11 values, NaN where missing) with: elapsed s, distance m, gain m, speed m/s, watts,
-     * cadence rpm, heart rate bpm, grade (fraction), ERG target watts, seconds left in the step, workout length s.
+     * Fills [out] (13 values, NaN where missing) with: elapsed s, distance m, gain m, speed m/s, watts,
+     * cadence rpm, heart rate bpm, grade (fraction), ERG target watts, seconds left in the step, workout length s,
+     * the step's index and whether it rides a flat road (1 or 0).
      */
     external fun stats(session: Long, out: DoubleArray)
 
@@ -63,8 +67,9 @@ object Engine {
 
     external fun close(session: Long)
 
-    const val STATS = 11
+    const val STATS = 13
     const val ELAPSED = 0; const val DISTANCE = 1; const val GAIN = 2; const val SPEED = 3
     const val WATTS = 4; const val CADENCE = 5; const val HR = 6; const val GRADE = 7
     const val TARGET = 8; const val STEP_LEFT = 9; const val WORKOUT_LEN = 10
+    const val STEP_INDEX = 11; const val FLAT_ROAD = 12
 }
