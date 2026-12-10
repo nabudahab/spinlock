@@ -266,6 +266,44 @@ class StravaTests(Folder):
         strava.access_token(dict(snapshot, refresh_token="r2"), refresh=True)
         self.assertFalse(strava.linked(strava.load()))
 
+    def test_another_process_holding_the_file_makes_a_refresh_wait(self):
+        import subprocess
+        self.link(expires_at=time.time() + 60)
+        snapshot = strava.load()
+        child = subprocess.Popen([sys.executable, "-c", (
+            "import sys, time\nfrom spinlock import strava\n"
+            "with strava.locked():\n    strava.save(dict(strava.load(), auto_upload=False))\n"
+            "    print('locked', flush=True)\n    time.sleep(.5)\n")],
+            stdout=subprocess.PIPE, text=True, env=dict(os.environ, PYTHONPATH=os.getcwd()))
+        self.addCleanup(child.wait)
+        self.assertEqual(child.stdout.readline().strip(), "locked")
+        self.serve({"access_token": "a2", "refresh_token": "r2", "expires_at": 4_000_000_000})
+        began = time.monotonic()
+        strava.access_token(snapshot)
+        self.assertGreater(time.monotonic() - began, .3)  # it waited for the other process
+        saved = strava.load()
+        self.assertEqual((saved["access_token"], saved["auto_upload"]), ("a2", False))
+
+    def test_a_stopped_upload_does_not_refresh_and_retry_a_rejected_check(self):
+        import threading
+        self.link()
+        fake = self.serve(401)
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(strava.StravaError):
+            strava._api(strava.load(), strava.UPLOADS + "/7", stop=stop)
+        self.assertEqual(len(fake.requests), 1)
+
+    def test_the_track_name_decides_not_a_metadata_name(self):
+        self.link()
+        fake = self.serve()
+        gpx = self.folder / "mixed.gpx"
+        gpx.write_text('<?xml version="1.0"?><gpx><metadata><name>Virtual ride - edited</name></metadata>'
+                       '<trk><name>Demo - Kerber Hill</name><trkseg/></trk></gpx>')
+        with self.assertRaisesRegex(strava.StravaError, "Demo rides"):
+            strava.upload(gpx)
+        self.assertFalse(fake.requests)
+
     def test_entering_keys_repairs_an_unreadable_file(self):
         strava.path().parent.mkdir(parents=True, exist_ok=True)
         strava.path().write_text("{broken")

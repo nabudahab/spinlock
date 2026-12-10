@@ -94,22 +94,26 @@ def check_secret(text):
 def set_app(client_id, client_secret):
     """Save the rider's API application keys. New keys drop any link made with the old ones."""
     client_id, client_secret = check_client_id(client_id), check_secret(client_secret)
-    try:
-        data = load()
-    except StravaError:
-        data = {}  # entering keys is how the rider repairs an unreadable file
-    if (data.get("client_id"), data.get("client_secret")) != (client_id, client_secret):
-        data = {"auto_upload": data.get("auto_upload", True)}
-    data.update(client_id=client_id, client_secret=client_secret)
-    save(data)
+    with locked():
+        try:
+            data = load()
+        except StravaError:
+            data = {}  # entering keys is how the rider repairs an unreadable file
+        if (data.get("client_id"), data.get("client_secret")) != (client_id, client_secret):
+            data = {"auto_upload": data.get("auto_upload", True)}
+        data.update(client_id=client_id, client_secret=client_secret)
+        save(data)
     return data
 
 
-_saving = threading.Lock()  # an upload thread may refresh tokens while the GUI changes settings
+def locked():
+    """Every change to strava.json reads, changes and writes it under this lock, in any Spinlock process,
+    so a token refresh in an upload never undoes a setting changed meanwhile, or the other way round."""
+    return config.locked(path())
 
 
 def change(**values):
-    with _saving:
+    with locked():
         data = load()
         data.update(values)
         save(data)
@@ -118,7 +122,8 @@ def change(**values):
 
 def forget():
     """Delete the keys and tokens."""
-    path().unlink(missing_ok=True)
+    with locked():
+        path().unlink(missing_ok=True)
 
 
 def wants_upload(demo) -> bool:
@@ -288,9 +293,18 @@ class Login:
             raise StravaError(f"Strava did not grant permission to upload rides. Connect again. {UPLOAD_BOX}")
         athlete = reply.get("athlete") or {}
         name = " ".join(filter(None, (athlete.get("firstname"), athlete.get("lastname"))))
-        data.update(_tokens(reply), athlete=name or "your Strava account", auto_upload=data.get("auto_upload", True))
-        save(data)
-        return data
+        with locked():
+            try:
+                current = load()
+            except StravaError:
+                current = {}
+            if (current.get("client_id"), current.get("client_secret")) != (data["client_id"], data["client_secret"]):
+                raise StravaError("The app keys changed while connecting. Select Connect again.")
+            current.update(_tokens(reply), athlete=name or "your Strava account",
+                           auto_upload=current.get("auto_upload", True))
+            save(current)
+        self.data = current
+        return current
 
 
 def access_token(data, refresh=False):
@@ -307,7 +321,7 @@ def access_token(data, refresh=False):
                 raise StravaError(RELINK, 401) from None
             raise
         data.update(_tokens(reply))
-        with _saving:
+        with locked():
             # Merge into the file as it is now: a disconnect or auto-upload change made meanwhile stands.
             try:
                 current = load()
@@ -319,12 +333,12 @@ def access_token(data, refresh=False):
     return data["access_token"]
 
 
-def _api(data, url, **request):
-    """Call the API, refreshing the token once if Strava rejects it."""
+def _api(data, url, stop=None, **request):
+    """Call the API, refreshing the token once if Strava rejects it, unless *stop* was set meanwhile."""
     try:
         return _call(url, token=access_token(data), **request)
     except StravaError as exc:
-        if exc.status != 401:
+        if exc.status != 401 or (stop is not None and stop.is_set()):
             raise
     try:
         return _call(url, token=access_token(data, refresh=True), **request)
@@ -345,21 +359,31 @@ def disconnect():
                   basic=(data["client_id"], data["client_secret"]))
         except StravaError:
             pass  # the tokens go anyway; strava.com/settings/apps can revoke them later
-    for key in ("access_token", "refresh_token", "expires_at", "athlete"):
-        data.pop(key, None)
-    save(data)
+    with locked():
+        try:
+            data = load()
+        except StravaError:
+            data = {}
+        for key in ("access_token", "refresh_token", "expires_at", "athlete"):
+            data.pop(key, None)
+        save(data)
     return data
 
 
 def ride_name(gpx: Path):
     """The track name in a Spinlock GPX file, or None."""
+    path = []
     try:
-        for _, element in ET.iterparse(gpx, events=("end",)):
+        for event, element in ET.iterparse(gpx, events=("start", "end")):
             tag = element.tag.rpartition("}")[2]
-            if tag == "name" and element.text is not None:
-                return element.text  # Spinlock writes no metadata name, so the first is the track's
-            if tag == "trkpt":
-                return None
+            if event == "start":
+                path.append(tag)
+                if tag == "trkpt":
+                    return None
+            else:
+                if path == ["gpx", "trk", "name"]:
+                    return element.text or ""  # the track's own name, never a metadata or waypoint name
+                path.pop()
     except ET.ParseError:
         return None
     return None
@@ -415,14 +439,18 @@ def upload(gpx, patience=120, stop=None) -> str:
         # Strava asks for at most one status check a second.
         if time.monotonic() > deadline or stop.wait(2):
             raise StravaError("Strava is still processing the ride. It should appear in your feed shortly.")
-        status = _api(data, f"{UPLOADS}/{status.get('id_str') or status['id']}", timeout=POLL_TIMEOUT)
+        status = _api(data, f"{UPLOADS}/{status.get('id_str') or status['id']}", stop=stop, timeout=POLL_TIMEOUT)
 
 
 def link_terminal():
     """Set up Strava from the terminal: app keys, then approval in a browser or by pasting."""
     from getpass import getpass
 
-    data = load()
+    try:
+        data = load()
+    except StravaError as exc:
+        print(f"{exc} Entering the keys again replaces it.")
+        data = {}
     print(f"""Spinlock uploads rides through your own Strava API application.
   1. Open {APP_PAGE} and create an application (a Strava subscription is needed).
      Any name works. Category: Training. Website: http://localhost

@@ -118,6 +118,52 @@ class JournalTests(unittest.TestCase):
         self.assertIn("renamed", err)
         self.assertEqual(self.output.read_bytes(), original)
 
+    def test_a_same_name_journal_never_replaces_another_rides_gpx(self):
+        other = self.output.parent / "other"
+        other.mkdir()
+        theirs = other / "ride.gpx"
+        self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
+        self.assertEqual(quiet([*RIDE, "--route", "sugar-crash", "--duration", "3", "--output", str(theirs)])[0], 0)
+        theirs.with_suffix(".spin").write_bytes(self.spin.read_bytes())  # the first ride's journal, same name
+        original = theirs.read_bytes()
+        code, err = quiet(["--resume", str(theirs.with_suffix(".spin")), "--fast", "--duration", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("belongs to another ride", err)
+        with self.assertRaisesRegex(ValueError, "belongs to another ride"):
+            journal.export_saved(theirs.with_suffix(".spin"))
+        self.assertEqual(theirs.read_bytes(), original)
+
+    def test_a_resume_rides_with_the_journal_it_locked(self):
+        from spinlock.__main__ import restore, resumable, run
+        self.assertEqual(quiet([*RIDE, "--mass", "83", "--duration", "3", "--output", str(self.output)])[0], 0)
+        args = options().parse_args(["--resume", str(self.spin), "--fast", "--duration", "2"])
+        restore(args, resumable(args.resume))
+        with journal.JournalWriter(self.spin) as writer:  # another window edits the weight meanwhile
+            writer.update(mass=101)
+        with redirect_stdout(io.StringIO()):
+            asyncio.run(run(args))
+        self.assertEqual(args.mass, 101)
+
+    def test_old_rides_are_skipped_exported_and_stop_before_their_clock_runs_out(self):
+        from spinlock.__main__ import resumable
+        from datetime import timedelta, timezone
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            self.assertEqual(quiet([*RIDE, "--duration", "3"])[0], 0)
+            young = journal.cached_rides()[0][1]
+            os.utime(young, (1, 1))
+            saved = journal.read(young)
+            start = datetime.now(timezone.utc) - timedelta(days=45)
+            old = Path("exports/old.spin")
+            with journal.JournalWriter(old, dict(saved.settings, start=start.isoformat(), gpx="old.gpx")) as writer:
+                writer.append(start + timedelta(seconds=1), saved.ride(), False)
+                with self.assertRaisesRegex(ValueError, "too many days"):
+                    writer.append(start + timedelta(days=50), saved.ride(), False)
+            self.assertEqual(resumable().path, young)  # the newest, but expired, ride is passed over
+            with self.assertRaisesRegex(ValueError, "too long ago"):
+                resumable(old)
+            self.assertFalse(old.exists())
+            self.assertTrue(old.with_suffix(".gpx").exists())  # exported, wherever it lived
+
     def test_finishing_syncs_the_folder_before_the_journal_goes(self):
         self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(self.output)])[0], 0)
         self.output.unlink()  # rebuilt by the export
@@ -232,6 +278,37 @@ class JournalTests(unittest.TestCase):
             upload.assert_awaited_once_with(a.with_suffix(".gpx"))  # finishing here uploads like F does
             self.assertEqual(list(Path("exports").glob("*.spin")), [])
             self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
+    def test_escape_during_an_export_still_uploads(self):
+        import time
+        from unittest.mock import AsyncMock
+        from spinlock.gui import Window, pg
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            ride = Path("exports/a.spin")
+            self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(ride.with_suffix(".gpx"))])[0], 0)
+            window = Window(options().parse_args(["--gui"]))
+            self.addCleanup(window.close)
+            selections = iter([ride, "finish", "cancel"])
+            export = journal.export_saved
+
+            def slow(path):
+                time.sleep(.4)
+                return export(path)
+
+            async def select(*args):
+                choice = next(selections)
+                if choice == "finish":
+                    pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_ESCAPE, mod=0))
+                return choice
+
+            upload = AsyncMock()
+            with patch.object(window, "choose", select), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True), \
+                 patch.object(journal, "export_saved", slow):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            upload.assert_awaited_once_with(ride.with_suffix(".gpx"))
 
     @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
     def test_garage_resume_button(self):

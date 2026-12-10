@@ -3,6 +3,7 @@
 The file lives in the platform's per-user config folder (see ``directory``). Command-line options
 override it for one ride. Secrets such as Strava tokens are kept in their own file beside it.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -42,6 +43,38 @@ def write(file: Path, text: str):
     except BaseException:
         Path(staged).unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def locked(file: Path):
+    """Hold an exclusive lock on *file* across processes, for a read-modify-write of it.
+
+    The lock lives in a ``.lock`` file beside it that is never deleted, so every process locks the same
+    inode. Each acquisition opens its own handle, so threads of one process exclude each other too.
+    """
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with open(file.with_name(file.name + ".lock"), "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue  # LK_LOCK gives up after ten seconds; keep waiting
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def path() -> Path:
@@ -155,7 +188,8 @@ def update(**changes) -> Settings:
 
 def apply(args, settings: Settings | None = None):
     """Fill the ride options the command line left unset from the settings file."""
-    unset = {name for name in ("ftp", "mass", "cda") if getattr(args, name, None) is None}
+    filled = getattr(args, "from_settings", set())  # an optional FTP may stay None once applied
+    unset = {name for name in ("ftp", "mass", "cda") if getattr(args, name, None) is None and name not in filled}
     if not unset:
         return args  # nothing to fill, so a broken file cannot stop a fully specified ride
     settings = settings or load()
@@ -163,6 +197,6 @@ def apply(args, settings: Settings | None = None):
     for name in unset:
         setattr(args, name, values[name])
     # Remember what came from the file: a Settings edit may refresh those, never a command-line value.
-    args.from_settings = getattr(args, "from_settings", set()) | unset
+    args.from_settings = filled | unset
     return args
 

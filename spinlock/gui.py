@@ -426,7 +426,7 @@ class Window:
 
     async def during(self, operation):
         """Keep SDL responsive while BlueZ scans, connects or waits for an acknowledgement."""
-        task = asyncio.create_task(operation)
+        task = asyncio.ensure_future(operation)  # a coroutine, or a shielded future
         try:
             while not task.done():
                 await asyncio.wait((task,), timeout=.08)
@@ -634,8 +634,11 @@ class Window:
         self.button("done", (775, 532, 168, 44), "Done", primary=True)
         self.present()
 
-    async def settings(self, riding=False):
-        """Edit the settings file. Changes apply to the current ride options at once."""
+    async def settings(self, riding=False, changed_ride=None):
+        """Edit the settings file. Changes apply to the current ride options at once.
+
+        *changed_ride* is called after each saved edit during a ride, to record it in the ride journal.
+        """
         args = self.args
         problem = ""
         try:
@@ -675,15 +678,23 @@ class Window:
                 problem = f"Could not save settings: {exc}"
                 continue
             # Change only what this edit determines, so a --mass or --cda given for this ride stands.
+            # What an edit sets now follows the settings file, so later edits keep it current.
+            source = getattr(args, "from_settings", set())
             if action == "ftp":
                 if settings.ftp or not riding:  # a ride keeps some FTP for its zone colours
                     args.ftp = settings.ftp
+                    source = source | {"ftp"}
             elif action in ("rider_kg", "bike_kg"):
                 args.mass = settings.mass
-                if action == "rider_kg" and settings.cda is None and "cda" in getattr(args, "from_settings", ()):
+                source = source | {"mass"}
+                if action == "rider_kg" and settings.cda is None and "cda" in source:
                     args.cda = settings.drag_area
             else:
-                args.cda = settings.drag_area
+                args.cda = settings.drag_area  # a value, or the estimate when cleared to auto
+                source = source | {"cda"}
+            args.from_settings = source
+            if changed_ride:
+                changed_ride()  # into the ride journal now, not when the screen closes
 
     async def saved_rides(self):
         """Manage recovery files without pairing sensors or starting a ride."""
@@ -714,9 +725,12 @@ class Window:
                     return saved
                 if action == "finish":
                     self.notice("Finishing ride", "Writing GPX…", button=None)
-                    target = await self.during(asyncio.to_thread(journal.export_saved, path))
-                    if target is None:
+                    # Once started, an export runs to the end so its upload is never skipped; Esc waits.
+                    export = asyncio.ensure_future(asyncio.to_thread(journal.export_saved, path))
+                    await self.during(asyncio.shield(export))
+                    if self.closed:
                         return None
+                    target = await export
                     if strava.wants_upload(saved.settings.get("demo", True)):
                         await self.upload(target)
                     else:

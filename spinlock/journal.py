@@ -8,13 +8,14 @@ sample takes 24 bytes against roughly 200 in GPX.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
 from pathlib import Path
+import re
 import struct
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 from xml.etree import ElementTree as ET
 import zlib
 
@@ -81,6 +82,24 @@ class Journal:
         if not saved:
             return None
         return Workout(saved["name"], tuple(Step(*step) for step in saved["steps"]))
+
+    @property
+    def expired(self) -> bool:
+        """Too old to carry on: new samples would overflow the 32-bit wall-clock offsets."""
+        return (datetime.now(timezone.utc) - self.start).total_seconds() > MAX_WALL
+
+    def owns_gpx(self) -> bool:
+        """Whether replacing this journal's GPX is safe: it is missing, damaged, or this very ride.
+
+        A journal copied beside another ride's GPX of the same name must never overwrite it.
+        """
+        try:
+            with self.gpx.open("rb") as file:
+                head = file.read(2048).decode("utf-8", "replace")
+        except FileNotFoundError:
+            return True
+        found = re.search(r"<metadata><time>([^<]*)</time>", head)
+        return not found or found.group(1) == utc_stamp(self.start)
 
     @property
     def finished(self) -> bool:
@@ -230,6 +249,8 @@ def export_saved(path, *, completed_only=False):
         target = saved.gpx
         if target == path or target.with_suffix(SUFFIX) != path:
             raise ValueError("The journal and its export must share a filename stem.")
+        if not saved.owns_gpx():
+            raise ValueError(f"{target.name} belongs to another ride. Spinlock will not replace it.")
         if not _export_is_complete(target, saved):
             route = make_route(saved.settings["route"], saved.settings["seed"])
             with TemporaryDirectory(dir=path.parent) as tmp:
@@ -329,20 +350,28 @@ class JournalWriter:
         old = self.path.read_bytes()
         size = HEADER_SIZE.unpack_from(old, len(MAGIC))[0]
         header = zlib.compress(json.dumps(self.settings, separators=(",", ":")).encode(), 9)
-        staged = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         try:
-            with staged.open("xb") as out:
-                out.write(MAGIC + HEADER_SIZE.pack(len(header)) + header + old[len(MAGIC) + HEADER_SIZE.size + size:])
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(staged, self.path)  # Windows cannot replace an open file, hence the close above
+            fd, staged = mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(MAGIC + HEADER_SIZE.pack(len(header)) + header
+                              + old[len(MAGIC) + HEADER_SIZE.size + size:])
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(staged, self.path)  # Windows cannot replace an open file, hence the close above
+            except BaseException:
+                Path(staged).unlink(missing_ok=True)  # only the file this update created
+                raise
             sync_dir(self.path.parent)
         finally:
-            staged.unlink(missing_ok=True)
             self.file = self.path.open("ab")
 
     def append(self, when: datetime, ride: Ride, segment: bool):
         wall = max(0, (when - self.start) / timedelta(milliseconds=1))
+        if wall >= 0xFFFFFFFF:
+            # Saturated offsets would give every later sample one timestamp. Stop; the journal stays.
+            raise ValueError(f"{self.path.name} has run for too many days to record more. "
+                             "Finish it from Saved rides to export its GPX.")
         distance = ride.distance * 1000
         if not (math.isfinite(distance) and math.isfinite(ride.gain)):
             return

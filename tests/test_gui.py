@@ -128,15 +128,28 @@ class GuiTests(unittest.TestCase):
             setup(window, route, *args)
             key(pg.K_RIGHT if "Rolling" not in route.name else pg.K_RETURN)  # a rolling course, no --seed
 
+        def edit(field, text=None):
+            window = edit.window
+            window.focus = field
+            key(pg.K_RETURN)
+            if text:
+                pg.event.post(pg.event.Event(pg.TEXTINPUT, text=text))
+            key(pg.K_RETURN)  # an empty CdA means auto
+
         def show_settings(window, settings, riding, problem=""):
             settings_page(window, settings, riding, problem)
             visits.append(settings.bike_kg)
+            edit.window = window
             if len(visits) == 1:
                 time.sleep(.6)  # time in the menu must not count as riding time
-                window.focus = "bike_kg"
-                key(pg.K_RETURN)
-                pg.event.post(pg.event.Event(pg.TEXTINPUT, text="12"))
-                key(pg.K_RETURN)
+                edit("bike_kg", "12")
+            elif len(visits) == 2:
+                # Each edit reaches the journal at once, before the screen closes.
+                self.assertEqual(journal.read(output.with_suffix(".spin")).settings["mass"], 87)
+                self.assertEqual(args.cda, .5)  # --cda survived the weight edit
+                edit("cda")  # choose auto: the ride's CdA now follows the rider weight
+            elif len(visits) == 3:
+                edit("rider_kg", "100")
             else:
                 window.focus = "done"
                 key(pg.K_RETURN)
@@ -156,9 +169,10 @@ class GuiTests(unittest.TestCase):
             with patch.object(Window, "setup", show_setup), patch.object(Window, "settings_page", show_settings), \
                  patch.object(Window, "draw", ride_frame), redirect_stdout(io.StringIO()):
                 self.assertEqual(asyncio.run(asyncio.wait_for(launch(args), 20)), 0)
-            self.assertEqual((args.mass, args.cda), (87, 0.5))  # rider 75 + bike 12; --cda stands
+            self.assertEqual(args.mass, 112)  # rider 100 + bike 12
+            self.assertAlmostEqual(args.cda, config.estimate_cda(100))
             saved = journal.read(output.with_suffix(".spin"))
-            self.assertEqual((saved.settings["mass"], saved.settings["cda"]), (87, 0.5))
+            self.assertEqual((saved.settings["mass"], saved.settings["cda"]), (112, args.cda))
             # The course recorded is the course previewed and ridden.
             self.assertIn(f"(seed {saved.settings['seed']})", ET.parse(output).find(".//{*}trk/{*}name").text)
             last = saved.samples[-1]

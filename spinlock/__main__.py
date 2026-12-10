@@ -53,7 +53,8 @@ def resumable(path="latest"):
         for _, candidate in journal.cached_rides():
             try:
                 saved = journal.read(candidate)
-                if not saved.finished and not journal.busy(candidate):  # skip a ride another window is riding
+                # Skip a ride another window is riding, or one too old to continue.
+                if not saved.finished and not saved.expired and not journal.busy(candidate):
                     return saved
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -62,6 +63,9 @@ def resumable(path="latest"):
     if saved.finished:
         journal.export_saved(saved.path, completed_only=True)
         raise ValueError(f"The workout in {path} is already complete.")
+    if saved.expired:
+        target = journal.export_saved(saved.path)  # the only way left to keep it, wherever it lives
+        raise ValueError(f"{path} started too long ago to continue. Its GPX is finished in {target}.")
     return saved
 
 
@@ -70,7 +74,7 @@ def restore(args, saved):
     settings = saved.settings
     if args.trainer and settings["demo"]:
         raise ValueError("That ride used demo sensors. Resume it without --trainer.")
-    if (datetime.now(timezone.utc) - saved.start).total_seconds() > journal.MAX_WALL:
+    if saved.expired:
         raise ValueError(f"{saved.path.name} started too long ago to continue. "
                          "Finish it from Saved rides in the GUI to export its GPX.")
     for name in ("route", "seed", "ftp", "mass", "demo"):
@@ -265,10 +269,10 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
                 previous_tick = get_time()
             if settings:
                 # Settings open over a paused ride; weight and CdA changes reach the next tick.
-                before = args.mass, args.cda, args.ftp
-                await screen.settings(riding=True)
-                if journal_log and (args.mass, args.cda, args.ftp) != before:
-                    journal_log.update(mass=args.mass, cda=args.cda, ftp=args.ftp)  # a resume keeps the edit
+                def changed_ride():  # each edit reaches the journal at once, so a resume keeps it
+                    if journal_log:
+                        journal_log.update(mass=args.mass, cda=args.cda, ftp=args.ftp)
+                await screen.settings(riding=True, changed_ride=changed_ride)
             if paused:
                 draw("PAUSED", control.last[1] if control.last and control.last[0] == "ERG" else None)
                 await asyncio.sleep(0.12)
@@ -371,6 +375,11 @@ async def run(args, screen=None, route=None):
                 path = saved.gpx
                 if path == journal_path or path.with_suffix(journal.SUFFIX) != journal_path:
                     raise ValueError(f"{journal_path.name} was renamed. Resume a journal under its own name.")
+                if not saved.owns_gpx():
+                    raise ValueError(f"{path.name} belongs to another ride. Spinlock will not replace it.")
+                # Ride with the snapshot replayed below, which a Settings edit may have changed since selection.
+                args.ftp, args.mass = saved.settings["ftp"], saved.settings["mass"]
+                args.cda = saved.settings.get("cda", config.FALLBACK_CDA)
             name = route.name + (f" / {workout.name}" if workout else "")
             origin = None
             with ExitStack() as files:

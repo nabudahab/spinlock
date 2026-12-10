@@ -97,6 +97,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((args.ftp, args.mass, args.cda), (250, 80, 0.4))
         with self.assertRaises(ValueError):
             config.apply(options().parse_args([]))
+        # The GUI's fallback to defaults counts as applied: the ride does not read the file again.
+        args = config.apply(options().parse_args([]), config.Settings())
+        self.assertIsNone(config.apply(args).ftp)
         config.path().unlink()
         args = config.apply(options().parse_args(["--cda", "0.5"]))
         self.assertEqual(args.from_settings, {"ftp", "mass"})
