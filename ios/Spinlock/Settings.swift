@@ -106,7 +106,7 @@ struct Settings: Equatable {
         if value.isNaN { return "NaN" }
         if value.isInfinite { return value < 0 ? "-Infinity" : "Infinity" }
         // The exact decimal digits of the double, then BigDecimal's HALF_UP rounding to six of them.
-        let text = fmt("%.40e", abs(value))
+        let text = fmt("%.40e", abs(value)).lowercased()
         let parts = text.split(separator: "e")
         guard parts.count == 2 else { return text }
         let digits = Array(parts[0].replacingOccurrences(of: ".", with: "").utf8).map { Int($0) - 48 }

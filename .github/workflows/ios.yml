@@ -2,6 +2,10 @@ name: iOS
 
 # Builds the iPhone app (ios/) on a macOS runner: the Rust engine for device and simulator, the
 # Xcode project from ios/project.yml, then the unit tests and screen captures in the simulator.
+# Optional, each only when its repository secrets are set:
+# - APPETIZE_API_TOKEN: upload the simulator build to Appetize.io, to run it in a web browser.
+# - ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 (App Store Connect API key, App Manager role) and
+#   APPLE_TEAM_ID: sign in the cloud and upload a build to TestFlight.
 on:
   push:
     branches: [ios]
@@ -13,6 +17,9 @@ on:
 jobs:
   build:
     runs-on: macos-15
+    env:
+      APPETIZE_API_TOKEN: ${{ secrets.APPETIZE_API_TOKEN }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -70,3 +77,44 @@ jobs:
             build/Spinlock-simulator.zip
             build/test.log
             build/device.log
+      - name: Upload to Appetize
+        if: env.APPETIZE_API_TOKEN != '' && github.event_name != 'pull_request'
+        run: |
+          # Keep one Appetize app: update it when its public key is known (repository variable APPETIZE_APP), else create it.
+          url=https://api.appetize.io/v1/apps
+          if [ -n "${{ vars.APPETIZE_APP }}" ]; then url="$url/${{ vars.APPETIZE_APP }}"; fi
+          curl -fsS -X POST "$url" -H "X-API-KEY: $APPETIZE_API_TOKEN" \
+            -F "file=@build/Spinlock-simulator.zip" -F "platform=ios" -F "note=${GITHUB_SHA::7}" > build/appetize.json
+          python3 -c 'import json; d = json.load(open("build/appetize.json")); print("Run it in a browser:", d.get("appURL") or d)' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload to TestFlight
+        if: env.ASC_KEY_ID != '' && github.event_name != 'pull_request'
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s' "$ASC_KEY_P8" > "$key"
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          xcodebuild archive -project ios/Spinlock.xcodeproj -scheme Spinlock -configuration Release \
+            -destination "generic/platform=iOS" -archivePath build/Spinlock.xcarchive -derivedDataPath build/dd \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            "${auth[@]}" 2>&1 | tee build/archive.log | grep -E "error:|\*\* ARCHIVE" || true
+          grep -q "\*\* ARCHIVE SUCCEEDED \*\*" build/archive.log
+          cat > build/export.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath build/Spinlock.xcarchive -exportOptionsPlist build/export.plist \
+            -exportPath build/export "${auth[@]}" 2>&1 | tee build/export.log | grep -E "error:|Upload|\*\* EXPORT" || true
+          grep -q "\*\* EXPORT SUCCEEDED \*\*" build/export.log
+          echo "Build ${{ github.run_number }} uploaded to TestFlight; it shows in the TestFlight app after Apple finishes processing." >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$key"
