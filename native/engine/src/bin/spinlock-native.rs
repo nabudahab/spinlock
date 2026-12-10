@@ -235,7 +235,7 @@ fn demo(args: &[String]) {
         if !paused {
             let grade = route.at(ride.distance).grade;
             let telemetry = sensors.read(ride.elapsed, dt, target.map(|t| t as f64), grade);
-            ride.tick(&route, 75.0, dt, telemetry);
+            ride.tick(&route, 75.0, spinlock_engine::terrain::DEFAULT_CDA, dt, telemetry);
             if ride.elapsed >= seconds || workout.as_ref().is_some_and(|w| ride.elapsed >= w.duration()) {
                 break;
             }

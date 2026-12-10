@@ -47,6 +47,12 @@ android {
     }
 }
 
+dependencies {
+    // Unit tests only; the app itself has no library dependencies.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")  // a real org.json; android.jar only has stubs
+}
+
 kotlin {
     compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
 }

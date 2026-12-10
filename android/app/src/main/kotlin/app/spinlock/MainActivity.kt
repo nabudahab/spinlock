@@ -3,19 +3,23 @@ package app.spinlock
 import android.app.Activity
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import java.io.File
 
-/** A demo interval workout on Kerber Hill. Tap to pause or resume. */
+/** Spinlock: ride setup, demo rides, settings and saved rides on one full-screen view. */
 class MainActivity : Activity() {
-    private var session = 0L
+    private lateinit var app: App
+    private lateinit var view: SpinlockView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        session = Engine.open(copyCourseData().path, "kerber", 0, FTP_WATTS)
-        setContentView(RideView(this, session))
+        val exports = File(getExternalFilesDir(null) ?: filesDir, "exports").apply { mkdirs() }
+        app = App(this, copyCourseData(), exports, File(filesDir, Settings.FILE))
+        view = SpinlockView(this, app)
+        setContentView(view)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -23,10 +27,24 @@ class MainActivity : Activity() {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onPause() {
+        view.send("background")  // a ride pauses when the app leaves the screen
+        super.onPause()
+    }
+
+    /** Back is a screen action, as Esc is on the desktop: it pauses a ride and leaves other screens. */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            view.send("escape")
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onDestroy() {
-        // The render thread has stopped by now: the surface is destroyed before onDestroy.
-        Engine.close(session)
-        session = 0
+        // The render thread has usually stopped with the surface; make sure before closing the ride.
+        view.stop()
+        app.close()
         super.onDestroy()
     }
 
@@ -53,9 +71,5 @@ class MainActivity : Activity() {
             window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
                 View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
         }
-    }
-
-    private companion object {
-        const val FTP_WATTS = 200.0  // the desktop app's default; targets are percentages of this
     }
 }

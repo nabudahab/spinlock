@@ -194,15 +194,19 @@ pub fn rolling(seed: i64) -> Result<Route, String> {
     Route::new(&format!("Rolling countryside (seed {seed})"), points)
 }
 
-/// Integrate forward speed / distance; mass is rider + bike, grade a fraction (`terrain.advance`).
-pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64) -> (f64, f64) {
+/// The drag area (m²) rides use when no CdA is set (`config.FALLBACK_CDA`).
+pub const DEFAULT_CDA: f64 = 0.32;
+
+/// Integrate forward speed / distance; mass is rider + bike, grade a fraction, CdA in m²
+/// (`terrain.advance`).
+pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64, cda: f64) -> (f64, f64) {
     let mut speed = fmax(0.0, speed_mps);
     if dt <= 0.0 {
         return (speed, 0.0);
     }
     let angle = grade.atan();
     let resistance = mass_kg * 9.80665 * (angle.sin() + 0.004 * angle.cos());
-    let drag = 0.5 * 1.225 * 0.32;
+    let drag = 0.5 * 1.225 * cda;
     let power = fmax(0.0, power_w) * 0.97;
     let steps = (dt / 0.1).ceil();
     let step = dt / steps;

@@ -42,3 +42,11 @@ pub fn render_world(route: &Route, ride: &Ride, workout: Option<&Workout>, pause
     let step = workout.map(|w| w.at(ride.elapsed));
     render_world_hd(&mut c, 1, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp))
 }
+
+/// The world without its rider, for a graphical display that draws its own rider and HUD on top
+/// (`_render_world_hd(..., landscape_only=True)`). `height` is in half-block rows.
+pub fn render_landscape(route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, width: i64, height: i64, ftp: Option<f64>) -> PixelBuffer {
+    let mut c = Canvas::new(width, 0);
+    let step = workout.map(|w| w.at(ride.elapsed));
+    screen::render_scene(&mut c, 0, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp), true)
+}
