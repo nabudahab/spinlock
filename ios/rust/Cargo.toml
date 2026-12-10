@@ -1,0 +1,22 @@
+[package]
+name = "spinlock-ios"
+version = "0.1.0"
+edition = "2021"
+description = "C bridge between the iOS app and the Spinlock engine"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+spinlock-engine = { path = "../../native/engine" }
+
+# Its own workspace, so desktop builds of native/ never see iOS-only crates.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"  # entry points catch panics and report them as errors

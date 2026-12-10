@@ -1,0 +1,72 @@
+name: iOS
+
+# Builds the iPhone app (ios/) on a macOS runner: the Rust engine for device and simulator, the
+# Xcode project from ios/project.yml, then the unit tests and screen captures in the simulator.
+on:
+  push:
+    branches: [ios]
+    paths: ["ios/**", "native/engine/**", "spinlock/data/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build the Rust engine
+        working-directory: ios/rust
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-ios-sim
+          cargo build --release --locked --target aarch64-apple-ios
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: xcodegen
+      - name: Pick a simulator
+        id: sim
+        run: |
+          id=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = [d for r, ds in json.load(sys.stdin)["devices"].items() if "iOS" in r for d in ds]
+          phones = [d for d in devices if d["name"].startswith("iPhone")]
+          print(phones[-1]["udid"])')
+          echo "udid=$id" >> "$GITHUB_OUTPUT"
+      - name: Test in the simulator (and capture the screens)
+        env:
+          TEST_RUNNER_SPINLOCK_SHOTS: ${{ github.workspace }}/build/shots
+        run: |
+          set -o pipefail
+          mkdir -p build/shots
+          xcodebuild test -project ios/Spinlock.xcodeproj -scheme Spinlock \
+            -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/test.log | grep -E "error:|warning:|Test Case|Executed|\*\* TEST" || true
+          grep -q "\*\* TEST SUCCEEDED \*\*" build/test.log
+      - name: Build for a real iPhone (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build -project ios/Spinlock.xcodeproj -scheme Spinlock -sdk iphoneos -configuration Release \
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/device.log | grep -E "error:|warning:|\*\* BUILD" || true
+          grep -q "\*\* BUILD SUCCEEDED \*\*" build/device.log
+      - name: Package the simulator app
+        if: always()
+        run: |
+          app=$(ls -d build/dd/Build/Products/Debug-iphonesimulator/Spinlock.app 2>/dev/null || true)
+          if [ -n "$app" ]; then (cd "$(dirname "$app")" && zip -qr "$GITHUB_WORKSPACE/build/Spinlock-simulator.zip" Spinlock.app); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-build
+          path: |
+            build/shots
+            build/Spinlock-simulator.zip
+            build/test.log
+            build/device.log

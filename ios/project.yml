@@ -1,0 +1,64 @@
+# XcodeGen spec: `xcodegen` in ios/ writes Spinlock.xcodeproj (not committed).
+# Build the Rust engine first (see .github/workflows/ios.yml): ios/rust/target/<triple>/release/libspinlock_ios.a.
+name: Spinlock
+options:
+  bundleIdPrefix: app.spinlock
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Spinlock:
+    type: application
+    platform: iOS
+    sources:
+      - path: Spinlock
+      - path: ../spinlock/data   # the same course tables as the desktop app, as a "data" folder
+        type: folder
+        buildPhase: resources
+    info:
+      path: Spinlock/Info.plist
+      properties:
+        CFBundleDisplayName: Spinlock
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSBluetoothAlwaysUsageDescription: Spinlock connects to your smart trainer and heart-rate strap.
+        UIFileSharingEnabled: true          # ride GPX files show in the Files app
+        LSSupportsOpeningDocumentsInPlace: false
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SPINLOCK_BUNDLE_ID)
+        SPINLOCK_BUNDLE_ID: app.spinlock.ride
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: Spinlock/Spinlock-Bridging-Header.h
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": $(SRCROOT)/rust/target/aarch64-apple-ios/release
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": $(SRCROOT)/rust/target/aarch64-apple-ios-sim/release
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        OTHER_LDFLAGS: -lspinlock_ios
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+  SpinlockTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: SpinlockTests
+    dependencies:
+      - target: Spinlock
+schemes:
+  Spinlock:
+    build:
+      targets:
+        Spinlock: all
+    test:
+      targets:
+        - SpinlockTests
