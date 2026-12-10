@@ -45,6 +45,9 @@ class Pauses(list):
         self.append(seconds)
         return self.stop
 
+    def is_set(self):
+        return self.stop
+
 
 class FakeStrava:
     """Stands in for urlopen: records each request and answers with the next reply.
@@ -89,7 +92,7 @@ class Folder(unittest.TestCase):
 
     def link(self, **values):
         data = {"client_id": "12345", "client_secret": SECRET, "access_token": "a0", "refresh_token": "r0",
-                "expires_at": time.time() + 3600, "athlete": "Ada L", "auto_upload": True, **values}
+                "expires_at": time.time() + 3600, "athlete": "Ada L", "login": "ada", "auto_upload": True, **values}
         strava.save(data)
         return data
 
@@ -315,21 +318,65 @@ class StravaTests(Folder):
 
             def is_set(self):
                 self.checks += 1
-                return self.checks > 1  # Esc arrives while the refresh is in flight
+                return self.checks > 2  # Esc arrives while the refresh after the rejected check is in flight
 
         with self.assertRaisesRegex(strava.StravaError, "Stopped"):
             strava._api(strava.load(), strava.UPLOADS + "/7", stop=StopDuringRefresh())
         self.assertEqual(len(fake.requests), 2)  # the check and the refresh, no retry
 
     def test_a_stopped_upload_does_not_refresh_and_retry_a_rejected_check(self):
-        import threading
         self.link()
         fake = self.serve(401)
-        stop = threading.Event()
-        stop.set()
+
+        class StopDuringCheck:
+            checks = 0
+
+            def is_set(self):
+                self.checks += 1
+                return self.checks > 1  # Esc arrives while the check is in flight
+
         with self.assertRaises(strava.StravaError):
+            strava._api(strava.load(), strava.UPLOADS + "/7", stop=StopDuringCheck())
+        self.assertEqual(len(fake.requests), 1)  # no refresh after it
+
+    def test_stopping_during_a_routine_refresh_skips_the_check(self):
+        import threading
+        self.link(expires_at=time.time() + 60)  # the next call refreshes first
+        stop = threading.Event()
+        replies = iter([{"access_token": "a2", "refresh_token": "r2", "expires_at": 4_000_000_000}])
+
+        def refresh_then_escape(request, timeout=None):
+            stop.set()  # Esc while the refresh is in flight
+            return FakeStrava(next(replies))(request, timeout)
+
+        with patch("urllib.request.urlopen", refresh_then_escape), \
+                self.assertRaisesRegex(strava.StravaError, "Stopped"):
             strava._api(strava.load(), strava.UPLOADS + "/7", stop=stop)
-        self.assertEqual(len(fake.requests), 1)
+
+    def test_a_refresh_never_adopts_another_athletes_login(self):
+        self.link(expires_at=time.time() + 60)
+        snapshot = strava.load()  # rider A's upload
+        strava.save(dict(snapshot, access_token="b1", refresh_token="b2", athlete="Bea", login="bea"))
+        self.serve(400)  # Strava rejects A's old refresh token
+        with self.assertRaisesRegex(strava.StravaError, "Connect again"):
+            strava.access_token(snapshot)
+        self.assertEqual(strava.load()["login"], "bea")
+
+    def test_disconnect_wins_over_a_refresh_in_flight(self):
+        self.link()
+        snapshot = strava.load()  # an upload's copy
+
+        def network(request, timeout=None):
+            if request.full_url == strava.REVOKE:
+                strava.access_token(dict(snapshot), refresh=True)  # the upload's refresh lands mid-revoke
+                return io.BytesIO(b"{}")
+            return io.BytesIO(json.dumps({"access_token": "a2", "refresh_token": "r2",
+                                          "expires_at": 4_000_000_000}).encode())
+
+        with patch("urllib.request.urlopen", network):
+            strava.disconnect()
+        self.assertFalse(strava.linked(strava.load()))
+        self.assertFalse(strava.wants_upload(demo=False))
 
     def test_the_track_name_decides_not_a_metadata_name(self):
         self.link()

@@ -731,6 +731,8 @@ class Window:
                         journal.export_saved, path, expect=journal.identity(saved)))
                     while not export.done() and not self.closed:
                         await self.during(asyncio.shield(export))
+                    if pg.event.peek(pg.QUIT):  # a close that came as the export finished
+                        self.closed = True
                     if self.closed:
                         return None
                     target = await export

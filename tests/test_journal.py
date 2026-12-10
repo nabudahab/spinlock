@@ -401,6 +401,28 @@ class JournalTests(unittest.TestCase):
             self.assertTrue(window.closed)
             upload.assert_not_awaited()
 
+            # A close that arrives just as the export completes also skips the upload.
+            window.closed = False
+            pg.event.clear()
+            ride = Path("exports/c.spin")
+            self.assertEqual(quiet([*RIDE, "--duration", "3", "--output", str(ride.with_suffix(".gpx"))])[0], 0)
+            selections = iter([ride, "finish", "cancel"])
+
+            def close_as_it_finishes(path, **options):
+                target = export(path, **options)
+                pg.event.post(pg.event.Event(pg.QUIT))
+                return target
+
+            async def pick(*args):
+                return next(selections)
+
+            with patch.object(window, "choose", pick), patch.object(window, "dismiss", AsyncMock()), \
+                 patch.object(window, "upload", upload), patch("spinlock.strava.wants_upload", return_value=True), \
+                 patch.object(journal, "export_saved", close_as_it_finishes):
+                asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+            self.assertTrue(window.closed)
+            upload.assert_not_awaited()
+
     @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
     def test_garage_resume_button(self):
         from spinlock.gui import Window, pg

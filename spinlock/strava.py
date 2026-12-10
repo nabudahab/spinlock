@@ -300,7 +300,9 @@ class Login:
                 current = {}
             if (current.get("client_id"), current.get("client_secret")) != (data["client_id"], data["client_secret"]):
                 raise StravaError("The app keys changed while connecting. Select Connect again.")
-            current.update(_tokens(reply), athlete=name or "your Strava account",
+            # Each completed login gets its own id. Refreshes keep it, so code holding an older copy can
+            # tell a refreshed token of its own login from a different athlete's login.
+            current.update(_tokens(reply), athlete=name or "your Strava account", login=secrets.token_hex(8),
                            auto_upload=current.get("auto_upload", True))
             save(current)
         self.data = current
@@ -324,9 +326,10 @@ def access_token(data, refresh=False):
                 current = load()
             except StravaError:
                 current = {}
-            if linked(current) and current["refresh_token"] != refresh_token:
+            if (linked(current) and current.get("login") == data.get("login")
+                    and current["refresh_token"] != refresh_token):
                 data.update({key: current[key] for key in ("access_token", "refresh_token", "expires_at")})
-                return data["access_token"]  # the token that other refresh just saved
+                return data["access_token"]  # the token that other refresh of this same login just saved
             raise StravaError(RELINK, 401) from None
         data.update(_tokens(reply))
         with locked():
@@ -335,7 +338,8 @@ def access_token(data, refresh=False):
                 current = load()
             except StravaError:
                 current = None
-            if current is not None and current.get("refresh_token") == refresh_token:
+            # Only while this login is still the linked one: never after a disconnect or another login.
+            if current is not None and linked(current) and current.get("login") == data.get("login"):
                 current.update(_tokens(reply))
                 save(current)
     return data["access_token"]
@@ -343,8 +347,11 @@ def access_token(data, refresh=False):
 
 def _api(data, url, stop=None, **request):
     """Call the API, refreshing the token once if Strava rejects it, unless *stop* was set meanwhile."""
+    token = access_token(data)  # may refresh first, which takes a while
+    if stop is not None and stop.is_set():
+        raise StravaError("Stopped waiting for Strava.")
     try:
-        return _call(url, token=access_token(data), **request)
+        return _call(url, token=token, **request)
     except StravaError as exc:
         if exc.status != 401 or (stop is not None and stop.is_set()):
             raise
@@ -361,26 +368,21 @@ def _api(data, url, stop=None, **request):
 
 def disconnect():
     """Revoke Spinlock's access if Strava can be reached, then delete the tokens but keep the app keys."""
-    data = load()
-    if not data:
-        return data
-    if linked(data):
-        try:
-            _call(REVOKE, {"token": data["refresh_token"], "token_type_hint": "refresh_token"},
-                  basic=(data["client_id"], data["client_secret"]))
-        except StravaError:
-            pass  # the tokens go anyway; strava.com/settings/apps can revoke them later
-    revoked = data.get("refresh_token")
+    # Unlink first, under the lock, taking the latest tokens with us: a refresh still in flight then
+    # finds its login gone and saves nothing, so the rider cannot stay linked after Disconnect.
     with locked():
-        try:
-            data = load()
-        except StravaError:
-            data = {}
-        # Only forget the authorization just revoked; an account linked meanwhile stays linked.
-        if data.get("refresh_token") in (None, revoked):
-            for key in ("access_token", "refresh_token", "expires_at", "athlete"):
-                data.pop(key, None)
-            save(data)
+        data = load()
+        if not linked(data):
+            return data
+        detached = dict(data)
+        for key in ("access_token", "refresh_token", "expires_at", "athlete", "login"):
+            data.pop(key, None)
+        save(data)
+    try:
+        _call(REVOKE, {"token": detached["refresh_token"], "token_type_hint": "refresh_token"},
+              basic=(detached["client_id"], detached["client_secret"]))
+    except StravaError:
+        pass  # unlinked here either way; strava.com/settings/apps can revoke access later
     return data
 
 
