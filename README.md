@@ -56,6 +56,8 @@ The Python edition uses Bleak's native Bluetooth backend on each OS (BlueZ on Li
 
 Spinlock connects directly to Bluetooth Low Energy (BLE) smart trainers that expose the Fitness Machine Service (FTMS), over the Generic Attribute Profile (GATT), using the operating system's Bluetooth backend via Bleak. FTMS specifies which GATT characteristics carry trainer telemetry and control; the standard Heart Rate Service supplies heart-rate measurements. No ANT+ dongle or intermediary training app is required.
 
+Only one Spinlock runs at a time for each user, in the GUI or the terminal. A second one stops with "Spinlock is already running", so two windows never fight over a trainer, a ride or the settings. The lock is `spinlock.lock` in the config folder; the operating system releases it when Spinlock exits or crashes.
+
 ### Pair a trainer
 
 1. Wake the trainer by pedaling and put on your heart-rate strap if you have one. Turn on Bluetooth (and make sure BlueZ is running on Ubuntu).

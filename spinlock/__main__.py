@@ -474,41 +474,46 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     try:
-        if args.gui_stats and not args.gui:
-            raise ValueError("--gui-stats requires --gui.")
-        if args.strava_link:
-            strava.link_terminal()
-            return 0
-        if args.strava_unlink:
-            strava.disconnect()
-            print(f"Strava disconnected. Your API app keys stay in {strava.path()}.")
-            return 0
-        if args.strava_upload:
-            return 0 if upload(args.strava_upload) else 1
-        if args.resume:
-            clash = [f"--{name}" for name in RESTORED if getattr(args, name) != parser.get_default(name)]
-            if clash:
-                raise ValueError(f"--resume takes {', '.join(clash)} from the saved ride.")
-            restore(args, resumable(args.resume))
-        if args.gui and not args.scan:
-            if args.fast:
-                raise ValueError("Use --duration to time a GUI ride. --fast is for offline replay.")
-            from .gui import launch
-            return asyncio.run(launch(args))
-        if not argv:
-            if not sys.stdin.isatty() or not sys.stdout.isatty():
-                parser.print_help()
-                return 0
-            if not garage(args):
-                return 0
-        path = asyncio.run(run(args))
-        if finished(path) and strava.wants_upload(args.demo):
-            upload(path)
+        with config.only_instance():
+            return _main(parser, argv, args)
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         print(f"Spinlock: {clean(exc)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
+
+
+def _main(parser, argv, args):
+    if args.gui_stats and not args.gui:
+        raise ValueError("--gui-stats requires --gui.")
+    if args.strava_link:
+        strava.link_terminal()
+        return 0
+    if args.strava_unlink:
+        strava.disconnect()
+        print(f"Strava disconnected. Your API app keys stay in {strava.path()}.")
+        return 0
+    if args.strava_upload:
+        return 0 if upload(args.strava_upload) else 1
+    if args.resume:
+        clash = [f"--{name}" for name in RESTORED if getattr(args, name) != parser.get_default(name)]
+        if clash:
+            raise ValueError(f"--resume takes {', '.join(clash)} from the saved ride.")
+        restore(args, resumable(args.resume))
+    if args.gui and not args.scan:
+        if args.fast:
+            raise ValueError("Use --duration to time a GUI ride. --fast is for offline replay.")
+        from .gui import launch
+        return asyncio.run(launch(args))
+    if not argv:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.print_help()
+            return 0
+        if not garage(args):
+            return 0
+    path = asyncio.run(run(args))
+    if finished(path) and strava.wants_upload(args.demo):
+        upload(path)
     return 0
 
 

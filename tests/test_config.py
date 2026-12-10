@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -156,6 +158,26 @@ class ConfigTests(unittest.TestCase):
                     "start": start.isoformat()}
         with self.assertRaisesRegex(ValueError, "too long ago"):
             restore(options().parse_args([]), journal.Journal(Path("old.spin"), settings, [], 0))
+
+
+    def test_a_second_spinlock_refuses_to_start_while_one_runs(self):
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import sys\nfrom spinlock import config\nwith config.only_instance():\n"
+             "    print('running', flush=True)\n    sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=Path(__file__).parents[1])
+        self.addCleanup(other.kill)
+        self.assertEqual(other.stdout.readline(), "running\n")
+        out = self.home / "ride.gpx"
+        argv = ["--demo", "--fast", "--duration", "1", "--output", str(out)]
+        err = io.StringIO()
+        with patch("sys.stderr", err), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(argv), 1)
+        self.assertIn("already running", err.getvalue())
+        self.assertFalse(out.exists())
+        other.communicate("")  # the first one closes
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(argv), 0)
+        self.assertTrue(out.exists())
 
 
 if __name__ == "__main__":

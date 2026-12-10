@@ -80,6 +80,29 @@ def locked(file: Path):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+@contextmanager
+def only_instance():
+    """Refuse to start while another Spinlock runs for this user, so two windows never share a trainer,
+    a ride or the settings. The operating system drops the lock when the process ends, even in a crash.
+    """
+    folder = directory()
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / "spinlock.lock", "a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, getattr(errno, "EDEADLOCK", errno.EDEADLK)):
+                raise
+            raise RuntimeError("Spinlock is already running. Close the other window first.") from None
+        yield  # closing the handle releases the lock
+
+
 def path() -> Path:
     return directory() / FILE
 
