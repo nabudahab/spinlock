@@ -5,6 +5,7 @@ override it for one ride. Secrets such as Strava tokens are kept in their own fi
 """
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import errno
 import json
 import math
 import os
@@ -61,8 +62,10 @@ def locked(file: Path):
                 try:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
                     break
-                except OSError:
-                    continue  # LK_LOCK gives up after ten seconds; keep waiting
+                except OSError as exc:
+                    # LK_LOCK gives up after ten seconds of contention; keep waiting. Other failures are real.
+                    if exc.errno not in (errno.EACCES, errno.EDEADLK, getattr(errno, "EDEADLOCK", errno.EDEADLK)):
+                        raise
             try:
                 yield
             finally:
@@ -188,8 +191,9 @@ def update(**changes) -> Settings:
 
 def apply(args, settings: Settings | None = None):
     """Fill the ride options the command line left unset from the settings file."""
-    filled = getattr(args, "from_settings", set())  # an optional FTP may stay None once applied
-    unset = {name for name in ("ftp", "mass", "cda") if getattr(args, name, None) is None and name not in filled}
+    # Values already settled stay, even an empty optional FTP: from this file, a default or a ride journal.
+    resolved = getattr(args, "resolved", set())
+    unset = {name for name in ("ftp", "mass", "cda") if getattr(args, name, None) is None and name not in resolved}
     if not unset:
         return args  # nothing to fill, so a broken file cannot stop a fully specified ride
     settings = settings or load()
@@ -197,6 +201,7 @@ def apply(args, settings: Settings | None = None):
     for name in unset:
         setattr(args, name, values[name])
     # Remember what came from the file: a Settings edit may refresh those, never a command-line value.
-    args.from_settings = filled | unset
+    args.resolved = resolved | unset
+    args.from_settings = getattr(args, "from_settings", set()) | unset
     return args
 

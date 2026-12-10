@@ -317,9 +317,17 @@ def access_token(data, refresh=False):
             reply = _call(TOKEN, {"client_id": data["client_id"], "client_secret": data["client_secret"],
                                   "grant_type": "refresh_token", "refresh_token": data["refresh_token"]})
         except StravaError as exc:
-            if exc.status in (400, 401):
-                raise StravaError(RELINK, 401) from None
-            raise
+            if exc.status not in (400, 401):
+                raise
+            # Another upload may have refreshed first: Strava then rejects this older refresh token.
+            try:
+                current = load()
+            except StravaError:
+                current = {}
+            if linked(current) and current["refresh_token"] != refresh_token:
+                data.update({key: current[key] for key in ("access_token", "refresh_token", "expires_at")})
+                return data["access_token"]  # the token that other refresh just saved
+            raise StravaError(RELINK, 401) from None
         data.update(_tokens(reply))
         with locked():
             # Merge into the file as it is now: a disconnect or auto-upload change made meanwhile stands.
@@ -340,8 +348,11 @@ def _api(data, url, stop=None, **request):
     except StravaError as exc:
         if exc.status != 401 or (stop is not None and stop.is_set()):
             raise
+    token = access_token(data, refresh=True)
+    if stop is not None and stop.is_set():
+        raise StravaError("Stopped waiting for Strava.")
     try:
-        return _call(url, token=access_token(data, refresh=True), **request)
+        return _call(url, token=token, **request)
     except StravaError as exc:
         if exc.status == 401:
             raise StravaError(f"{RELINK} {UPLOAD_BOX}", 401) from None
@@ -359,14 +370,17 @@ def disconnect():
                   basic=(data["client_id"], data["client_secret"]))
         except StravaError:
             pass  # the tokens go anyway; strava.com/settings/apps can revoke them later
+    revoked = data.get("refresh_token")
     with locked():
         try:
             data = load()
         except StravaError:
             data = {}
-        for key in ("access_token", "refresh_token", "expires_at", "athlete"):
-            data.pop(key, None)
-        save(data)
+        # Only forget the authorization just revoked; an account linked meanwhile stays linked.
+        if data.get("refresh_token") in (None, revoked):
+            for key in ("access_token", "refresh_token", "expires_at", "athlete"):
+                data.pop(key, None)
+            save(data)
     return data
 
 

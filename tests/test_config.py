@@ -104,6 +104,41 @@ class ConfigTests(unittest.TestCase):
         args = config.apply(options().parse_args(["--cda", "0.5"]))
         self.assertEqual(args.from_settings, {"ftp", "mass"})
 
+    def test_a_resumed_free_ride_does_not_read_a_broken_file(self):
+        from spinlock.__main__ import restore
+        settings = {"route": "kerber", "seed": 1, "ftp": None, "mass": 80, "cda": 0.3, "demo": True, "source": None,
+                    "start": datetime.now(timezone.utc).isoformat()}
+        args = config.apply(options().parse_args([]), config.Settings())  # the GUI's fallback
+        restore(args, journal.Journal(Path("free.spin"), settings, [], 0))
+        config.path().parent.mkdir(parents=True, exist_ok=True)
+        config.path().write_text("{broken")
+        self.assertIsNone(config.apply(args).ftp)  # the journal's empty FTP stands
+
+    def test_the_windows_lock_waits_out_contention_but_not_failures(self):
+        import errno
+        import sys
+        import types
+        calls = []
+
+        def locking(fd, mode, size):
+            calls.append(mode)
+            if len(calls) == 1:
+                raise OSError(errno.EDEADLK, "busy for ten seconds")
+            if failing and mode == 1:
+                raise OSError(errno.EIO, "disk error")
+
+        msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
+        failing = False
+        with patch.dict(sys.modules, msvcrt=msvcrt), patch.object(config.os, "name", "nt"):
+            with config.locked(self.home / "strava.json"):
+                pass
+            self.assertEqual(calls, [1, 1, 0])
+            failing = True
+            calls.clear()
+            calls.append("primed")  # skip the contention case
+            with self.assertRaises(OSError), config.locked(self.home / "strava.json"):
+                pass
+
     def test_resume_replaces_trainer_and_strap_independently(self):
         from spinlock.__main__ import restore
         settings = {"route": "kerber", "seed": 1, "ftp": 200, "mass": 80, "demo": False, "source": None,

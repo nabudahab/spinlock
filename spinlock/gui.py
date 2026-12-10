@@ -725,9 +725,12 @@ class Window:
                     return saved
                 if action == "finish":
                     self.notice("Finishing ride", "Writing GPX…", button=None)
-                    # Once started, an export runs to the end so its upload is never skipped; Esc waits.
-                    export = asyncio.ensure_future(asyncio.to_thread(journal.export_saved, path))
-                    await self.during(asyncio.shield(export))
+                    # Once started, an export runs to the end so its upload is never skipped. Esc only
+                    # keeps the window waiting; closing the window still closes it.
+                    export = asyncio.ensure_future(asyncio.to_thread(
+                        journal.export_saved, path, expect=journal.identity(saved)))
+                    while not export.done() and not self.closed:
+                        await self.during(asyncio.shield(export))
                     if self.closed:
                         return None
                     target = await export

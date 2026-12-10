@@ -284,6 +284,43 @@ class StravaTests(Folder):
         saved = strava.load()
         self.assertEqual((saved["access_token"], saved["auto_upload"]), ("a2", False))
 
+    def test_a_refresh_beaten_by_another_upload_uses_its_tokens(self):
+        self.link(expires_at=time.time() + 60)
+        snapshot = strava.load()
+        strava.save(dict(snapshot, access_token="a9", refresh_token="r9", expires_at=4_000_000_000))  # the other upload
+        self.serve(400)  # Strava rejects the rotated refresh token r0
+        self.assertEqual(strava.access_token(snapshot), "a9")
+        self.assertEqual(strava.load()["refresh_token"], "r9")
+
+    def test_a_slow_disconnect_leaves_an_account_linked_meanwhile(self):
+        self.link()
+        call = strava._call
+
+        def revoke_while_relinking(url, *args, **kwargs):
+            self.assertEqual(url, strava.REVOKE)
+            strava.save(dict(strava.load(), access_token="b1", refresh_token="b2", athlete="Bea"))
+            return {}
+
+        with patch.object(strava, "_call", revoke_while_relinking):
+            strava.disconnect()
+        self.assertEqual((strava.load()["refresh_token"], strava.load()["athlete"]), ("b2", "Bea"))
+        self.assertIs(strava._call, call)
+
+    def test_stopping_during_a_refresh_skips_the_retry(self):
+        self.link()
+        fake = self.serve(401, {"access_token": "a2", "refresh_token": "r2", "expires_at": 4_000_000_000})
+
+        class StopDuringRefresh:
+            checks = 0
+
+            def is_set(self):
+                self.checks += 1
+                return self.checks > 1  # Esc arrives while the refresh is in flight
+
+        with self.assertRaisesRegex(strava.StravaError, "Stopped"):
+            strava._api(strava.load(), strava.UPLOADS + "/7", stop=StopDuringRefresh())
+        self.assertEqual(len(fake.requests), 2)  # the check and the refresh, no retry
+
     def test_a_stopped_upload_does_not_refresh_and_retry_a_rejected_check(self):
         import threading
         self.link()

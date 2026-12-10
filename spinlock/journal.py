@@ -13,7 +13,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import struct
 from tempfile import TemporaryDirectory, mkstemp
 from xml.etree import ElementTree as ET
@@ -45,6 +44,8 @@ def _decode(value, missing):
 
 # Wall offsets are 32-bit milliseconds, which a ride resumed weeks later would overflow.
 MAX_WALL = 0xFFFFFFFF / 1000 - 7 * 86400  # keep a week to ride in after resuming
+# Header settings a rider may change mid-ride; the rest identify the ride.
+EDITABLE = ("ftp", "mass", "cda", "from_settings")
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,12 +95,25 @@ class Journal:
         A journal copied beside another ride's GPX of the same name must never overwrite it.
         """
         try:
-            with self.gpx.open("rb") as file:
-                head = file.read(2048).decode("utf-8", "replace")
+            file = self.gpx.open("rb")
         except FileNotFoundError:
             return True
-        found = re.search(r"<metadata><time>([^<]*)</time>", head)
-        return not found or found.group(1) == utc_stamp(self.start)
+        path = []
+        with file:
+            try:
+                for event, element in ET.iterparse(file, events=("start", "end")):
+                    tag = element.tag.rpartition("}")[2]
+                    if event == "start":
+                        path.append(tag)
+                        if tag == "trk":
+                            return False  # an intact header without a start time is not a Spinlock ride
+                    elif path == ["gpx", "metadata", "time"]:
+                        return (element.text or "").strip() == utc_stamp(self.start)
+                    else:
+                        path.pop()
+            except ET.ParseError:
+                return True  # torn or empty before its start time: the rebuild this journal exists for
+        return False
 
     @property
     def finished(self) -> bool:
@@ -238,11 +252,22 @@ def _export_is_complete(target, saved):
         return False
 
 
-def export_saved(path, *, completed_only=False):
-    """Publish the complete GPX before removing the only recovery copy."""
+def identity(saved) -> dict:
+    """What makes a journal the same ride: everything but the settings a rider may edit mid-ride."""
+    return {key: value for key, value in saved.settings.items() if key not in EDITABLE}
+
+
+def export_saved(path, *, completed_only=False, expired_only=False, expect=None):
+    """Publish the complete GPX before removing the only recovery copy.
+
+    *expect* is the identity of the ride the caller chose; a different ride now at *path* is refused.
+    The other options export only a finished or an expired ride, checked under the lock, else return None.
+    """
     with claim(path):
         saved = read(path)
-        if completed_only and not saved.finished:
+        if expect is not None and identity(saved) != expect:
+            raise ValueError(f"{path.name} changed after it was chosen. Choose the ride again.")
+        if completed_only and not saved.finished or expired_only and not saved.expired:
             return
         if not saved.samples:
             raise ValueError("This ride has no samples to export.")
@@ -298,7 +323,7 @@ def settings_for(args, route_name, seed, workout, gpx: Path, start: datetime) ->
     return {"start": start.isoformat(), "name": route_name + (f" / {workout.name}" if workout else ""),
             "route": args.route, "seed": seed, "workout": steps, "source": args.workout, "ftp": args.ftp,
             "mass": args.mass, "cda": args.cda, "demo": bool(args.demo), "trainer": args.trainer, "hr": args.hr,
-            "gpx": gpx.name}
+            "gpx": gpx.name, "from_settings": sorted(getattr(args, "from_settings", ()))}
 
 
 class JournalWriter:

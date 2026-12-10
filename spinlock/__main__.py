@@ -53,8 +53,9 @@ def resumable(path="latest"):
         for _, candidate in journal.cached_rides():
             try:
                 saved = journal.read(candidate)
-                # Skip a ride another window is riding, or one too old to continue.
-                if not saved.finished and not saved.expired and not journal.busy(candidate):
+                # Skip a ride another window is riding, one too old to continue, or one beside a foreign GPX.
+                if (not saved.finished and not saved.expired and saved.owns_gpx()
+                        and not journal.busy(candidate)):
                     return saved
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -64,7 +65,10 @@ def resumable(path="latest"):
         journal.export_saved(saved.path, completed_only=True)
         raise ValueError(f"The workout in {path} is already complete.")
     if saved.expired:
-        target = journal.export_saved(saved.path)  # the only way left to keep it, wherever it lives
+        # The only way left to keep it, wherever it lives. Checked again under the lock.
+        target = journal.export_saved(saved.path, expired_only=True, expect=journal.identity(saved))
+        if target is None:
+            raise ValueError(f"{path} changed while Spinlock was reading it. Try again.")
         raise ValueError(f"{path} started too long ago to continue. Its GPX is finished in {target}.")
     return saved
 
@@ -80,7 +84,7 @@ def restore(args, saved):
     for name in ("route", "seed", "ftp", "mass", "demo"):
         setattr(args, name, settings[name])
     args.cda = settings.get("cda", config.FALLBACK_CDA)  # journals before settings used 0.32
-    args.from_settings = set()  # the journal, not the settings file, supplies these now
+    resumed(args, settings)
     args.workout = settings["source"]
     if settings["demo"]:
         args.trainer = args.hr = None
@@ -88,6 +92,42 @@ def restore(args, saved):
         args.trainer = args.trainer or settings["trainer"]
         args.hr = args.hr or settings["hr"]
     args.resume = saved
+
+
+def resumed(args, settings):
+    """The journal decides FTP, mass and CdA, even an empty FTP: the settings file is not read again.
+
+    Which of them follow the settings file (auto CdA, say) carries over from the ride's start.
+    """
+    args.resolved = {"ftp", "mass", "cda"}
+    args.from_settings = set(settings.get("from_settings", ()))
+
+
+def claim_resume(held, selected, args):
+    """Lock the chosen journal before any sensor connects and check it is still that ride.
+
+    Returns the journal as read under the lock, whose settings the ride then uses.
+    """
+    path = selected.path
+    held.enter_context(journal.claim(path))
+    saved = journal.read(path)
+    if journal.identity(saved) != journal.identity(selected):
+        raise ValueError(f"{path.name} changed after it was chosen. Choose the ride again.")
+    gpx = saved.gpx
+    # A copied or renamed journal still names the original GPX, which another ride may be recording.
+    if gpx == path or gpx.with_suffix(journal.SUFFIX) != path:
+        raise ValueError(f"{path.name} was renamed. Resume a journal under its own name.")
+    if saved.finished:
+        raise ValueError(f"The workout in {path} is already complete.")
+    if saved.expired:
+        raise ValueError(f"{path.name} started too long ago to continue.")
+    if not saved.owns_gpx():
+        raise ValueError(f"{gpx.name} belongs to another ride. Spinlock will not replace it.")
+    # A Settings edit in another window may have changed these since the ride was chosen.
+    args.ftp, args.mass = saved.settings["ftp"], saved.settings["mass"]
+    args.cda = saved.settings.get("cda", config.FALLBACK_CDA)
+    resumed(args, saved.settings)
+    return saved
 
 
 def garage(args):
@@ -271,7 +311,8 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
                 # Settings open over a paused ride; weight and CdA changes reach the next tick.
                 def changed_ride():  # each edit reaches the journal at once, so a resume keeps it
                     if journal_log:
-                        journal_log.update(mass=args.mass, cda=args.cda, ftp=args.ftp)
+                        journal_log.update(mass=args.mass, cda=args.cda, ftp=args.ftp,
+                                           from_settings=sorted(getattr(args, "from_settings", ())))
                 await screen.settings(riding=True, changed_ride=changed_ride)
             if paused:
                 draw("PAUSED", control.last[1] if control.last and control.last[0] == "ERG" else None)
@@ -358,56 +399,52 @@ async def run(args, screen=None, route=None):
     ride = Ride()
     log = None
     try:
-        async with AsyncExitStack() as stack:
-            trainer = None if args.demo else await stack.enter_async_context(Trainer(args.trainer, args.hr))
-            preflight(workout, trainer)
-            start = datetime.now(timezone.utc)
-            prefix = "demo" if args.demo else "ride"
-            path = saved.gpx if saved else args.output or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx"
-            if path.suffix == journal.SUFFIX:
-                raise ValueError(f"--output cannot end in {journal.SUFFIX}; that name is kept for the ride journal.")
-            journal_path = saved.path if saved else path.with_suffix(journal.SUFFIX)
-            stack.enter_context(journal.claim(journal_path))
+        with ExitStack() as held:
             if saved:
-                # Read again under the lock. A copied or renamed journal still names the original GPX,
-                # which another ride may be recording, so only a journal beside its own GPX resumes.
-                saved = journal.read(journal_path)
-                path = saved.gpx
-                if path == journal_path or path.with_suffix(journal.SUFFIX) != journal_path:
-                    raise ValueError(f"{journal_path.name} was renamed. Resume a journal under its own name.")
-                if not saved.owns_gpx():
-                    raise ValueError(f"{path.name} belongs to another ride. Spinlock will not replace it.")
-                # Ride with the snapshot replayed below, which a Settings edit may have changed since selection.
-                args.ftp, args.mass = saved.settings["ftp"], saved.settings["mass"]
-                args.cda = saved.settings.get("cda", config.FALLBACK_CDA)
-            name = route.name + (f" / {workout.name}" if workout else "")
-            origin = None
-            with ExitStack() as files:
-                if saved:
-                    ride = saved.ride()
-                    ride.speed = 0
-                    start, name = saved.start, saved.settings["name"]
-                    log = files.enter_context(GpxLog(path, name, args.demo, start, replace=True))
-                    journal.replay(saved, route, log)
-                    recorder = files.enter_context(journal.JournalWriter(journal_path))
-                    log.new_segment = True
-                    last = start + timedelta(seconds=saved.samples[-1].wall + 1) if saved.samples else start
-                    origin = max(datetime.now(timezone.utc), last)
-                else:
-                    log = files.enter_context(GpxLog(path, name, args.demo, start))
-                    settings = journal.settings_for(args, route.name, seed, workout, path, start)
-                    recorder = files.enter_context(journal.JournalWriter(journal_path, settings))
-                action = "Resuming" if saved else "Recording"
-                print(f"{action} {clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}",
-                      flush=True)
-                if screen is None:
-                    screen = files.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
-                finished = await ride_loop(args, route, workout, trainer, log, ride, screen, recorder, origin)
+                # Before Bluetooth: a second window resuming the same ride must fail before it connects,
+                # since disconnecting would also drop the trainer from the ride that holds the journal.
+                saved = claim_resume(held, saved, args)
+            async with AsyncExitStack() as stack:
+                trainer = None if args.demo else await stack.enter_async_context(Trainer(args.trainer, args.hr))
+                preflight(workout, trainer)
+                start = datetime.now(timezone.utc)
+                prefix = "demo" if args.demo else "ride"
+                path = saved.gpx if saved else (args.output
+                                                 or Path("exports") / f"{prefix}-{start:%Y%m%d-%H%M%S-%f}.gpx")
+                if path.suffix == journal.SUFFIX:
+                    raise ValueError(f"--output cannot end in {journal.SUFFIX}; "
+                                     "that name is kept for the ride journal.")
+                journal_path = saved.path if saved else path.with_suffix(journal.SUFFIX)
+                if not saved:
+                    stack.enter_context(journal.claim(journal_path))
+                name = route.name + (f" / {workout.name}" if workout else "")
+                origin = None
+                with ExitStack() as files:
+                    if saved:
+                        ride = saved.ride()
+                        ride.speed = 0
+                        start, name = saved.start, saved.settings["name"]
+                        log = files.enter_context(GpxLog(path, name, args.demo, start, replace=True))
+                        journal.replay(saved, route, log)
+                        recorder = files.enter_context(journal.JournalWriter(journal_path))
+                        log.new_segment = True
+                        last = start + timedelta(seconds=saved.samples[-1].wall + 1) if saved.samples else start
+                        origin = max(datetime.now(timezone.utc), last)
+                    else:
+                        log = files.enter_context(GpxLog(path, name, args.demo, start))
+                        settings = journal.settings_for(args, route.name, seed, workout, path, start)
+                        recorder = files.enter_context(journal.JournalWriter(journal_path, settings))
+                    action = "Resuming" if saved else "Recording"
+                    print(f"{action} {clean(name)}  |  {'simulated sensors' if args.demo else 'live sensors'}  |  {path}",
+                          flush=True)
+                    if screen is None:
+                        screen = files.enter_context(Terminal(enabled=not args.fast, ftp=args.ftp))
+                    finished = await ride_loop(args, route, workout, trainer, log, ride, screen, recorder, origin)
+                    if finished and log.count:
+                        log.sync()
                 if finished and log.count:
-                    log.sync()
-            if finished and log.count:
-                journal.sync_dir(path.parent)  # the GPX must be durable before its recovery copy goes
-                journal_path.unlink()
+                    journal.sync_dir(path.parent)  # the GPX must be durable before its recovery copy goes
+                    journal_path.unlink()
     finally:
         if log and log.count:
             print(f"Saved {log.path}  |  {clock(ride.elapsed)} active  |  "
