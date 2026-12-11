@@ -56,26 +56,48 @@ final class Page {
     static let ORANGE: UInt32 = 0xffffa064
     static let MINT: UInt32 = 0xffb4dc9a
 
-    let canvas: CGContext
+    private(set) var canvas: CGContext
+    /// Display pixels per page unit, across and down; the view stretches the page to fill the screen.
+    private(set) var scaleX: CGFloat = 1
+    private(set) var scaleY: CGFloat = 1
     var buttons: [(String, CGRect)] = []
     private var graphKey: String?
     private var graph: CGImage?
     private var graphSize = (0, 0)
     private var fonts: [Int: UIFont] = [:]
 
-    init() {
+    init() { canvas = Page.context(Page.W, Page.H, 1, 1) }
+
+    /// How much narrower text and sprites draw so they keep their shape on a page stretched across.
+    var squeeze: CGFloat { scaleY / scaleX }
+
+    /// Draws later frames at [width] x [height] display pixels, the page stretched to fill them.
+    func resize(_ width: Int, _ height: Int) {
+        guard width > 0, height > 0, width != canvas.width || height != canvas.height else { return }
+        scaleX = CGFloat(width) / CGFloat(Page.W)
+        scaleY = CGFloat(height) / CGFloat(Page.H)
+        canvas = Page.context(width, height, scaleX, scaleY)
+    }
+
+    private static func context(_ width: Int, _ height: Int, _ sx: CGFloat, _ sy: CGFloat) -> CGContext {
         let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        canvas = CGContext(data: nil, width: Page.W, height: Page.H, bitsPerComponent: 8, bytesPerRow: Page.W * 4,
-                           space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info)!
+        let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info)!
         // Page coordinates: origin top left, y down, as on Android and in pygame.
-        canvas.translateBy(x: 0, y: CGFloat(Page.H))
-        canvas.scaleBy(x: 1, y: -1)
-        canvas.setShouldAntialias(false)  // hard pixel edges, like SDL
+        canvas.translateBy(x: 0, y: CGFloat(height))
+        canvas.scaleBy(x: sx, y: -sy)
+        canvas.setShouldAntialias(false)  // hard pixel edges, like SDL; text alone is smoothed
         canvas.interpolationQuality = .none
+        return canvas
     }
 
     /// The page as an image for the view.
     func image() -> CGImage? { canvas.makeImage() }
+
+    /// [r] in page coordinates as a pixel rectangle of [image].
+    func pixels(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX * scaleX, y: r.minY * scaleY, width: r.width * scaleX, height: r.height * scaleY).integral
+    }
 
     private func font(_ size: Int) -> UIFont {
         if let f = fonts[size] { return f }
@@ -94,18 +116,23 @@ final class Page {
     func text(_ value: String, _ x: CGFloat, _ y: CGFloat, _ size: Int = 15, _ color: UInt32 = Page.PAPER, right: Bool = false) -> CGFloat {
         let attrs = attributes(size, color)
         let s = value as NSString
-        let width = s.size(withAttributes: attrs).width
+        let width = s.size(withAttributes: attrs).width * squeeze
         let f = font(size)
         // Android draws at the baseline y + size * 0.62; UIKit draws from the line's top (baseline - ascender).
         let top = y + CGFloat(size) * 0.62 - f.ascender
+        canvas.saveGState()
+        canvas.translateBy(x: right ? x - width : x, y: 0)
+        canvas.scaleBy(x: squeeze, y: 1)  // undo the page's stretch so letters keep their shape
+        canvas.setShouldAntialias(scaleY > 1)  // smooth text when the page is drawn at display resolution
         UIGraphicsPushContext(canvas)
-        s.draw(at: CGPoint(x: right ? x - width : x, y: top), withAttributes: attrs)
+        s.draw(at: CGPoint(x: 0, y: top), withAttributes: attrs)
         UIGraphicsPopContext()
+        canvas.restoreGState()
         return width
     }
 
     func textWidth(_ value: String, _ size: Int) -> CGFloat {
-        (value as NSString).size(withAttributes: attributes(size, Page.PAPER)).width
+        (value as NSString).size(withAttributes: attributes(size, Page.PAPER)).width * squeeze
     }
 
     func rect(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ color: UInt32) {

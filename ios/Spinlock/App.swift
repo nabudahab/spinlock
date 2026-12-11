@@ -208,7 +208,9 @@ final class App {
 
     /** The setup screen's still of the chosen course, with the rider standing 18% of the way round. */
     func preview() throws -> CGImage {
-        if previewCourse != course || previewSession == nil || previewImage == nil {
+        // Drawn again after the page changes size, so the preview stays sharp.
+        if previewCourse != course || previewSession == nil || previewImage == nil
+            || previewImage?.width != Int(page.pixels(App.GARAGE_ROAD).width) {
             closePreview()
             let session = try Engine.open(dataDir.path, courses[course].0, seed)
             previewSession = session
@@ -221,7 +223,7 @@ final class App {
             page.header("RIDE SETUP")
             try world(session, true, App.GARAGE_ROAD)
             rider(App.GARAGE_ROAD, stats, true)
-            guard let image = page.image()?.cropping(to: App.GARAGE_ROAD) else {
+            guard let image = page.image()?.cropping(to: page.pixels(App.GARAGE_ROAD)) else {
                 throw AppError("Cannot draw the course preview.")
             }
             previewImage = image
@@ -241,7 +243,8 @@ final class App {
 
     /** Draws the world (no rider) for [session] into [area], with the desktop's 320-pixel scene. */
     func world(_ session: Session, _ paused: Bool, _ area: CGRect) throws {
-        let rows = Int((area.height * CGFloat(App.SCENE_WIDTH) / (2.0 * area.width)).rounded())
+        // Rows to match the area's shape on the display, where the page may be stretched across.
+        let rows = Int((area.height * page.squeeze * CGFloat(App.SCENE_WIDTH) / (2.0 * area.width)).rounded())
         if scene?.height != rows * 2 {
             scene = Bitmap(App.SCENE_WIDTH, rows * 2)
         }
@@ -261,8 +264,9 @@ final class App {
         let blink = !paused && KotlinLike.int((s[Engine.ELAPSED] * 3.5).rounded(.down)) % 2 == 0
         let sprite = Rider.sprite(phase, blink)
         let left = Int(area.minX), right = Int(area.maxX)
-        let x = (left + right) / 2 + Int(area.width) / 10 + sway - sprite.width / 2
-        page.draw(sprite, CGRect(x: x, y: Int(area.maxY) - 13 - sprite.height, width: sprite.width, height: sprite.height))
+        let width = Int((CGFloat(sprite.width) * page.squeeze).rounded())  // keep its shape on a stretched page
+        let x = (left + right) / 2 + Int(area.width) / 10 + sway - width / 2
+        page.draw(sprite, CGRect(x: x, y: Int(area.maxY) - 13 - sprite.height, width: width, height: sprite.height))
     }
 
     /** The setup screen's workout chip (`gui.garage`): the workout and the FTP it rides at. */

@@ -57,6 +57,8 @@ final class ScreensTests: XCTestCase {
         let data = try XCTUnwrap(Bundle.main.url(forResource: "data", withExtension: nil), "the app bundle has no data folder")
         app = App(FakeHost(), data, exports, dir.appendingPathComponent(Settings.FILE),
                   dir.appendingPathComponent("workouts", isDirectory: true))
+        // An iPhone 16 Pro in landscape, clear of the camera cut-out: 734 x 393 points at 3 pixels a point.
+        app.page.resize(2202, 1179)
         try shot("home")
         act("right"); try shot("home-next-course")
         act("left")

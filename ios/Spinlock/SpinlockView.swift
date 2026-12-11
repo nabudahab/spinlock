@@ -1,8 +1,8 @@
 import UIKit
 
 /**
- * Draws [App]'s page at about 30 FPS on the main thread, scaled to fit the display with hard pixel
- * edges. Taps and other events queue up for the next frame, so the app's state has a single owner.
+ * Draws [App]'s page at about 30 FPS on the main thread, at the display's resolution and stretched
+ * to fill it. Taps and other events queue up for the next frame, so the app's state has a single owner.
  */
 final class SpinlockView: UIView {
     private enum Event {
@@ -23,8 +23,9 @@ final class SpinlockView: UIView {
         backgroundColor = UIColor(cgColor: cgColor(Page.INK))  // the margins take the page colour
         isMultipleTouchEnabled = false
         pageLayer.contentsGravity = .resize
-        pageLayer.magnificationFilter = .nearest  // hard pixel edges
-        pageLayer.minificationFilter = .nearest
+        // The page is drawn at the display's resolution, so the layer shows it pixel for pixel.
+        pageLayer.magnificationFilter = .linear
+        pageLayer.minificationFilter = .linear
         layer.addSublayer(pageLayer)
     }
 
@@ -73,12 +74,12 @@ final class SpinlockView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // The largest whole page that fits clear of the notch, centred; the margins take the page colour.
-        let room = bounds.inset(by: safeAreaInsets)
-        let scale = max(0, min(room.width / CGFloat(Page.W), room.height / CGFloat(Page.H)))
-        let w = (CGFloat(Page.W) * scale).rounded(.down)
-        let h = (CGFloat(Page.H) * scale).rounded(.down)
-        area = CGRect(x: (room.midX - w / 2).rounded(.down), y: (room.midY - h / 2).rounded(.down), width: w, height: h)
+        // The page fills the screen, stretched across; letters and sprites keep their shape (Page.squeeze).
+        // Only the sides clear the camera cut-out; the home indicator hides itself.
+        area = bounds.inset(by: UIEdgeInsets(top: 0, left: safeAreaInsets.left, bottom: 0, right: safeAreaInsets.right))
+        // Draw at the display's resolution rather than enlarging a 960 x 600 bitmap unevenly.
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        app.page.resize(Int((area.width * scale).rounded()), Int((area.height * scale).rounded()))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pageLayer.frame = area
