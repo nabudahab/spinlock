@@ -74,6 +74,8 @@ def reach(setback):
 # --- wall textures: one tuple of colours per screen column, top first ------------------
 
 WOODS_SPAN, WOODS_FULL, WOODS_GRAIN = 96, 15.5, 0.25
+# The outermost trunks stand 3.5 m inside the woods, with crowns up to about 9 m either side.
+WOODS_BACKSET = 14.0
 WOODS_REPEAT, WOODS_ROWS = int(WOODS_SPAN / WOODS_GRAIN), int(WOODS_FULL / WOODS_GRAIN)
 WOODS_TONES = ((24, 74, 42), (40, 108, 52), (92, 160, 70), (20, 50, 32), (82, 62, 46))
 _FOREST = None  # Lazy tuple[bytes, ...] (~22 KiB), indexed by WOODS_TONES instead of per-haze copies.
@@ -599,10 +601,10 @@ class World:
     def _walls(self, section, k):
         spec = section.left if k == 0 else section.right
         if section.bridge:
-            woods = [("woods", max(6.0, spec.edge), WOODS_FULL)] if spec.cover == "woods" else []
+            woods = [("woods", max(6.0, spec.edge) + WOODS_BACKSET, WOODS_FULL)] if spec.cover == "woods" else []
             return woods + [("guardrail" if woods or section.road in ("lane", "path") else "parapet", 0.5, 1.1)]
         if spec.cover == "woods":
-            return [("woods", spec.edge, WOODS_FULL)]
+            return [("woods", spec.edge + WOODS_BACKSET, WOODS_FULL)]
         if spec.cover == "corn":
             return [("corn", spec.edge, 2.5)]
         if spec.cover == "shops":
