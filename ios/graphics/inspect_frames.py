@@ -2,6 +2,7 @@
 
 import json
 import sys
+from itertools import groupby
 from pathlib import Path
 
 import av
@@ -38,11 +39,10 @@ def changed(a, b):
 
 
 def inspect(folder):
-    start = float((folder / "start-time").read_text())
     events = {}
     for line in (folder / "events.tsv").read_text().splitlines():
         stamp, name = line.split("\t")
-        events[name] = float(stamp) - start
+        events[name] = float(stamp)
     bounds = json.loads((folder / "ready.json").read_text())
     with Image.open(folder / "home.png") as source:
         home = ImageOps.exif_transpose(source)
@@ -57,7 +57,8 @@ def inspect(folder):
         with Image.open(folder / f"{name}.png") as source:
             image = ImageOps.exif_transpose(source)
             stills[name] = pixels(image, size)
-            cards.append((name, ImageOps.contain(image.convert("RGB"), (372, 214))))
+            if not name.rsplit("-", 1)[-1].isdigit():
+                cards.append((name, ImageOps.contain(image.convert("RGB"), (372, 214))))
     gallery(cards, folder / "screens.jpg")
     flags = []
     stable = {}
@@ -71,15 +72,27 @@ def inspect(folder):
     if changed(region(stills["moving"], bounds, mode_box), region(stills["paused"], bounds, mode_box)) < 0.02:
         flags.append("Pause did not change the mode indicator")
 
-    windows = [(events[a] + 0.35, events[b] - 0.35) for a, b in
-               [("moving", "moving-end"), ("resumed", "resumed-end")]]
-    motion_times = [[], []]
+    # The recorder and the XCTest process start at different times. Read the stage from visible
+    # controls in each frame. Wall time only compares two display screenshots taken by XCTest itself.
+    sample_changes = {}
+    for phase in ("moving", "resumed"):
+        names = [name for name in events if name == phase or name.startswith(phase + "-")]
+        for a, b in zip(names, names[1:]):
+            delta = changed(region(stills[a], bounds, road_box), region(stills[b], bounds, road_box))
+            sample_changes[b] = [round(events[b] - events[a], 3), round(delta, 4)]
+            if delta < 0.006:
+                flags.append(f"Scenery stayed still between {a} and {b}")
+
+    controls = [(790, 4, 949, 30), (791, 540, 949, 572)]
+    modes = ("home", "settings", "workouts", "moving", "paused", "finished")
+    templates = [np.stack([region(stills[name], bounds, box) for name in modes]) for box in controls]
     previous = previous2 = None
-    previous_window = None
+    previous_state = previous2_state = None
     previous_t = None
     previous_delta = 0
     samples = []
     metrics = []
+    stages = []
     blanks, missing_logo, flashes = [], [], []
     rotation = None
     with av.open(str(folder / "screen.mp4")) as video:
@@ -91,7 +104,7 @@ def inspect(folder):
             raw = frame.reformat(width=target[0], height=target[1], format="rgb24").to_ndarray().astype(np.int16)
             if rotation is None:
                 candidates = (0, 2) if raw.shape == home_pixels.shape else (1, 3)
-                rotation = min(candidates, key=lambda k: np.abs(np.rot90(raw, k) - home_pixels).mean())
+                rotation = min(candidates, key=lambda k: np.abs(region(np.rot90(raw, k), bounds, logo_box) - ref_logo).mean())
             rgb = np.rot90(raw, rotation)
             logo_error = float(np.abs(region(rgb, bounds, logo_box) - ref_logo).mean())
             if logo_error > 28:
@@ -100,34 +113,49 @@ def inspect(folder):
                 blanks.append(round(t, 3))
             road = region(rgb, bounds, road_box)
             delta = changed(road, previous) if previous is not None else 0
-            window = next((i for i, (lo, hi) in enumerate(windows) if lo <= t <= hi), None)
-            if window is not None:
-                if delta > 0.006:
-                    motion_times[window].append(t)
-                if previous_window == window and previous2 is not None and previous_delta > 0.35 and delta > 0.35:
+            errors = sum(np.abs(refs - region(rgb, bounds, box)).mean(axis=(1, 2, 3))
+                         for box, refs in zip(controls, templates))
+            state = modes[errors.argmin()] if errors.min() < 30 else "unknown"
+            stages.append((state, t, delta))
+            if state == "moving":
+                if previous_state == previous2_state == "moving" and previous_delta > 0.35 and delta > 0.35:
                     if changed(road, previous2) < 0.12:
                         flashes.append(round(previous_t, 3))
                 if not samples or t - samples[-1][0] >= 1.5:
                     samples.append((t, Image.fromarray(rgb.astype("uint8"))))
-            metrics.append(f"{t:.4f},{delta:.5f},{logo_error:.2f},{'' if window is None else window}")
+            metrics.append(f"{t:.4f},{delta:.5f},{logo_error:.2f},{state}")
             previous2, previous = previous, road
-            previous_window, previous_delta, previous_t = window, delta, t
+            previous2_state, previous_state = previous_state, state
+            previous_delta, previous_t = delta, t
     gaps = []
-    for (lo, hi), times in zip(windows, motion_times):
-        gaps.append(round(max(np.diff([lo, *times, hi])), 3))
-        if len(times) < 3:
-            flags.append("Too few moving scenery frames")
-    if not metrics or previous_t < events["resumed-end"] - 1:
-        flags.append("Recording did not cover the ride")
+    counts = []
+    timeline = []
+    for state, group in groupby(stages, key=lambda row: row[0]):
+        span = list(group)
+        lo, hi = span[0][1], span[-1][1]
+        if hi - lo < 0.25:
+            continue
+        timeline.append([state, round(lo, 2), round(hi, 2)])
+        if state == "moving":
+            times = [t for _, t, delta in span[1:] if delta > 0.006]
+            counts.append(len(times))
+            gaps.append(round(max(np.diff([lo, *times, hi])), 3))
+    required = iter(["moving", "paused", "moving", "finished", "home"])
+    stage = next(required)
+    for state, _, _ in timeline:
+        if state == stage:
+            stage = next(required, None)
+    if stage is not None or len(counts) < 2 or min(counts, default=0) < 3:
+        flags.append("Recording did not show both moving segments, the pause and the return to setup")
     if blanks or missing_logo or flashes:
         flags.append("Inspect blank frames, header changes or one-frame scenery jumps")
     if any(gap > 1 for gap in gaps):
         flags.append("Inspect a moving-scene gap over one second")
     if samples:
         gallery([(f"{t:.2f} s", image) for t, image in samples], folder / "motion.jpg")
-    (folder / "frames.csv").write_text("seconds,road_changed_fraction,logo_error,moving_window\n" + "\n".join(metrics))
+    (folder / "frames.csv").write_text("seconds,road_changed_fraction,logo_error,visible_screen\n" + "\n".join(metrics))
     result = dict(frames=len(metrics), seconds=round(previous_t or 0, 2), bounds=bounds,
-                  moving_frames=[len(a) for a in motion_times], longest_motion_gaps_s=gaps,
+                  moving_frames=counts, longest_motion_gaps_s=gaps, timeline=timeline, timed_screenshots=sample_changes,
                   static_changed_fraction=stable, blank_times=blanks, missing_logo_times=missing_logo,
                   one_frame_jumps=flashes, flags=flags)
     (folder / "review.json").write_text(json.dumps(result, indent=2))

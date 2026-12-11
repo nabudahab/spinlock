@@ -23,11 +23,19 @@ final class GraphicsTests: XCTestCase {
 
     private func waitFor(_ filename: String) throws -> URL {
         let url = folder.appendingPathComponent(filename)
-        let deadline = Date().addingTimeInterval(45)
+        let deadline = Date().addingTimeInterval(75)
         while !FileManager.default.fileExists(atPath: url.path) && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.1)
         }
         return try XCTUnwrap(FileManager.default.fileExists(atPath: url.path) ? url : nil, filename)
+    }
+
+    private func movingShots(_ phase: String, seconds: Int) throws {
+        try shot(phase)
+        for second in 1...seconds {
+            Thread.sleep(forTimeInterval: 1)
+            try shot(phase + (second == seconds ? "-end" : "-\(second)"))
+        }
     }
 
     func testRepeatedRides() throws {
@@ -58,21 +66,18 @@ final class GraphicsTests: XCTestCase {
             tap(370, pass == 2 ? 208 : 155)
             tap(870, 576)
             Thread.sleep(forTimeInterval: 1)
-            try shot("moving")
-            Thread.sleep(forTimeInterval: 7)
-            try shot("moving-end")
+            try movingShots("moving", seconds: 7)
             tap(825, 557)
             try shot("paused")
             Thread.sleep(forTimeInterval: 1.2)
             try shot("paused-again")
             tap(825, 557)
-            try shot("resumed")
-            Thread.sleep(forTimeInterval: 4)
-            try shot("resumed-end")
+            try movingShots("resumed", seconds: 4)
             tap(905, 556)
             try shot("finished")
             tap(850, 554)
             try shot("returned")
+            Thread.sleep(forTimeInterval: 0.8)
             try Data().write(to: folder.appendingPathComponent("end"))
             _ = try waitFor("recorded")
             app.terminate()

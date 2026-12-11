@@ -1,6 +1,8 @@
 """Record each tour from the simulator compositor, between the UI test's home and return screens."""
 
 import json
+import os
+import select
 import signal
 import subprocess
 import sys
@@ -54,16 +56,21 @@ def record(udid, folder):
     home = folder / "home.png"
     wait(home, 600)
     bounds = page_bounds(home)
-    with (folder / "record.log").open("w") as log:
-        start = time.time()
-        recorder = subprocess.Popen(
-            ["xcrun", "simctl", "io", udid, "recordVideo", "--codec=h264", str(folder / "screen.mp4")],
-            stdout=log, stderr=log)
+    log_path = folder / "record.log"
+    # A terminal makes simctl flush its readiness message even on noninteractive runners.
+    read_fd, write_fd = os.openpty()
+    with os.fdopen(read_fd, "rb", buffering=0) as output, os.fdopen(write_fd, "wb", buffering=0) as terminal:
+        recorder = subprocess.Popen(["xcrun", "simctl", "io", udid, "recordVideo", "--codec=h264",
+                                     str(folder / "screen.mp4")], stdout=terminal, stderr=terminal)
         try:
-            time.sleep(1.5)
-            if recorder.poll() is not None:
-                raise RuntimeError((folder / "record.log").read_text())
-            (folder / "start-time").write_text(str(start))
+            deadline = time.monotonic() + 60
+            message = b""
+            while b"Recording started" not in message:
+                if recorder.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"Simulator recorder did not start: {message!r}")
+                if select.select([output], [], [], 0.25)[0]:
+                    message += output.read(4096)
+                    log_path.write_bytes(message)
             temp = folder / "ready.tmp"
             temp.write_text(json.dumps(bounds))
             temp.rename(folder / "ready.json")
