@@ -7,10 +7,16 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image, ImageOps
+
+from spinlock.journal import JournalWriter, settings_for
+from spinlock.ride import Ride
+from spinlock.terrain import make_route
 
 
 def page_bounds(home):
@@ -56,6 +62,19 @@ def record(udid, folder):
     home = folder / "home.png"
     wait(home, 600)
     bounds = page_bounds(home)
+    if folder.name == "pass-1":
+        # Resume just before the setup preview so the simulator rides through the reported bend.
+        container = subprocess.check_output(["xcrun", "simctl", "get_app_container", udid,
+                                             "app.spinlock.ride", "data"], text=True).strip()
+        path = Path(container) / "Documents" / "exports" / f"kerber-forest-{time.time_ns()}.spin"
+        route = make_route("kerber", 0)
+        ride = Ride(elapsed=150, distance=route.length * 0.18 - 15, speed=7.5, watts=200, cadence=85)
+        now = datetime.now(timezone.utc)
+        args = SimpleNamespace(route="kerber", workout=None, ftp=None, mass=85, cda=0.32,
+                               demo=True, trainer=None, hr=None)
+        settings = settings_for(args, route.name, 0, None, path.with_suffix(".gpx"), now - timedelta(seconds=ride.elapsed))
+        with JournalWriter(path, settings) as writer:
+            writer.append(now, ride, segment=True)
     log_path = folder / "record.log"
     # A terminal makes simctl flush its readiness message even on noninteractive runners.
     read_fd, write_fd = os.openpty()

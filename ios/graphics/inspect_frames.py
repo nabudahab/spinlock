@@ -9,6 +9,33 @@ import av
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
+from spinlock.sprites import LEAVES, NEEDLES, tint
+from spinlock.world import WOODS_TONES
+
+
+FOLIAGE = {tint(rgb, haze): tag for tag, palettes in ((1, (*LEAVES, NEEDLES)), (2, (WOODS_TONES,)))
+           for palette in palettes for rgb in palette for haze in range(9)}
+
+
+def inspect_canopy(image, bounds, road_height):
+    """Look for long vertical cuts between a crown and the forest behind it in a lossless display capture."""
+    x, y, w, h = bounds
+    left, right = round(image.width * x), round(image.width * (x + w))
+    top = round(image.height * (y + h * 36 / 600))
+    bottom = round(image.height * (y + h * (36 + road_height) / 600))
+    # Undo nearest-neighbour display scaling and measure runs in the engine's own pixels.
+    height = 2 * round(160 * (bottom - top) / (right - left))
+    scene = image.crop((left, top, right, bottom)).convert("RGB").resize((320, height), Image.Resampling.NEAREST)
+    tags = np.fromiter((FOLIAGE.get(rgb, 0) for rgb in scene.getdata()), np.uint8).reshape(height, 320)
+    borders = tags[:, 1:] + tags[:, :-1] == 3
+    runs = np.zeros(319, dtype=int)
+    longest = runs.copy()
+    for row in borders:
+        runs = np.where(row, runs + 1, 0)
+        longest = np.maximum(longest, runs)
+    cuts = [(int(x + 1), int(longest[x])) for x in np.flatnonzero(longest >= 20)]
+    return cuts, bool((tags == 1).any() and (tags == 2).any())
+
 
 def gallery(items, path, columns=3):
     sheet = Image.new("RGB", (columns * 380, ((len(items) + columns - 1) // columns) * 243), "#14231f")
@@ -53,14 +80,23 @@ def inspect(folder):
     ref_logo = region(home_pixels, bounds, logo_box)
     stills = {}
     cards = []
+    flags = []
+    canopy = {}
     for name in events:
         with Image.open(folder / f"{name}.png") as source:
             image = ImageOps.exif_transpose(source)
+            preview = name in ("home", "course", "back-from-settings", "returned")
+            if preview or name.startswith(("moving", "paused", "resumed")):
+                cuts, has_forest = inspect_canopy(image, bounds, 444 if preview else 504)
+                canopy[name] = cuts
+                if cuts:
+                    flags.append(f"{name}: vertical cut through foliage at {cuts} (column, height)")
+                if (name == "home" or (folder.name == "pass-1" and name == "moving")) and not has_forest:
+                    flags.append(f"{name}: could not identify the Kerber trees and forest backdrop")
             stills[name] = pixels(image, size)
             if not name.rsplit("-", 1)[-1].isdigit():
                 cards.append((name, ImageOps.contain(image.convert("RGB"), (372, 214))))
     gallery(cards, folder / "screens.jpg")
-    flags = []
     stable = {}
     for a, b in [("course", "back-from-settings"), ("paused", "paused-again")]:
         box = (4, 2, 956, 584)
@@ -157,7 +193,7 @@ def inspect(folder):
     result = dict(frames=len(metrics), seconds=round(previous_t or 0, 2), bounds=bounds,
                   moving_frames=counts, longest_motion_gaps_s=gaps, timeline=timeline, timed_screenshots=sample_changes,
                   static_changed_fraction=stable, blank_times=blanks, missing_logo_times=missing_logo,
-                  one_frame_jumps=flashes, flags=flags)
+                  one_frame_jumps=flashes, canopy_cuts=canopy, flags=flags)
     (folder / "review.json").write_text(json.dumps(result, indent=2))
     print(folder.name, result["frames"], "frames;", flags, flush=True)
     return flags

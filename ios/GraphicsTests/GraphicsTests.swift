@@ -64,7 +64,13 @@ final class GraphicsTests: XCTestCase {
             tap(540, 575)
             try shot("workouts")
             tap(370, pass == 2 ? 208 : 155)
-            tap(870, 576)
+            if pass == 1 {
+                tap(726, 575)  // Saved rides
+                tap(370, 155)  // Kerber forest journal supplied by the recorder
+                tap(370, 155)  // Resume ride
+            } else {
+                tap(870, 576)
+            }
             Thread.sleep(forTimeInterval: 1)
             try movingShots("moving", seconds: 7)
             tap(825, 557)

@@ -49,7 +49,7 @@ jobs:
         run: |
           mkdir -p build/graphics
           xcrun simctl bootstatus "$SIM_UDID" -b
-          python -u ios/graphics/record.py "$SIM_UDID" "$TEST_RUNNER_SPINLOCK_REVIEW" &
+          python -u -m ios.graphics.record "$SIM_UDID" "$TEST_RUNNER_SPINLOCK_REVIEW" &
           recorder=$!
           trap 'kill "$recorder" 2>/dev/null || true' EXIT
           set -o pipefail
@@ -58,7 +58,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/graphics/test.log | awk '/warning:|error:|Test Case|Executed|\*\* TEST/ {print; fflush()}'
           wait "$recorder"
       - name: Inspect the recordings
-        run: python ios/graphics/inspect_frames.py build/graphics
+        run: python -m ios.graphics.inspect_frames build/graphics
       - uses: actions/upload-artifact@v4
         if: always()
         with:
