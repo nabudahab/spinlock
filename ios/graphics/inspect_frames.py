@@ -44,7 +44,8 @@ def inspect(folder):
         stamp, name = line.split("\t")
         events[name] = float(stamp) - start
     bounds = json.loads((folder / "ready.json").read_text())
-    with Image.open(folder / "home.png") as home:
+    with Image.open(folder / "home.png") as source:
+        home = ImageOps.exif_transpose(source)
         size = (512, round(512 * home.height / home.width))
         home_pixels = pixels(home, size)
     logo_box = (12, 6, 158, 29)
@@ -53,7 +54,8 @@ def inspect(folder):
     stills = {}
     cards = []
     for name in events:
-        with Image.open(folder / f"{name}.png") as image:
+        with Image.open(folder / f"{name}.png") as source:
+            image = ImageOps.exif_transpose(source)
             stills[name] = pixels(image, size)
             cards.append((name, ImageOps.contain(image.convert("RGB"), (372, 214))))
     gallery(cards, folder / "screens.jpg")

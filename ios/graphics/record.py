@@ -8,12 +8,12 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 
 def page_bounds(home):
     with Image.open(home) as image:
-        rgb = np.asarray(image.convert("RGB"), dtype=np.int16)
+        rgb = np.asarray(ImageOps.exif_transpose(image).convert("RGB"), dtype=np.int16)
     height, width = rgb.shape[:2]
     orange = abs(rgb - np.array([255, 160, 100], dtype=np.int16)).max(axis=2) < 14
     header = orange[:height // 4, :width // 4]
