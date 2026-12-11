@@ -1,10 +1,12 @@
 import unittest
+from unittest.mock import patch
 
+from spinlock.ride import Ride
 from spinlock.scenery import COVERS, Side
-from spinlock.screen import PixelBuffer
-from spinlock.sprites import PAINTERS, Brush, colour
+from spinlock.screen import Canvas, PixelBuffer, _render_world_hd
+from spinlock.sprites import LEAVES, NEEDLES, PAINTERS, Brush, colour
 from spinlock.terrain import make_route
-from spinlock.world import GROUND, ROADS
+from spinlock.world import GROUND, ROADS, World
 
 COURSES = (("urban-sprawl", 5918), ("kerber", 6523), ("sugar-crash", 22633),
            ("nicotine", 58003), ("advanced", 67685), ("excommunicated", 167998))
@@ -54,6 +56,28 @@ class IndianaCourseTests(unittest.TestCase):
     def test_a_roadside_is_cover_backdrop_verge_and_tree_row(self):
         self.assertEqual(Side.parse("corn/open/5/line"), Side("corn", "open", 5.0, "line"))
         self.assertEqual(Side.parse("woods/woods/3"), Side("woods", "woods", 3.0, ""))
+
+    def test_kerber_forest_backdrop_leaves_the_nearest_crowns_intact(self):
+        route = make_route("kerber", 0)
+        leaves = {tone for palette in (*LEAVES, NEEDLES) for tone in palette}
+        for rows, offset in ((74, 0), (67, -3), (63, 3)):
+            with self.subTest(rows=rows, offset=offset):
+                ride = Ride(distance=route.length * 0.18 + offset)
+
+                def frame():
+                    return _render_world_hd(Canvas(320, rows), 0, rows, route, ride, True, landscape_only=True).px
+
+                scene = frame()
+                # Both verges here are continuous woods. Hide their walls to recover the
+                # silhouettes of the roadside trees, including where one tree hides another.
+                with patch.object(World, "_walls", return_value=[]):
+                    without_walls = frame()
+                for start, end in ((0, 160), (160, 320)):
+                    crown = [(x, y) for y, row in enumerate(without_walls)
+                             for x in range(start, end) if row[x] in leaves]
+                    self.assertTrue(crown, "expected foreground foliage on each side of the road")
+                    hidden = sum(scene[y][x] != without_walls[y][x] for x, y in crown)
+                    self.assertEqual(hidden, 0, "the forest wall covered part of a foreground crown")
 
     def test_scenery_along_the_course_and_across_the_lap_line(self):
         city = make_route("urban-sprawl", 0)

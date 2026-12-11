@@ -224,6 +224,9 @@ pub enum Wall {
 
 const WOODS_SPAN: f64 = 96.0;
 const WOODS_FULL: f64 = 15.5;
+// The outermost roadside trunks stand 3.5 m inside the woods. Leave room for
+// their crowns (up to about 9 m either side) before the continuous forest wall.
+const WOODS_BACKSET: f64 = 14.0;
 const WOODS_GRAIN: f64 = 0.25;
 const WOODS_REPEAT: i64 = 384; // int(96 / 0.25)
 const WOODS_ROWS: i64 = 62; // int(15.5 / 0.25)
@@ -1191,14 +1194,14 @@ impl<'a> World<'a> {
             let mut out = Vec::new();
             let woods = spec.cover == Cover::Woods;
             if woods {
-                out.push((Wall::Woods, fmax(6.0, spec.edge), WOODS_FULL));
+                out.push((Wall::Woods, fmax(6.0, spec.edge) + WOODS_BACKSET, WOODS_FULL));
             }
             let rail = woods || matches!(section.road, Road::Lane | Road::Path);
             out.push((if rail { Wall::Guardrail } else { Wall::Parapet }, 0.5, 1.1));
             return out;
         }
         match spec.cover {
-            Cover::Woods => vec![(Wall::Woods, spec.edge, WOODS_FULL)],
+            Cover::Woods => vec![(Wall::Woods, spec.edge + WOODS_BACKSET, WOODS_FULL)],
             Cover::Corn => vec![(Wall::Corn, spec.edge, 2.5)],
             Cover::Shops => vec![(if self.scene.city { Wall::Facade } else { Wall::Shopfront }, fmax(2.5, spec.edge), 1.0)],
             Cover::Pasture => vec![(Wall::Fence, fmax(1.5, spec.edge - 0.5), 1.3)],
