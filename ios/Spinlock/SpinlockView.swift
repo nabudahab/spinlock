@@ -76,7 +76,14 @@ final class SpinlockView: UIView {
         super.layoutSubviews()
         // The page fills the screen, stretched across; letters and sprites keep their shape (Page.squeeze).
         // Only the sides clear the camera cut-out; the home indicator hides itself.
-        area = bounds.inset(by: UIEdgeInsets(top: 0, left: safeAreaInsets.left, bottom: 0, right: safeAreaInsets.right))
+        var room = bounds.inset(by: UIEdgeInsets(top: 0, left: safeAreaInsets.left, bottom: 0, right: safeAreaInsets.right))
+        // A screen squarer than the page (an iPad) would squeeze the layout across until text overflows
+        // its boxes, so there the whole page shows unstretched, centred, with bands above and below.
+        let tallest = room.width * CGFloat(Page.H) / CGFloat(Page.W)
+        if room.height > tallest {
+            room = CGRect(x: room.minX, y: (room.midY - tallest / 2).rounded(.down), width: room.width, height: tallest.rounded(.down))
+        }
+        area = room
         // Draw at the display's resolution rather than enlarging a 960 x 600 bitmap unevenly.
         let scale = window?.screen.scale ?? UIScreen.main.scale
         app.page.resize(Int((area.width * scale).rounded()), Int((area.height * scale).rounded()))

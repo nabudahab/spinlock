@@ -57,6 +57,14 @@ final class ScreensTests: XCTestCase {
         let data = try XCTUnwrap(Bundle.main.url(forResource: "data", withExtension: nil), "the app bundle has no data folder")
         app = App(FakeHost(), data, exports, dir.appendingPathComponent(Settings.FILE),
                   dir.appendingPathComponent("workouts", isDirectory: true))
+        // The home screen on other shapes of screen, as SpinlockView sizes the page for them.
+        for (name, w, h) in [("home-iphone-se", 1334, 750),         // 16:9, no cut-out
+                             ("home-iphone-max", 2442, 1290),       // iPhone 16 Pro Max clear of the cut-out
+                             ("home-iphone-max-full", 2796, 1290),  // the same, edge to edge
+                             ("home-ipad", 2360, 1475)] {           // iPad Air: the whole page, unstretched
+            app.page.resize(w, h)
+            try shot(name)
+        }
         // An iPhone 16 Pro in landscape, clear of the camera cut-out: 734 x 393 points at 3 pixels a point.
         app.page.resize(2202, 1179)
         try shot("home")
