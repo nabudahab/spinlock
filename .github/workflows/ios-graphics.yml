@@ -1,0 +1,66 @@
+name: iOS graphics review
+
+on:
+  push:
+    branches: [ios-visual-review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: macos-15
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { shape: compact, model: "iPhone SE (3rd generation)" }
+          - { shape: wide, model: "iPhone 16 Pro Max" }
+          - { shape: tablet, model: "iPad Air 11-inch (M2)" }
+    name: ${{ matrix.model }}
+    env:
+      MODEL: ${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot simulator
+        run: |
+          udid=$(xcrun simctl create Graphics "$MODEL")
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare simulator app and recording tools
+        run: |
+          brew install xcodegen
+          python -m pip install --only-binary=:all: pillow numpy av
+          cargo build --manifest-path ios/rust/Cargo.toml --release --locked --target aarch64-apple-ios-sim
+          (cd ios && xcodegen)
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+      - name: Capture three tours
+        env:
+          TEST_RUNNER_SPINLOCK_REVIEW: ${{ github.workspace }}/build/graphics
+        run: |
+          mkdir -p build/graphics
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          python -u ios/graphics/record.py "$SIM_UDID" "$TEST_RUNNER_SPINLOCK_REVIEW" &
+          recorder=$!
+          trap 'kill "$recorder" 2>/dev/null || true' EXIT
+          set -o pipefail
+          xcodebuild test -project ios/Spinlock.xcodeproj -scheme SpinlockGraphics \
+            -destination "id=$SIM_UDID" -derivedDataPath build/dd -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/graphics/test.log | awk '/warning:|error:|Test Case|Executed|\*\* TEST/ {print; fflush()}'
+          wait "$recorder"
+      - name: Inspect the recordings
+        run: python ios/graphics/inspect_frames.py build/graphics
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graphics-${{ matrix.shape }}
+          path: build/graphics

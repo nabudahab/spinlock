@@ -54,6 +54,15 @@ targets:
       - path: SpinlockTests
     dependencies:
       - target: Spinlock
+  SpinlockGraphicsTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [GraphicsTests]
+    dependencies:
+      - target: Spinlock
+    settings:
+      base:
+        TEST_TARGET_NAME: Spinlock
 schemes:
   Spinlock:
     build:
@@ -62,3 +71,9 @@ schemes:
     test:
       targets:
         - SpinlockTests
+  SpinlockGraphics:
+    build:
+      targets:
+        Spinlock: all
+    test:
+      targets: [SpinlockGraphicsTests]
