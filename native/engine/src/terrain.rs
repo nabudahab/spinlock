@@ -206,13 +206,73 @@ pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64) 
     let power = fmax(0.0, power_w) * 0.97;
     let steps = (dt / 0.1).ceil();
     let step = dt / steps;
+    let tau = step / mass_kg;
+    let a = tau * drag;
+    let p = tau * power;
+    let r_step = tau * resistance;
     let mut distance = 0.0;
     for _ in 0..steps as i64 {
-        let acceleration = (power / fmax(speed, 1.5) - resistance - drag * speed * speed) / mass_kg;
-        let next_speed = fmax(0.0, speed + acceleration * step);
-        let moving_time = if acceleration < 0.0 { step.min(-speed / acceleration) } else { step };
-        distance += (speed + next_speed) * 0.5 * moving_time;
+        let c = r_step - speed;
+        let next_speed = if p <= 0.0 {
+            if c >= 0.0 {
+                if speed > 0.0 {
+                    let decel = (resistance + drag * speed * speed) / mass_kg;
+                    distance += 0.5 * speed * step.min(speed / decel);
+                    speed = 0.0;
+                }
+                continue;
+            }
+            (-2.0 * c) / (1.0 + (1.0 - 4.0 * a * c).sqrt())
+        } else {
+            let root = (c * c + 4.0 * p).sqrt();
+            let mut v = if c >= 0.0 { (2.0 * p) / (c + root) } else { 0.5 * (-c + root) };
+            if a > 0.0 {
+                for _ in 0..12 {
+                    let f = ((a * v + 1.0) * v + c) * v - p;
+                    let df = (3.0 * a * v + 2.0) * v + c;
+                    let dv = f / df;
+                    v -= dv;
+                    if dv.abs() <= 1e-12 * v {
+                        break;
+                    }
+                }
+            }
+            v
+        };
+        distance += (speed + next_speed) * 0.5 * step;
         speed = next_speed;
     }
     (speed, distance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advance;
+
+    #[test]
+    fn steep_climb_does_not_stall_and_reaches_equilibrium() {
+        let angle = 0.15f64.atan();
+        let resistance = 85.0 * 9.80665 * (angle.sin() + 0.004 * angle.cos());
+        let drag = 0.5 * 1.225 * 0.32;
+        for initial in [4.0, 0.0] {
+            for watts in [50.0, 100.0, 150.0, 180.0] {
+                let (speed, distance) = advance(initial, watts, 0.15, 85.0, 60.0);
+                assert!(speed > 0.3, "stalled at {watts}W from {initial} m/s: {speed}");
+                assert!(distance > 20.0);
+                let balance = drag * speed.powi(3) + resistance * speed - watts * 0.97;
+                assert!(balance.abs() < 1e-2, "equilibrium error {balance}");
+            }
+        }
+    }
+
+    #[test]
+    fn coasting_and_downhill_from_rest() {
+        assert_eq!(advance(0.0, 0.0, 0.0, 85.0, 1.0), (0.0, 0.0));
+        assert_eq!(advance(0.0, 0.0, 0.08, 85.0, 1.0), (0.0, 0.0));
+        let (down_v, down_d) = advance(0.0, 0.0, -0.05, 85.0, 1.0);
+        assert!(down_v > 0.0 && down_d > 0.0);
+        let (stop_v, stop_d) = advance(5.0, 0.0, 0.05, 85.0, 100.0);
+        assert_eq!(stop_v, 0.0);
+        assert!(stop_d > 0.0 && stop_d < 30.0);
+    }
 }

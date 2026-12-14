@@ -1,6 +1,7 @@
 import math
 import unittest
 
+from spinlock.ride import Ride
 from spinlock.terrain import COURSE_KM, advance, make_route
 
 
@@ -111,6 +112,29 @@ class PhysicsTests(unittest.TestCase):
         speed, distance = advance(5, 0, 0.05, 85, 100)
         self.assertEqual(speed, 0)
         self.assertLess(distance, 30)
+
+    def test_steep_climb_never_stalls_under_positive_power(self):
+        # Moderate ERG power on a 15% pitch previously stalled because P / max(v, 1.5) < resistance.
+        for initial_speed in (4.0, 0.0):
+            for watts in (50, 100, 150, 180):
+                with self.subTest(initial_speed=initial_speed, watts=watts):
+                    speed, distance = advance(initial_speed, watts, 0.15, 85, 60)
+                    angle = math.atan(0.15)
+                    resistance = 85 * 9.80665 * (math.sin(angle) + 0.004 * math.cos(angle))
+                    drag = 0.5 * 1.225 * 0.32
+                    self.assertGreater(speed, 0.3)
+                    self.assertGreater(distance, 20)
+                    self.assertAlmostEqual(drag * speed**3 + resistance * speed, watts * 0.97, places=2)
+
+    def test_sugar_crash_bean_blossom_climb_in_erg_mode(self):
+        route = make_route("sugar-crash", 1)
+        ride = Ride(distance=20_400.0, speed=4.0)
+        min_speed = math.inf
+        for _ in range(2400):
+            ride.tick(route, 85.0, 0.25, (120, 85, 140))
+            min_speed = min(min_speed, ride.speed)
+        self.assertGreater(min_speed, 0.8)
+        self.assertGreater(ride.distance, 21_500.0)
 
 
 if __name__ == "__main__":

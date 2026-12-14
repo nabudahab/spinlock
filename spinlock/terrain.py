@@ -201,16 +201,40 @@ def advance(speed_mps: float, power_w: float, grade: float, mass_kg: float,
     # Force balance: drivetrain power (97% eff), rolling resistance (Crr=0.004), gravity and aero drag (air 1.225 kg/m³).
     angle = math.atan(grade)
     resistance = mass_kg * 9.80665 * (math.sin(angle) + 0.004 * math.cos(angle))
-    drag = 0.5 * 1.225 * cda
+    drag = max(0.0, 0.5 * 1.225 * cda)
     power = max(0.0, power_w) * 0.97
-    # Substeps bound integration error; regularize P/v to avoid infinite launch torque.
+    # Implicit (backward-Euler) substeps on m·v·dv/dt = P - R·v - D·v³ avoid the P/v
+    # singularity at rest without capping climbing force on steep grades.
     steps = math.ceil(dt / 0.1)
     step = dt / steps
+    tau = step / mass_kg
+    a = tau * drag
+    p = tau * power
+    r_step = tau * resistance
     distance = 0.0
     for _ in range(steps):
-        acceleration = (power / max(speed, 1.5) - resistance - drag * speed * speed) / mass_kg
-        next_speed = max(0.0, speed + acceleration * step)
-        moving_time = min(step, -speed / acceleration) if acceleration < 0 else step
-        distance += (speed + next_speed) * 0.5 * moving_time
+        c = r_step - speed
+        if p <= 0.0:
+            if c >= 0.0:
+                if speed > 0.0:
+                    decel = (resistance + drag * speed * speed) / mass_kg
+                    distance += 0.5 * speed * min(step, speed / decel)
+                    speed = 0.0
+                continue
+            next_speed = (-2.0 * c) / (1.0 + math.sqrt(1.0 - 4.0 * a * c))
+        else:
+            # Unique positive root of a·v³ + v² + c·v - p = 0; starting from the dragless
+            # quadratic root (where g(v) >= 0) makes Newton converge monotonically.
+            root = math.sqrt(c * c + 4.0 * p)
+            next_speed = (2.0 * p) / (c + root) if c >= 0.0 else 0.5 * (-c + root)
+            if a > 0.0:
+                for _ in range(12):
+                    f = ((a * next_speed + 1.0) * next_speed + c) * next_speed - p
+                    df = (3.0 * a * next_speed + 2.0) * next_speed + c
+                    dv = f / df
+                    next_speed -= dv
+                    if abs(dv) <= 1e-12 * next_speed:
+                        break
+        distance += (speed + next_speed) * 0.5 * step
         speed = next_speed
     return speed, distance
