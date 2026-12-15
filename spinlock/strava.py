@@ -33,6 +33,7 @@ AUTHORIZE = "https://www.strava.com/oauth/authorize"
 TOKEN = "https://www.strava.com/oauth/token"
 REVOKE = "https://www.strava.com/oauth/revoke"
 UPLOADS = "https://www.strava.com/api/v3/uploads"
+ACTIVITIES = "https://www.strava.com/api/v3/activities"
 ACTIVITY = "https://www.strava.com/activities/"
 SCOPE = "read,activity:write"  # read: the athlete's name for "Connected as"
 TIMEOUT = 60
@@ -145,8 +146,8 @@ def open_browser(url) -> bool:
         return False
 
 
-def _call(url, form=None, body=None, kind=None, token=None, basic=None, timeout=TIMEOUT):
-    """POST *form* or *body* (GET without either) and return the JSON reply."""
+def _call(url, form=None, body=None, kind=None, token=None, basic=None, timeout=TIMEOUT, method=None):
+    """POST *form* or *body* (GET without either), or send *method*, and return the JSON reply."""
     headers = {"Accept": "application/json"}
     if form is not None:
         body, kind = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
@@ -156,7 +157,7 @@ def _call(url, form=None, body=None, kind=None, token=None, basic=None, timeout=
         headers["Authorization"] = f"Bearer {token}"
     if basic:
         headers["Authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode()
-    request = urllib.request.Request(url, body, headers, method="GET" if body is None else "POST")
+    request = urllib.request.Request(url, body, headers, method=method or ("GET" if body is None else "POST"))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             reply = response.read()
@@ -440,7 +441,7 @@ def upload(gpx, patience=120, stop=None) -> str:
     body, kind = multipart({
         "data_type": "gpx.gz", "name": name.removeprefix("Virtual ride - "), "trainer": 1,
         # VirtualRide keeps a virtual ride on real roads off outdoor segment leaderboards.
-        "sport_type": "VirtualRide",
+        "activity_type": "VirtualRide", "sport_type": "VirtualRide",
         "external_id": gpx.stem, "description": "Ridden in Spinlock",
     }, gpx.name + ".gz", gzip.compress(gpx.read_bytes()))
     status = _api(data, UPLOADS, body=body, kind=kind)
@@ -452,8 +453,21 @@ def upload(gpx, patience=120, stop=None) -> str:
                 url = ACTIVITY + found.group(1) if found else "https://www.strava.com/athlete/training"
                 raise StravaError("This ride is already on Strava.", url=url)
             raise StravaError(f"Strava could not import the ride: {html.unescape(re.sub('<[^>]+>', '', error))}")
-        if status.get("activity_id"):
-            return ACTIVITY + str(status["activity_id"])
+        if activity_id := status.get("activity_id"):
+            url = ACTIVITY + str(activity_id)
+            # Strava's GPX uploader can fall back to outdoor Ride despite upload fields;
+            # explicitly set VirtualRide + trainer on the created activity.
+            try:
+                _api(data, f"{ACTIVITIES}/{activity_id}", method="PUT",
+                     body=json.dumps({"sport_type": "VirtualRide", "trainer": True}).encode(),
+                     kind="application/json", timeout=POLL_TIMEOUT)
+            except StravaError as exc:
+                raise StravaError(
+                    f"Uploaded to Strava, but could not mark it as a Virtual Ride ({exc}). "
+                    "Change its sport type on Strava so it stays off outdoor leaderboards.",
+                    exc.status, url=url,
+                ) from None
+            return url
         # Strava asks for at most one status check a second.
         if time.monotonic() > deadline or stop.wait(2):
             raise StravaError("Strava is still processing the ride. It should appear in your feed shortly.")

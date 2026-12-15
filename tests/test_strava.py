@@ -29,7 +29,7 @@ os.environ.setdefault("SPINLOCK_CONFIG_DIR", os.path.join(tempfile.gettempdir(),
 SECRET = "0123456789abcdef0123456789abcdef01234567"
 TOKENS = {"token_type": "Bearer", "access_token": "a1", "refresh_token": "r1", "expires_at": 4_000_000_000,
           "expires_in": 21600, "scope": "read activity:write", "athlete": {"firstname": "Ada", "lastname": "L"}}
-GPX = ('<?xml version="1.0" encoding="UTF-8"?>\n<gpx><trk><name>{name}</name><type>cycling</type><trkseg>\n'
+GPX = ('<?xml version="1.0" encoding="UTF-8"?>\n<gpx><trk><name>{name}</name><type>VirtualRide</type><trkseg>\n'
        '<trkpt lat="40.4" lon="-86.9"><ele>190.00</ele><time>2026-12-09T10:00:00.000Z</time></trkpt>\n'
        '</trkseg></trk></gpx>\n')
 
@@ -192,6 +192,7 @@ class StravaTests(Folder):
              "status": "Your activity is still being processed."},
             {"id": 98765432109, "id_str": "98765432109", "error": None, "activity_id": 555,
              "status": "Your activity is ready."},
+            {"id": 555, "sport_type": "VirtualRide", "trainer": True},
         )
         gpx = self.ride()
         pauses = Pauses()
@@ -201,6 +202,9 @@ class StravaTests(Folder):
         self.assertEqual(fake.requests[1].get_header("Authorization"), "Bearer a2")
         self.assertEqual(fake.requests[2].full_url, strava.UPLOADS + "/98765432109")
         self.assertEqual(fake.requests[2].get_method(), "GET")
+        self.assertEqual(fake.requests[3].full_url, strava.ACTIVITIES + "/555")
+        self.assertEqual(fake.requests[3].get_method(), "PUT")
+        self.assertEqual(json.loads(fake.requests[3].data.decode()), {"sport_type": "VirtualRide", "trainer": True})
         self.assertTrue(all(pause >= 1 for pause in pauses))
         self.assertEqual(strava.load()["refresh_token"], "r2")
 
@@ -214,9 +218,25 @@ class StravaTests(Folder):
         fields = {name: part.get_content().strip() for name, part in parts.items() if name != "file"}
         self.assertEqual(fields, {"data_type": "gpx.gz", "name": "Kerber Hill", "trainer": "1",
                                   "external_id": gpx.stem, "description": "Ridden in Spinlock",
-                                  "sport_type": "VirtualRide"})
+                                  "activity_type": "VirtualRide", "sport_type": "VirtualRide"})
         self.assertEqual(parts["file"].get_filename(), gpx.name + ".gz")
         self.assertEqual(gzip.decompress(parts["file"].get_payload(decode=True)), gpx.read_bytes())
+
+    def test_failed_virtual_ride_update_keeps_activity_url(self):
+        self.link()
+        self.serve({"id": 7, "id_str": "7", "error": None, "activity_id": 555}, 503)
+        with self.assertRaisesRegex(strava.StravaError, "could not mark it as a Virtual Ride") as caught:
+            strava.upload(self.ride())
+        self.assertEqual(caught.exception.url, "https://www.strava.com/activities/555")
+
+    def test_gpx_log_marks_track_as_virtual_ride(self):
+        from datetime import datetime, timezone
+        from spinlock.ride import GpxLog
+
+        gpx = self.folder / "virtual.gpx"
+        with GpxLog(gpx, "Kerber Hill", demo=False, start=datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)) as log:
+            log.count = 1  # keep the file on exit
+        self.assertIn("<type>VirtualRide</type>", gpx.read_text(encoding="utf-8"))
 
     def test_duplicate_and_processing_errors(self):
         self.link()
@@ -412,7 +432,8 @@ class StravaTests(Folder):
     def test_rejected_token_refreshes_once_then_asks_to_relink(self):
         self.link()
         fake = self.serve(401, {"access_token": "a2", "refresh_token": "r2", "expires_at": 4_000_000_000},
-                          {"id": 7, "id_str": "7", "error": None, "activity_id": 8})
+                          {"id": 7, "id_str": "7", "error": None, "activity_id": 8},
+                          {"id": 8, "sport_type": "VirtualRide", "trainer": True})
         self.assertTrue(strava.upload(self.ride()).endswith("/8"))
         self.assertEqual([r.get_header("Authorization") for r in (fake.requests[0], fake.requests[2])],
                          ["Bearer a0", "Bearer a2"])
@@ -443,7 +464,8 @@ class StravaTests(Folder):
 
     def test_command_line_upload_and_unlink(self):
         self.link()
-        self.serve({"id": 7, "id_str": "7", "error": None, "activity_id": 8})
+        self.serve({"id": 7, "id_str": "7", "error": None, "activity_id": 8},
+                   {"id": 8, "sport_type": "VirtualRide", "trainer": True})
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(main(["--strava-upload", str(self.ride())]), 0)

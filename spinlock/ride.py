@@ -82,7 +82,7 @@ class GpxLog:
                 '<gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1" creator="Spinlock" '
                 'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">\n'
                 f'<metadata><time>{utc_stamp(self.start)}</time></metadata>\n'
-                f'<trk><name>{escape(self.name)}</name><type>cycling</type><trkseg>\n'
+                f'<trk><name>{escape(self.name)}</name><type>VirtualRide</type><trkseg>\n'
             ).encode("utf-8"))
             self._close_xml()
         except BaseException:
