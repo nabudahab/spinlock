@@ -27,11 +27,11 @@ pub use screen::{render, render_world_hd};
 pub use terrain::{make_route, Route};
 pub use workout::{Step, Workout};
 
-/// Where the course tables live: `$SPINLOCK_DATA`, else the checkout's `spinlock/data`.
+/// Where the course tables live: `$SPINLOCK_DATA`, else the checkout's `data/`.
 pub fn default_data_dir() -> std::path::PathBuf {
     match std::env::var_os("SPINLOCK_DATA") {
         Some(dir) => dir.into(),
-        None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spinlock/data"),
+        None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
     }
 }
 
@@ -41,4 +41,11 @@ pub fn render_world(route: &Route, ride: &Ride, workout: Option<&Workout>, pause
     let mut c = Canvas::new(width, height + 1);
     let step = workout.map(|w| w.at(ride.elapsed));
     render_world_hd(&mut c, 1, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp))
+}
+
+/// Render only the 3D landscape (no TUI rider sprite) for the pixel-art GUI.
+pub fn render_world_landscape(route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, width: i64, height: i64, ftp: Option<f64>) -> PixelBuffer {
+    let mut c = Canvas::new(width, 0);
+    let step = workout.map(|w| w.at(ride.elapsed));
+    screen::render_scene(&mut c, 0, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp), true)
 }

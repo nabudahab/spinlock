@@ -1,7 +1,7 @@
 //! Ride state and the simulated sensors (`ride.py`).
 
 use crate::pymath::round_i;
-use crate::terrain::{advance, Route};
+use crate::terrain::{advance_with_cda, Route};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ride {
@@ -16,6 +16,17 @@ pub struct Ride {
 
 impl Ride {
     pub fn tick(&mut self, route: &Route, mass: f64, seconds: f64, telemetry: (Option<f64>, Option<f64>, Option<f64>)) {
+        self.tick_with_cda(route, mass, seconds, telemetry, 0.32);
+    }
+
+    pub fn tick_with_cda(
+        &mut self,
+        route: &Route,
+        mass: f64,
+        seconds: f64,
+        telemetry: (Option<f64>, Option<f64>, Option<f64>),
+        cda: f64,
+    ) {
         (self.watts, self.cadence, self.hr) = telemetry;
         if seconds <= 0.0 {
             return;
@@ -25,7 +36,7 @@ impl Ride {
         while remaining > 0.0 {
             let step = remaining.min(0.25);
             let grade = route.at(self.distance).grade;
-            let (speed, traveled) = advance(self.speed, watts, grade, mass, step);
+            let (speed, traveled) = advance_with_cda(self.speed, watts, grade, mass, step, cda);
             self.speed = speed;
             self.gain += route.gain_between(self.distance, self.distance + traveled);
             self.distance += traveled;
@@ -36,8 +47,8 @@ impl Ride {
 }
 
 pub struct DemoSensors {
-    power: f64,
-    pulse: f64,
+    pub power: f64,
+    pub pulse: f64,
 }
 
 impl Default for DemoSensors {

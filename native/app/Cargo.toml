@@ -1,0 +1,34 @@
+[package]
+name = "spinlock"
+version = "0.2.0"
+edition = "2021"
+description = "Spinlock: standalone native indoor cycling world for Bluetooth smart trainers"
+license = "MIT"
+
+[[bin]]
+name = "spinlock"
+path = "src/main.rs"
+
+[features]
+default = ["ble", "gui"]
+ble = ["dep:btleplug", "dep:tokio", "dep:futures-lite", "dep:uuid"]
+gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph"]
+
+[dependencies]
+spinlock-engine = { path = "../engine" }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+# Optional BLE transport (enabled by default)
+btleplug = { version = "0.13", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"], optional = true }
+futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
+uuid = { version = "1", default-features = false, optional = true }
+
+# Optional pixel-art GUI (enabled by default)
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"], optional = true }
+softbuffer = { version = "0.4", optional = true }
+ab_glyph = { version = "0.2", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

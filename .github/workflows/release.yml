@@ -1,13 +1,12 @@
 name: Release
 
-# One-file Spinlock executables (the Python app with the Rust engine inside) for each platform.
-# Pushing a tag like v0.1.0 publishes them as a GitHub release with native/release/README.md as the
-# notes. Other runs (packaging changes on main, or "Run workflow") keep them as artifacts only.
+# Pure Rust single-file Spinlock executables for Linux, macOS and Windows.
+# Pushing a tag like v0.2.0 publishes them as a GitHub release with native/release/README.md as the notes.
 on:
   push:
     tags: ["v*"]
     branches: [main]
-    paths: ["native/release/**", ".github/workflows/release.yml"]
+    paths: ["native/**", "data/**", "assets/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
@@ -28,24 +27,34 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install PyInstaller and Spinlock's dependencies
-        run: python -m pip install pyinstaller ".[gui]"
-      - name: Build
-        run: python native/release/build.py
-      - name: Smoke test
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev
+      - name: Test
+        run: cargo test --manifest-path native/Cargo.toml
+      - name: Build release binary
+        run: cargo build --release --manifest-path native/Cargo.toml --bin spinlock
+      - name: Smoke test and package
         shell: bash
         run: |
-          exe=build/release/spinlock
+          mkdir -p build/release
+          exe="native/target/release/spinlock"
           if [ -f "$exe.exe" ]; then exe="$exe.exe"; fi
+          ls -lh "$exe"
           "$exe" --engine-version
           "$exe" --demo --fast --duration 60 --route kerber --workout intervals --output smoke.gpx < /dev/null
           test -s smoke.gpx
+          grep -q "<type>VirtualRide</type>" smoke.gpx
           SDL_VIDEODRIVER=dummy "$exe" --gui --demo --duration 0.2 --output gui-smoke.gpx
           test -s gui-smoke.gpx
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "$exe" build/release/spinlock.exe
+            (cd build/release && 7z a "spinlock-${{ matrix.target }}.zip" spinlock.exe)
+          else
+            cp "$exe" build/release/spinlock
+            tar -C build/release -czf "build/release/spinlock-${{ matrix.target }}.tar.gz" spinlock
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: spinlock-${{ matrix.target }}

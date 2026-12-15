@@ -293,7 +293,21 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Read a bundled data table as `scenery.open_data` does: `<stem>.csv.gz` if it exists, else `<stem>.csv`.
+fn embedded_table(stem: &str) -> Option<&'static [u8]> {
+    match stem {
+        "advanced" => Some(include_bytes!("../../../data/advanced.csv.gz")),
+        "excommunicated" => Some(include_bytes!("../../../data/excommunicated.csv.gz")),
+        "kerber" => Some(include_bytes!("../../../data/kerber.csv.gz")),
+        "landmarks" => Some(include_bytes!("../../../data/landmarks.csv.gz")),
+        "nicotine" => Some(include_bytes!("../../../data/nicotine.csv.gz")),
+        "roadsides" => Some(include_bytes!("../../../data/roadsides.csv.gz")),
+        "sugar-crash" => Some(include_bytes!("../../../data/sugar-crash.csv.gz")),
+        "urban-sprawl" => Some(include_bytes!("../../../data/urban-sprawl.csv.gz")),
+        _ => None,
+    }
+}
+
+/// Read a bundled data table: `<stem>.csv.gz` or `<stem>.csv` in `data` if present, else embedded bytes.
 pub fn read_table(data: &Path, stem: &str) -> Result<String, String> {
     let gz = data.join(format!("{stem}.csv.gz"));
     if gz.exists() {
@@ -301,7 +315,15 @@ pub fn read_table(data: &Path, stem: &str) -> Result<String, String> {
         let text = gunzip(&bytes).map_err(|e| format!("{stem}.csv.gz: {e}"))?;
         return String::from_utf8(text).map_err(|e| format!("{stem}.csv.gz: {e}"));
     }
-    std::fs::read_to_string(data.join(format!("{stem}.csv"))).map_err(|e| format!("{stem}.csv: {e}"))
+    let csv = data.join(format!("{stem}.csv"));
+    if csv.exists() {
+        return std::fs::read_to_string(csv).map_err(|e| format!("{stem}.csv: {e}"));
+    }
+    if let Some(bytes) = embedded_table(stem) {
+        let text = gunzip(bytes).map_err(|e| format!("{stem}.csv.gz: {e}"))?;
+        return String::from_utf8(text).map_err(|e| format!("{stem}.csv.gz: {e}"));
+    }
+    Err(format!("{stem}.csv: not found"))
 }
 
 #[cfg(test)]
