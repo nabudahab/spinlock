@@ -23,7 +23,8 @@ BIKE_DATA = _uuid(0x2AD2)    # Indoor Bike Data characteristic
 FEATURE = _uuid(0x2ACC)      # Fitness Machine Feature bitmask
 CONTROL = _uuid(0x2AD9)      # Fitness Machine Control Point (write/indicate)
 STATUS = _uuid(0x2ADA)       # Fitness Machine Status notifications
-POWER_RANGE = _uuid(0x2AD8)  # Supported Power Range (min, max, increment)
+POWER_RANGE = _uuid(0x2AD8)       # Supported Power Range (min, max, increment)
+INCLINATION_RANGE = _uuid(0x2AD5)  # Supported Inclination Range (min, max, increment; 0.1%)
 HR_DATA = _uuid(0x2A37)      # Heart Rate Measurement characteristic
 IO_TIMEOUT = 8.0
 SCAN_TIMEOUT = 5.0
@@ -148,7 +149,7 @@ class Trainer:
     __slots__ = (
         "selector", "hr_selector", "_client", "_hr_client", "_samples",
         "_pending", "_lock", "_owns_control", "_running", "_mode",
-        "_power_range", "can_simulate", "control_issue", "control_lost",
+        "_power_range", "_grade_range", "can_simulate", "control_issue", "control_lost",
     )
 
     def __init__(self, trainer: str, heart_rate: str | None = None):
@@ -163,6 +164,7 @@ class Trainer:
         self._running = False
         self._mode = None
         self._power_range = None
+        self._grade_range = None
         self.can_simulate = False
         self.control_issue = None
         self.control_lost = False
@@ -292,6 +294,14 @@ class Trainer:
                 except (TrainerError, struct.error, ValueError) as exc:
                     self.control_issue = f"ERG unavailable: {exc}"
             self.can_simulate = bool(target & (1 << 13))
+            if self.can_simulate and services.get_characteristic(INCLINATION_RANGE):
+                try:
+                    data = await self._io(self._client.read_gatt_char(INCLINATION_RANGE), "Read inclination range")
+                    minimum, maximum, _ = struct.unpack("<hhH", data)
+                    if minimum <= maximum:
+                        self._grade_range = minimum / 1000, maximum / 1000
+                except (TrainerError, struct.error):
+                    pass  # optional; trainers without a readable range clamp internally
             if self.can_erg or self.can_simulate:
                 await self._io(self._client.start_notify(CONTROL, self._reply), "Control point subscription")
                 if services.get_characteristic(STATUS):
@@ -301,6 +311,7 @@ class Trainer:
         except (TrainerError, struct.error) as exc:
             self.control_issue = f"FTMS control unavailable: {exc}"
             self._power_range = None
+            self._grade_range = None
             self.can_simulate = False
 
     async def _command(self, data):
@@ -367,6 +378,9 @@ class Trainer:
         if not math.isfinite(grade_fraction) or not -3.2768 <= grade_fraction <= 3.2767:
             raise TrainerError("Grade outside FTMS representable range.")
         # FTMS grade unit is 0.01% (1e-4); crr=40 -> 0.0040, cw=51 -> 0.51 kg/m, wind=0.
+        if self._grade_range is not None:
+            low, high = self._grade_range
+            grade_fraction = min(high, max(low, grade_fraction))
         grade = round(grade_fraction * 10_000)
         await self._set_target(struct.pack("<BhhBB", _OP_SET_SIMULATION, 0, grade, 40, 51), "sim")
 

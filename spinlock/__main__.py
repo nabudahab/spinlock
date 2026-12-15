@@ -336,7 +336,8 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
                 delay = max(0, min(screen.frame_period, until_boundary) - (get_time() - previous_tick))
             await asyncio.sleep(0 if args.fast else delay)
             now = get_time()
-            dt = delay if args.fast else min(now - previous_tick, until_boundary)
+            # Cap real-time dt so OS sleep, window drags or BLE stalls never teleport the rider.
+            dt = delay if args.fast else min(max(0.0, now - previous_tick), until_boundary, 1.0)
             previous_tick = now
             telemetry = trainer.telemetry() if trainer else sensors.read(ride.elapsed, dt, target, grade)
             ride.tick(route, args.mass, dt, telemetry, args.cda)

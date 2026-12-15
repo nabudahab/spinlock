@@ -64,7 +64,7 @@ impl Workout {
         let remaining = self.ends[index] - elapsed_s;
         let watts = match (step.start_watts, step.end_watts) {
             (Some(a), Some(b)) => {
-                let fraction = 1.0 - remaining / step.duration;
+                let fraction = (1.0 - remaining / step.duration).clamp(0.0, 1.0);
                 Some(round_i(a + fraction * (b - a)))
             }
             _ => None,
@@ -88,5 +88,19 @@ impl Workout {
         }
         steps.push(c("Cooldown", 300.0, ftp * 0.45));
         Workout::new("Intervals", steps).expect("valid built-in workout")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Step, Workout};
+
+    #[test]
+    fn ramp_fraction_clamped_at_step_boundaries() {
+        let w = Workout::new("Tricky", vec![
+            Step { label: "Long".into(), duration: 1000.0, start_watts: Some(100.0), end_watts: Some(100.0), flat_road: false },
+            Step { label: "Ramp".into(), duration: 0.1, start_watts: Some(49.5), end_watts: Some(200.0), flat_road: false },
+        ]).unwrap();
+        assert_eq!(w.at(1000.0).watts, Some(50));
     }
 }

@@ -328,7 +328,7 @@ def settings_for(args, route_name, seed, workout, gpx: Path, start: datetime) ->
 
 class JournalWriter:
     """Append-only journal writer. A new journal is created exclusively; a resumed one is appended."""
-    __slots__ = ("path", "settings", "start", "file", "count")
+    __slots__ = ("path", "settings", "start", "file", "count", "_high")
 
     def __init__(self, path: Path, settings: dict | None = None):
         self.path = Path(path)
@@ -336,6 +336,7 @@ class JournalWriter:
         self.start = None
         self.file = None
         self.count = 0
+        self._high = (0, 0, 0, 0)
 
     def __enter__(self):
         if self.settings is None:
@@ -343,6 +344,10 @@ class JournalWriter:
             self.settings = journal.settings
             self.start = journal.start
             self.count = len(journal.samples)
+            if journal.samples:
+                last = journal.samples[-1]
+                self._high = (round(last.wall * 1000), round(last.elapsed * 1000),
+                              round(last.distance * 1000), round(last.gain * 100))
             # Drop any torn tail so new records stay aligned after the intact ones.
             self.file = self.path.open("r+b")
             self.file.truncate(journal.body + self.count * RECORD.size)
@@ -400,9 +405,13 @@ class JournalWriter:
         distance = ride.distance * 1000
         if not (math.isfinite(distance) and math.isfinite(ride.gain)):
             return
+        wall_ms = max(self._high[0], min(0xFFFFFFFF, round(wall)))
+        active_ms = max(self._high[1], min(0xFFFFFFFF, max(0, round(ride.elapsed * 1000))))
+        mm = max(self._high[2], min(0xFFFFFFFF, max(0, round(distance))))
+        cm = max(self._high[3], min(0xFFFFFFFF, max(0, round(ride.gain * 100))))
+        self._high = (wall_ms, active_ms, mm, cm)
         self.file.write(RECORD.pack(
-            SYNC, SEGMENT if segment else 0, min(0xFFFFFFFF, round(wall)), min(0xFFFFFFFF, round(ride.elapsed * 1000)),
-            min(0xFFFFFFFF, max(0, round(distance))), min(0xFFFFFFFF, max(0, round(ride.gain * 100))),
+            SYNC, SEGMENT if segment else 0, wall_ms, active_ms, mm, cm,
             _encode(ride.speed * 1000, MISSING16, MISSING16 - 1), _encode(ride.watts, MISSING16, MISSING16 - 1),
             _encode(ride.cadence, MISSING8, MISSING8 - 1), _encode(ride.hr, MISSING8, MISSING8 - 1)))
         self.count += 1

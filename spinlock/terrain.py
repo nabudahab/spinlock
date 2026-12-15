@@ -118,7 +118,7 @@ class Route:
     def gain_between(self, start: float, end: float) -> float:
         if end <= start:
             return 0.0
-        return self._ascent_at(end) - self._ascent_at(start)
+        return max(0.0, self._ascent_at(end) - self._ascent_at(start))
 
 
 def make_route(kind: str, seed: int) -> Route:

@@ -23,11 +23,19 @@ class Ride:
     def tick(self, route, mass, seconds, telemetry, cda=0.32):
         """Advance physics and route counters by *seconds* using latest (W, rpm, bpm)."""
         self.watts, self.cadence, self.hr = telemetry
-        grade = route.at(self.distance).grade
-        self.speed, traveled = advance(self.speed, self.watts or 0, grade, mass, seconds, cda)
-        self.gain += route.gain_between(self.distance, self.distance + traveled)
-        self.distance += traveled
-        self.elapsed += seconds
+        if seconds <= 0:
+            return
+        watts = self.watts or 0
+        remaining = seconds
+        # Re-sample the road grade at least every 0.25 s so a long tick never stays frozen on one slope.
+        while remaining > 0:
+            step = min(remaining, 0.25)
+            grade = route.at(self.distance).grade
+            self.speed, traveled = advance(self.speed, watts, grade, mass, step, cda)
+            self.gain += route.gain_between(self.distance, self.distance + traveled)
+            self.distance += traveled
+            self.elapsed += step
+            remaining -= step
 
 
 class DemoSensors:
@@ -42,7 +50,7 @@ class DemoSensors:
         effort = target if target is not None else 151 + 25 * sin(elapsed / 31) + 150 * grade
         self.power += (effort - self.power) * (1 - exp(-seconds / 3))
         self.pulse += (min(176, 83 + self.power * 0.31) - self.pulse) * (1 - exp(-seconds / 35))
-        return round(self.power + 2 * sin(elapsed)), round(82 + 4 * sin(elapsed / 9)), round(self.pulse)
+        return max(0, round(self.power + 2 * sin(elapsed))), round(82 + 4 * sin(elapsed / 9)), round(self.pulse)
 
 
 def utc_stamp(when):

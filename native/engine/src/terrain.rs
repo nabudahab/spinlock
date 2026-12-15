@@ -88,7 +88,7 @@ impl Route {
         if end <= start {
             return 0.0;
         }
-        self.ascent_at(end) - self.ascent_at(start)
+        fmax(0.0, self.ascent_at(end) - self.ascent_at(start))
     }
 }
 
@@ -196,13 +196,18 @@ pub fn rolling(seed: i64) -> Result<Route, String> {
 
 /// Integrate forward speed / distance; mass is rider + bike, grade a fraction (`terrain.advance`).
 pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64) -> (f64, f64) {
+    advance_with_cda(speed_mps, power_w, grade, mass_kg, dt, 0.32)
+}
+
+/// Integrate forward speed / distance with an explicit drag area `cda` in m² (`terrain.advance`).
+pub fn advance_with_cda(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64, cda: f64) -> (f64, f64) {
     let mut speed = fmax(0.0, speed_mps);
     if dt <= 0.0 {
         return (speed, 0.0);
     }
     let angle = grade.atan();
     let resistance = mass_kg * 9.80665 * (angle.sin() + 0.004 * angle.cos());
-    let drag = 0.5 * 1.225 * 0.32;
+    let drag = fmax(0.0, 0.5 * 1.225 * cda);
     let power = fmax(0.0, power_w) * 0.97;
     let steps = (dt / 0.1).ceil();
     let step = dt / steps;
@@ -247,7 +252,7 @@ pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64) 
 
 #[cfg(test)]
 mod tests {
-    use super::advance;
+    use super::{advance, advance_with_cda, make_route, COURSES};
 
     #[test]
     fn steep_climb_does_not_stall_and_reaches_equilibrium() {
@@ -274,5 +279,39 @@ mod tests {
         let (stop_v, stop_d) = advance(5.0, 0.0, 0.05, 85.0, 100.0);
         assert_eq!(stop_v, 0.0);
         assert!(stop_d > 0.0 && stop_d < 30.0);
+    }
+
+    #[test]
+    fn python_physics_parity_vectors() {
+        let cases = [
+            (0.0, 200.0, 0.0, 85.0, 1.0, 0.32, 1.983889935409328, 1.251850214034971),
+            (4.0, 100.0, 0.15, 85.0, 60.0, 0.32, 0.763400570651104, 50.946786628546704),
+            (0.0, 120.0, 0.15, 85.0, 10.0, 0.32, 0.91571930613624619, 8.7856380128267144),
+            (5.0, 0.0, 0.05, 85.0, 100.0, 0.32, 0.0, 22.449646815037276),
+            (0.0, 0.0, -0.05, 85.0, 1.0, 0.32, 0.45036296358544442, 0.2252239282706483),
+            (8.0, 200.0, 0.0, 83.0, 30.0, 0.25, 9.8151129983888943, 275.18602186655363),
+            (8.0, 200.0, 0.0, 83.0, 30.0, 0.4, 8.7071234116030283, 254.5839325124611),
+        ];
+        for (v0, pw, g, m, dt, cda, exp_v, exp_d) in cases {
+            let (v, d) = advance_with_cda(v0, pw, g, m, dt, cda);
+            assert!((v - exp_v).abs() < 1e-12, "v mismatch for {pw}W/{g}: {v} vs {exp_v}");
+            assert!((d - exp_d).abs() < 1e-11, "d mismatch for {pw}W/{g}: {d} vs {exp_d}");
+        }
+    }
+
+    #[test]
+    fn multilap_gain_between_is_never_negative() {
+        let data = crate::default_data_dir();
+        for &(slug, _) in COURSES {
+            let route = make_route(&data, slug, 7).unwrap();
+            let len = route.length;
+            for lap in 1..=30 {
+                let base = lap as f64 * len;
+                for (s, e) in [(base - 0.1, base), (base - 0.1, base + 0.1), (base, base + 0.1)] {
+                    let g = route.gain_between(s, e);
+                    assert!(g >= 0.0, "negative gain on {slug} lap {lap}: {g}");
+                }
+            }
+        }
     }
 }

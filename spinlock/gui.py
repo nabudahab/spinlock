@@ -165,6 +165,8 @@ class Window:
         self.fullscreen = False
         self.area = self.display.get_rect()
         self.fonts = {}
+        self._crank = 0.0
+        self._crank_elapsed = None
 
     def use_python(self, reason):
         if self.engine:
@@ -312,7 +314,17 @@ class Window:
             pixels = bytes(chain.from_iterable(chain.from_iterable(buffer.px)))
         scene = pg.image.frombuffer(pixels, (w, rows * 2), "RGB")
         pg.transform.scale(scene.convert(self.page), area.size, self.page.subsurface(area))
-        phase = 0 if paused else int(ride.elapsed * (ride.cadence or 0) / 15) % 4
+        if paused:
+            self._crank_elapsed = None
+            phase = 0
+        else:
+            if self._crank_elapsed is None or ride.elapsed < self._crank_elapsed:
+                self._crank = 0.0
+            else:
+                dt = min(ride.elapsed - self._crank_elapsed, 1.0)
+                self._crank = (self._crank + dt * (ride.cadence or 0) / 15) % 4
+            self._crank_elapsed = ride.elapsed
+            phase = int(self._crank) % 4
         sway = 0
         if not paused and route.at(ride.distance).grade >= .06 and (ride.watts or 0) >= 170:
             sway = (-2, 0, 2, 0)[phase]

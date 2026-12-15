@@ -230,12 +230,12 @@ fn demo(args: &[String]) {
         let _ = out.flush();
         std::thread::sleep(Duration::from_millis(100));
         let now = Instant::now();
-        let dt = (now - last).as_secs_f64();
+        let dt = (now - last).as_secs_f64().min(1.0);
         last = now;
         if !paused {
             let grade = route.at(ride.distance).grade;
             let telemetry = sensors.read(ride.elapsed, dt, target.map(|t| t as f64), grade);
-            ride.tick(&route, 75.0, dt, telemetry);
+            ride.tick(&route, 83.0, dt, telemetry);
             if ride.elapsed >= seconds || workout.as_ref().is_some_and(|w| ride.elapsed >= w.duration()) {
                 break;
             }

@@ -62,7 +62,7 @@ class Workout:
         remaining = self._ends[index] - elapsed_s
         watts = None
         if step.start_watts is not None:
-            fraction = 1 - remaining / step.duration
+            fraction = min(1.0, max(0.0, 1 - remaining / step.duration))
             watts = round(step.start_watts + fraction * (step.end_watts - step.start_watts))
         return StepView(step.label, watts, remaining, index, step.flat_road)
 
