@@ -4,6 +4,7 @@ A painter receives a Brush already placed and scaled for one spot beside the roa
 every sprite is described once in real dimensions and shrinks correctly with distance.
 """
 from functools import lru_cache
+from collections import OrderedDict
 import math
 
 CAR_TONES = ((176, 44, 44), (220, 222, 226), (52, 76, 128), (40, 42, 48))
@@ -226,7 +227,7 @@ BLOBS = (
 )
 SHAPES = {"oak": (1.02, 0.30), "maple": (0.80, 0.30), "street": (0.74, 0.42), "bush": (1.35, 0.0)}
 _MAX_TREES = 128
-_TREES = {}
+_TREES = OrderedDict()
 
 
 class Stamp:
@@ -286,18 +287,23 @@ class Stamp:
 
 def _tree_stamp(kind, variant, h, level, sun_left):
     lit_side = -1 if sun_left else 1
-    dark, mid, lit = (tint(c, level) for c in (NEEDLES if kind == "pine" else LEAVES[variant % 3]))
+    leaves = NEEDLES if kind == "pine" else LEAVES[variant % 3]
+    dark, mid, lit = (tint(c, level) for c in leaves)
+    deep = tint(shade(leaves[0], 0.30), level)
     if kind == "bush":
-        dark, mid = mid, tint(shade(LEAVES[variant % 3][1], 0.5, LEAVES[variant % 3][2]), level)
+        deep, dark, mid = dark, mid, tint(shade(leaves[1], 0.5, leaves[2]), level)
     bark, bark_shade = tint(BARK, level), tint(BARK_SHADE, level)
+    bark_deep = tint(shade(BARK_SHADE, 0.25), level)
     if kind == "pine":
         half = max(1.0, h * 0.21)
         stamp = Stamp(int(half * 2) + 5, h)
         trunk = max(1, int(h * 0.10))
+        thick = max(1, int(h * 0.04))
         for y in range(h - trunk, h):
-            stamp.dot(stamp.cx, y, bark_shade)
+            for dx in range(thick):
+                stamp.dot(stamp.cx - thick // 2 + dx, y, bark if thick > 1 and (dx == 0) == sun_left else bark_shade)
         crown = h - trunk
-        tiers = 3 if h < 14 else 4 if h < 30 else 5
+        tiers = 3 if h < 14 else 4 if h < 30 else 5 if h < 90 else 6
         for dy in range(crown):
             f = (dy + 1) / crown
             saw = (f * tiers) % 1.0
@@ -306,7 +312,15 @@ def _tree_stamp(kind, variant, h, level, sun_left):
                 sunny = dx * lit_side > 0
                 tone = lit if sunny and abs(dx) >= reach * 0.5 else mid if sunny or dx == 0 else dark
                 if saw < 0.16 and reach > 1 and dy > 2:
-                    tone = dark
+                    tone = deep if h >= 36 and not sunny else dark
+                elif h >= 36:
+                    k = hash2((dx + 64) // 2 * 7 + variant, dy // 2 * 11)
+                    if tone is lit and k % 4 == 0:
+                        tone = mid
+                    elif tone is mid and k % 6 == 0:
+                        tone = dark
+                    elif tone is dark and k % 5 == 0:
+                        tone = deep if not sunny else mid
                 stamp.dot(stamp.cx + dx, dy, tone)
         return stamp.seal()
     aspect, stem = SHAPES.get(kind, SHAPES["oak"])
@@ -319,7 +333,14 @@ def _tree_stamp(kind, variant, h, level, sun_left):
     thick = max(1, int(h * 0.06))
     for y in range(h - trunk, h):
         for dx in range(thick):
-            stamp.dot(cx - thick // 2 + dx, y, bark if thick > 1 and (dx == 0) == sun_left else bark_shade)
+            if thick <= 2:
+                tone = bark if thick > 1 and (dx == 0) == sun_left else bark_shade
+            else:
+                lit_edge = (dx < max(1, thick // 3)) if sun_left else (dx >= thick - max(1, thick // 3))
+                far_edge = (dx == thick - 1) if sun_left else (dx == 0)
+                grain = hash2(dx * 5 + variant, y // 2 * 7) % 5 == 0
+                tone = bark if lit_edge and not grain else bark_deep if far_edge or grain else bark_shade
+            stamp.dot(cx - thick // 2 + dx, y, tone)
     if h < 7:
         stamp.disc(cx, cy, rx, ry, dark)
         stamp.disc(cx + lit_side * rx * 0.2, cy - ry * 0.2, rx * 0.62, ry * 0.6, mid)
@@ -336,36 +357,70 @@ def _tree_stamp(kind, variant, h, level, sun_left):
             dx *= lit_side
         stamp.disc(cx + dx * rx, cy + dy * ry, r * rx, r * ry, tones[tone])
     if h >= 14:
-        for y in range(min(stamp.h, int(crown) + 1)):
+        leaf = 1 if h < 52 else 2
+        y_hi, y_mid = cy - ry * 0.30, cy + ry * 0.10
+        y_dk, y_lo = cy + ry * 0.42, cy + ry * 0.72
+        v19, v5 = variant * 19, variant * 5
+        w1 = stamp.w - 1
+        for y in range(min(stamp.h, int(crown) + 2)):
             row = stamp.px[y]
-            for x in range(stamp.w - 1):
+            gy_key = (y // leaf) * 11 + v5
+            y5 = y * 5
+            above_hi = y > y_hi
+            below_mid = y < y_mid
+            below_dk = y < y_dk
+            below_lo = y < y_lo
+            prev_gx = -1
+            k = 0
+            for x in range(w1):
                 tone = row[x]
-                if tone is mid:
-                    k = hash2(x // 2 * 7 + variant, y * 5)
-                    if k % 9 == 0:
+                if tone is None:
+                    continue
+                gx = x if leaf == 1 else x >> 1
+                if gx != prev_gx:
+                    prev_gx = gx
+                    k = hash2(gx * 7 + v19, gy_key)
+                if tone is lit:
+                    if k % 4 == 0 or (above_hi and k % 3 == 0 and hash2(x * 3 + variant, y5) % 2 == 0):
+                        row[x] = mid
+                elif tone is mid:
+                    if k % 6 == 0:
                         row[x] = dark
-                    elif k % 11 == 1 and y < cy:
+                    elif below_mid and k % 9 == 1:
                         row[x] = lit
-                elif tone is dark and hash2(x // 2 * 3 + variant, y * 7) % 8 == 0 and y < cy + ry * 0.5:
-                    row[x] = mid
+                    elif leaf > 1 and k % 11 == 3 and hash2(x * 3 + variant, y5) % 2 == 0:
+                        row[x] = dark
+                elif tone is dark:
+                    if below_dk:
+                        if k % 7 == 0:
+                            row[x] = mid
+                        elif k % 5 == 0:
+                            row[x] = deep
+                    else:
+                        if k % 3 == 0 or (leaf > 1 and k % 5 == 1 and hash2(x * 3 + variant, y5) % 2 == 0):
+                            row[x] = deep
+                        elif below_lo and k % 11 == 0:
+                            row[x] = mid
     return stamp.seal()
 
 
 def draw_tree(pb, x, base, m, kind, seed, level, sun_left=True):
     tall = {"oak": 10.5 + seed % 5, "maple": 7.5 + seed % 4, "pine": 9.0 + seed % 6,
             "bush": 1.8 + (seed % 3) * 0.5, "street": 6.0}.get(kind, 9.0)
-    h = min(150, int(tall * m + 0.5))
+    h = min(240, int(tall * m + 0.5))
     cx, base = int(round(x)), int(round(base))
     if h < 2:
         pb.set_px(cx, base, tint(LEAVES[seed % 3][0], level))
         return
     # Quantize tall stamps and cap cache size to keep Raspberry Pi RAM usage small.
-    qh = h if h <= 24 else ((h + 1) & ~1) if h <= 64 else ((h + 2) & ~3)
+    qh = h if h <= 24 else ((h + 1) & ~1) if h <= 64 else ((h + 2) & ~3) if h <= 140 else ((h + 4) & ~7)
     key = (kind, seed % 3, qh, level, sun_left)
     stamp = _TREES.get(key)
-    if stamp is None:
+    if stamp is not None:
+        _TREES.move_to_end(key)
+    else:
         if len(_TREES) >= _MAX_TREES:
-            del _TREES[next(iter(_TREES))]
+            _TREES.popitem(last=False)
         stamp = _TREES[key] = _tree_stamp(kind, seed % 3, qh, level, sun_left)
     if h >= 10 and kind != "bush":
         pb.fill_ellipse(cx + (h * 0.14 if sun_left else -h * 0.14), base + 0.6, h * 0.30, max(1.0, h * 0.045),
@@ -582,9 +637,26 @@ _static("firehouse", 8, 8, 9, (
     *(("B", bay, 0, bay + 4.0, 4.2, (190, 44, 44)) for bay in (-7.5, -2.0, 3.5)),
 ), "brick")
 
-_static("fountain", 3, 11, 5, (
-    *(("B", x - 0.5, 0, x + 0.5, 10.5 - abs(x) * 0.6, (206, 200, 186)) for x in (-3.0, -1.0, 1.0, 3.0)),
-    ("B", -4.5, 0, 4.5, 0.7, (176, 190, 198)),
+_static("fountain", 3, 4.5, 4, (
+    ("B", -3.4, 0, 3.4, 0.7, (194, 186, 170)), ("B", -3.2, 0.65, 3.2, 0.85, (112, 166, 198)),
+    ("B", -0.55, 0.7, 0.55, 2.8, (186, 174, 152)), ("B", -1.4, 1.7, 1.4, 2.05, (176, 160, 132)),
+    ("B", -0.9, 2.7, 0.9, 2.95, (186, 174, 152)), ("D", 0, 3.55, 0.7, 0.65, (230, 240, 246)),
+    ("D", 0, 3.35, 0.45, 0.45, (176, 212, 232)),
+))
+
+# Purdue Engineering Fountain: circular wall, curved wings, four tapered concrete pylons and tall spray.
+_static("eng_fountain", 4, 12.5, 8.5, (
+    ("B", -7.8, 0, 7.8, 1.25, (218, 212, 198)), ("B", -7.8, 1.15, 7.8, 1.38, (234, 228, 214)),
+    *(("B", x - 0.25, 0.45, x + 0.25, 0.82, (124, 120, 112)) for x in (-6.6, -5.0, -3.4, -1.8, 1.8, 3.4, 5.0, 6.6)),
+    ("R", -7.2, -2.0, 1.25, 4.4, (212, 206, 192), 4.2, 0.0),
+    ("R", 2.0, 7.2, 1.25, 4.4, (200, 194, 180), 0.0, 4.2),
+    ("R", -3.6, -1.5, 1.25, 11.4, (226, 220, 206), 0.65, 0.15),
+    ("R", -1.8, -0.5, 1.25, 10.6, (210, 204, 190), 0.3, 0.25),
+    ("R", 0.5, 1.8, 1.25, 10.6, (206, 200, 186), 0.25, 0.3),
+    ("R", 1.5, 3.6, 1.25, 11.4, (218, 212, 198), 0.15, 0.65),
+    ("B", -0.65, 1.25, 0.65, 3.8, (172, 174, 176)),
+    ("R", -0.9, 0.9, 3.6, 10.2, (238, 244, 248), 0.72),
+    ("R", -0.55, 0.55, 3.8, 9.6, (192, 222, 238), 0.42),
 ))
 
 _static("tower", 4, 30, 3, (
@@ -997,8 +1069,125 @@ def _stone(b, seed, side):
     b.box(-0.35, 0, 0.35, 0.9 + (seed % 3) * 0.25, (208, 206, 198) if seed % 3 else (152, 152, 150))
 
 
+@painter("bench", depth=0.5, height=1.0, half=1.2)
+def _bench(b, seed, side):
+    if seed == 1:
+        # Black curved welded wire-mesh campus bench (Centennial Mall & Stadium Mall).
+        iron, mesh, hi = (28, 32, 38), (52, 58, 66), (76, 82, 90)
+        b.boxes(((-1.05, 0.0, -0.90, 0.48, iron), (0.90, 0.0, 1.05, 0.48, iron),
+                 (-1.12, 0.38, 1.12, 0.54, iron), (-1.06, 0.42, 1.06, 0.50, mesh),
+                 (-1.10, 0.54, 1.10, 0.92, iron), (-1.04, 0.58, 1.04, 0.86, mesh),
+                 (-1.14, 0.46, -1.00, 0.70, hi), (1.00, 0.46, 1.14, 0.70, hi),
+                 (-0.08, 0.48, 0.08, 0.90, iron)))
+        return
+    wood, wood_dk, iron = (146, 98, 62), (112, 72, 44), (38, 40, 46)
+    b.boxes(((-1.05, 0.0, -0.88, 0.48, iron), (0.88, 0.0, 1.05, 0.48, iron),
+             (-1.12, 0.42, 1.12, 0.56, wood), (-1.12, 0.36, 1.12, 0.43, wood_dk),
+             (-1.10, 0.62, 1.10, 0.88, wood), (-1.10, 0.84, 1.10, 0.90, wood_dk),
+             (-1.08, 0.48, -0.96, 0.92, iron), (0.96, 0.48, 1.08, 0.92, iron)))
+
+
+@painter("bike_rack", depth=0.5, height=1.2, half=2.2)
+def _bike_rack(b, seed, side):
+    """Row of black inverted-U campus bike racks with parked bicycles."""
+    pad, iron, tire = (176, 172, 164), (32, 36, 42), (26, 28, 32)
+    frames = ((190, 48, 44), (44, 102, 176), (222, 178, 46), (48, 134, 82), (218, 220, 222))
+    b.box(-2.1, 0.0, 2.1, 0.10, pad)
+    for k in range(5):
+        rx = -1.6 + k * 0.8
+        b.boxes(((rx - 0.22, 0.08, rx - 0.14, 0.82, iron), (rx + 0.14, 0.08, rx + 0.22, 0.82, iron),
+                 (rx - 0.22, 0.74, rx + 0.22, 0.84, iron)))
+        if (seed + k) % 2 == 0:
+            col = frames[(seed + k * 3) % len(frames)]
+            b.disc(rx - 0.12, 0.34, 0.28, 0.28, tire)
+            b.disc(rx + 0.18, 0.34, 0.26, 0.26, tire)
+            b.line(rx - 0.12, 0.36, rx + 0.18, 0.78, col)
+            b.line(rx - 0.12, 0.72, rx + 0.18, 0.74, col)
+            b.box(rx - 0.22, 0.78, rx - 0.04, 0.88, tire)
+
+
+@painter("planter", depth=0.6, height=1.7, half=1.8)
+def _planter(b, seed, side):
+    """Campus landscape accents: limestone urn planter (0), mulched shrub/flower bed (1), trash bin + shrub (2)."""
+    kind = seed % 3
+    if kind == 0:
+        stone, stone_lt, stone_dk = (212, 206, 190), (232, 226, 210), (174, 168, 152)
+        b.boxes(((-0.78, 0.0, 0.78, 0.18, stone_dk), (-0.66, 0.18, 0.66, 0.96, stone),
+                 (-0.72, 0.88, 0.72, 1.02, stone_lt), (-0.42, 1.02, 0.42, 1.18, stone_dk)))
+        b.roof_shape(-0.74, 0.74, 1.18, 1.44, stone_lt, inset=-0.12)
+        b.disc(0.0, 1.50, 0.74, 0.30, (54, 108, 46))
+        for dx, dy, tone in ((-0.38, 1.56, (224, 72, 134)), (0.0, 1.62, (242, 114, 164)),
+                             (0.36, 1.54, (214, 58, 118)), (-0.18, 1.50, (240, 184, 58))):
+            b.disc(dx, dy, 0.22, 0.18, tone)
+    elif kind == 1:
+        mulch, leaf_dk, leaf_lt = (86, 60, 42), (44, 96, 40), (74, 134, 56)
+        b.box(-1.6, 0.0, 1.6, 0.20, mulch)
+        for dx, r, h in ((-0.95, 0.62, 0.66), (0.0, 0.74, 0.78), (0.95, 0.58, 0.62)):
+            b.disc(dx, 0.16 + h * 0.5, r, h * 0.52, leaf_dk)
+            b.disc(dx - 0.12, 0.22 + h * 0.55, r * 0.72, h * 0.36, leaf_lt)
+        bloom = (206, 224, 118) if (seed >> 2) % 3 == 0 else (232, 92, 144) if (seed >> 2) % 3 == 1 else (238, 178, 42)
+        for dx, dy in ((-1.05, 0.64), (-0.45, 0.78), (0.12, 0.84), (0.72, 0.68), (1.12, 0.56)):
+            b.disc(dx, dy, 0.15, 0.13, bloom)
+    else:
+        # Black hooded campus trash receptacle beside a compact clipped boxwood.
+        bin_c, bin_hi, trim = (30, 34, 40), (54, 58, 66), (48, 96, 56)
+        b.boxes(((-0.34, 0.0, 0.34, 0.92, bin_c), (-0.28, 0.10, -0.14, 0.86, bin_hi),
+                 (-0.38, 0.88, 0.38, 1.12, bin_hi), (-0.22, 0.92, 0.22, 1.04, (16, 18, 22)),
+                 (-0.32, 0.52, 0.32, 0.62, trim)))
+        b.disc(side * 0.88, 0.38, 0.56, 0.42, (46, 98, 42))
+        b.disc(side * 0.82, 0.48, 0.38, 0.26, (76, 134, 58))
+
+
+@painter("pier", depth=0.8, height=4.2, half=1.6)
+def _pier(b, seed, side):
+    """Indiana limestone campus gateway piers: '97 pillar (0), Purdue Mall acorn pier (1), Gateway arch pier (2)."""
+    stone, cap, dark = (208, 200, 182), (228, 222, 206), (156, 148, 134)
+    if seed == 1:
+        b.boxes(((-0.62, 0.0, 0.62, 0.24, dark), (-0.52, 0.24, 0.52, 1.38, stone),
+                 (-0.58, 1.32, 0.58, 1.50, cap), (-0.18, 0.70, 0.18, 0.96, (238, 232, 206))))
+        b.disc(0.0, 1.72, 0.34, 0.30, cap)
+        return
+    if seed == 2:
+        # Tall stepped buff Indiana limestone pier topped with bronze lantern (Gateway to the Future).
+        b.boxes(((-0.96, 0.0, 0.96, 0.65, dark), (-0.82, 0.65, 0.82, 5.4, stone),
+                 (0.42, 0.65, 0.82, 5.4, dark), (-0.92, 5.25, 0.92, 5.65, cap),
+                 (-0.52, 5.65, 0.52, 6.75, (250, 236, 182)),
+                 (-0.56, 5.65, -0.44, 6.75, (38, 40, 44)), (0.44, 5.65, 0.56, 6.75, (38, 40, 44)),
+                 (-0.62, 6.70, 0.62, 6.92, (38, 40, 44)), (-0.32, 6.92, 0.32, 7.18, (38, 40, 44))))
+        return
+    # Class of 1897 limestone entry pier + adjacent low limestone wall & wrought-iron fence wing.
+    b.boxes(((-0.78, 0.0, 0.78, 0.32, dark), (-0.64, 0.32, 0.64, 2.75, stone),
+             (0.32, 0.32, 0.64, 2.75, dark), (-0.78, 2.70, 0.78, 3.18, cap),
+             (-0.32, 2.15, 0.32, 2.48, (112, 82, 46))))
+    wx0, wx1 = (0.72, 2.5) if side > 0 else (-2.5, -0.72)
+    b.box(wx0, 0.0, wx1, 0.95, stone)
+    b.box(wx0, 0.88, wx1, 1.02, cap)
+    b.box(wx0, 1.72, wx1, 1.80, (30, 34, 38))
+    for k in range(5):
+        px = wx0 + 0.18 + k * 0.36
+        b.box(px - 0.04, 1.02, px + 0.04, 1.88, (30, 34, 38))
+
+
 @painter("lamp")
 def _lamp(b, seed, side):
+    if seed in (1, 2):
+        # Upright campus lantern post (black cast-iron column with warm glowing glass lantern top).
+        iron, glow, cap = (34, 38, 44), (252, 238, 184), (26, 30, 36)
+        b.boxes(((-0.22, 0.0, 0.22, 0.65, iron), (-0.11, 0.65, 0.11, 4.45, iron),
+                 (-0.30, 4.40, 0.30, 4.58, cap), (-0.24, 4.58, 0.24, 5.26, glow),
+                 (-0.26, 4.58, -0.18, 5.26, cap), (0.18, 4.58, 0.26, 5.26, cap),
+                 (-0.32, 5.24, 0.32, 5.42, cap), (-0.16, 5.42, 0.16, 5.62, cap),
+                 (-0.06, 5.62, 0.06, 5.80, cap)))
+        if seed == 2:
+            # Iconic Purdue twin overflowing magenta-pink petunia hanging baskets on dual iron brackets.
+            b.boxes(((-0.74, 3.62, 0.74, 3.74, cap), (-0.66, 3.35, -0.56, 3.66, cap),
+                     (0.56, 3.35, 0.66, 3.66, cap)))
+            for bx in (-0.60, 0.60):
+                b.disc(bx, 3.08, 0.44, 0.34, (48, 96, 42))
+                b.disc(bx, 3.16, 0.52, 0.40, (206, 52, 128))
+                b.disc(bx - 0.12, 3.24, 0.32, 0.24, (238, 108, 174))
+                b.disc(bx + 0.14, 3.04, 0.26, 0.22, (164, 34, 96))
+        return
     # Arm reaches towards the carriageway (-side) where the luminaire hangs.
     pole = (48, 50, 56)
     b.box(-0.12, 0, 0.12, 5.6, pole)

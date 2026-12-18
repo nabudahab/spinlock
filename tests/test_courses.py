@@ -1,10 +1,12 @@
 import unittest
+from unittest.mock import patch
 
+from spinlock.ride import Ride
 from spinlock.scenery import COVERS, Side
-from spinlock.screen import PixelBuffer
-from spinlock.sprites import PAINTERS, Brush, colour
+from spinlock.screen import Canvas, PixelBuffer, _render_world_hd, world_labels
+from spinlock.sprites import LEAVES, NEEDLES, PAINTERS, Brush, colour
 from spinlock.terrain import make_route
-from spinlock.world import GROUND, ROADS
+from spinlock.world import GROUND, ROADS, World, _is_mall, _mall_style
 
 COURSES = (("urban-sprawl", 5918), ("kerber", 6523), ("sugar-crash", 22633),
            ("nicotine", 58003), ("advanced", 67685), ("excommunicated", 167998))
@@ -146,6 +148,62 @@ class IndianaCourseTests(unittest.TestCase):
         PAINTERS["obelisk"](Brush(pb, 30.0, 75.0, 2.5, 0), 0, 1)
         top_y = round(75.0 - 23.5 * 2.5)
         self.assertEqual(pb.px[top_y][33], pb.px[0][0])  # outside +0.75m*2.5=+1.875px stays sky
+
+    def test_forest_backdrop_leaves_nearest_tree_crowns_intact(self):
+        leaves = {tone for palette in (*LEAVES, NEEDLES) for tone in palette}
+        for slug, dist in (("kerber", make_route("kerber", 0).length * 0.18), ("sugar-crash", 20560)):
+            route = make_route(slug, 0)
+            with self.subTest(slug=slug, dist=dist):
+                ride = Ride(distance=dist)
+
+                def frame():
+                    return _render_world_hd(Canvas(320, 84), 0, 84, route, ride, True, landscape_only=True).px
+
+                scene = frame()
+                with patch.object(World, "_walls", return_value=[]):
+                    without_walls = frame()
+                for start, end in ((0, 160), (160, 320)):
+                    crown = [(x, y) for y, row in enumerate(without_walls)
+                             for x in range(start, end) if row[x] in leaves]
+                    self.assertTrue(crown, "expected foreground foliage on each side of the road")
+                    hidden = sum(scene[y][x] != without_walls[y][x] for x, y in crown)
+                    self.assertEqual(hidden, 0, "the forest wall covered part of a foreground crown")
+
+    def test_purdue_memorial_mall_is_a_campus_walkway(self):
+        city = make_route("urban-sprawl", 0)
+        for d, expected in ((920, "memorial"), (1210, "centennial"), (1420, "purdue"), (1600, "stadium")):
+            section = city.scenery.at(d)
+            self.assertEqual(section.road, "path")
+            self.assertTrue(_is_mall(section))
+            self.assertEqual(_mall_style(section), expected)
+        hovde = [mark for _, mark in city.scenery.landmarks_ahead(1350, 120) if mark.label == "Hovde Hall"]
+        self.assertEqual(len(hovde), 1)
+        self.assertEqual(hovde[0].side, -1)
+        buf = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1210), False, landscape_only=True)
+        # No double-yellow road centerline on the Centennial Mall / Bell Tower bikeway.
+        center_band = [buf.px[y][x] for y in range(110, 168) for x in range(150, 170)]
+        self.assertNotIn((228, 188, 60), center_band)
+        # Lap 2 stays pixel-identical to Lap 1 (no drift between mall ground, walls, and decor).
+        lap1 = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1220), False, landscape_only=True).px
+        lap2 = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1220 + city.length), False, landscape_only=True).px
+        self.assertEqual(lap1, lap2)
+        # Gateway to the Future arch draws right before 1792 m and never projects behind once passed.
+        before_arch = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1780), False, landscape_only=True).px
+        self.assertIn((34, 38, 44), [before_arch[y][x] for y in range(25, 85) for x in range(110, 210)])
+        past_arch = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1795), False, landscape_only=True).px
+        arch_band = [past_arch[y][x] for y in range(15, 55) for x in range(120, 200)]
+        self.assertNotIn((34, 38, 44), arch_band)
+
+    def test_downtown_attica_labels_and_detailed_storefronts(self):
+        nic = make_route("nicotine", 0)
+        labels = [text for _, _, _, _, text, _, _ in world_labels(nic, Ride(distance=29750), 320, 84)]
+        self.assertIn("Devon Theatre", labels)
+        self.assertIn("Central National Bank & Trust", labels)
+        self.assertIn("W Mill St", labels)
+        # Far-setback TALL skyline towers (>160 m) must not get phantom roadside GUI captions.
+        adv = make_route("advanced", 0)
+        sky_labels = [text for _, _, _, _, text, _, _ in world_labels(adv, Ride(distance=18500), 320, 84)]
+        self.assertNotIn("Jamestown Water Tower", sky_labels)
 
 
 if __name__ == "__main__":

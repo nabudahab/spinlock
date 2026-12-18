@@ -14,7 +14,7 @@ import time
 from . import config, journal, strava
 from .bluetooth import scan_devices
 from .ride import Ride
-from .screen import Canvas, _render_world_hd, clock
+from .screen import Canvas, _render_world_hd, clock, world_labels
 from .terrain import COURSES, make_route
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -312,6 +312,8 @@ class Window:
             pixels = bytes(chain.from_iterable(chain.from_iterable(buffer.px)))
         scene = pg.image.frombuffer(pixels, (w, rows * 2), "RGB")
         pg.transform.scale(scene.convert(self.page), area.size, self.page.subsurface(area))
+        if area == ROAD and route.scenery:
+            self._world_labels(route, ride, w, rows, area, paused or bool(workout))
         phase = 0 if paused else int(ride.elapsed * (ride.cadence or 0) / 15) % 4
         sway = 0
         if not paused and route.at(ride.distance).grade >= .06 and (ride.watts or 0) >= 170:
@@ -319,6 +321,31 @@ class Window:
         blink = not paused and int(ride.elapsed * 3.5) % 2 == 0
         rider = self.riders[phase, blink]
         self.page.blit(rider, rider.get_rect(midbottom=(area.centerx + area.w//10 + sway, area.bottom-13)))
+
+    def _world_labels(self, route, ride, w, rows, area, has_banner):
+        """Draw up to three non-overlapping street blades, town boards and landmark captions."""
+        sx, sy = area.width / w, area.height / (rows * 2)
+        font = self.font(18)
+        taken, said = [], set()
+        top_min = area.top + (48 if has_banner else 10)
+        for _, _, lx, ly, text, ink, plate in world_labels(route, ride, w, rows):
+            if len(taken) == 3:
+                break
+            if text in said:
+                continue
+            surf = font.render(text, False, ink)
+            bw, bh = surf.get_width() + 14, surf.get_height() + 6
+            bx = max(area.left + 8, min(area.right - bw - 8, round(area.left + lx * sx - bw / 2)))
+            by = max(top_min, min(area.bottom - bh - 12, round(area.top + ly * sy - bh / 2)))
+            rect = pg.Rect(bx, by, bw, bh)
+            if any(rect.inflate(10, 8).colliderect(other) for other in taken):
+                continue
+            said.add(text)
+            taken.append(rect)
+            border = tuple(min(255, c + 44) for c in plate)
+            pg.draw.rect(self.page, plate, rect)
+            pg.draw.rect(self.page, border, rect, 1)
+            self.page.blit(surf, (bx + 7, by + 3))
 
     def profile(self, route, distance, x, y, width=207, height=28):
         """Cache the course silhouette. Only its position marker moves."""

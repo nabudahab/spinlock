@@ -510,6 +510,34 @@ def _draw_alpine_horizon(pb, hy, pan, period, d, sun_x):
                 px_buf[py][px] = ((34, 88, 54), (46, 108, 64), (58, 126, 74))[min(2, dy)]
 
 
+def _world_geometry(route, d, width, ph):
+    """Build perspective road view, compass heading, road curvature and centre/half projections."""
+    road_view = _RoadView(route, d, ph)
+    head = _heading(route, d)
+    turn_near = (_heading(route, d + 45) - head + math.pi) % math.tau - math.pi
+    turn_far = (_heading(route, d + 110) - head + math.pi) % math.tau - math.pi
+    curve = max(-1.0, min(1.0, (0.55 * turn_near + 0.45 * turn_far) / 0.65))
+
+    def middle(t):
+        return width * 0.5 + curve * ((1.0 - t) ** 2) * width * 0.30
+
+    def half(t):
+        return max(1.2, t * width * 0.34)
+
+    return road_view, head, curve, middle, half
+
+
+def world_labels(route, ride, width, rows):
+    """Return sorted landmark/sign captions in pixel-buffer coordinates for the GUI overlay."""
+    if not route.scenery:
+        return []
+    ph = rows * 2
+    d = ride.distance
+    road_view, _, _, middle, half = _world_geometry(route, d, width, ph)
+    stub = type("Size", (), {"w": width, "h": ph})()
+    return World(stub, road_view, route, d, ride.elapsed, middle, half, True).collect_labels()
+
+
 def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ftp=None, *, landscape_only=False):
     """Render the full 2x-resolution true-color pixel world and return the PixelBuffer."""
     W = c.w
@@ -517,12 +545,7 @@ def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ft
     ph = pb.h
     d = ride.distance
     grade = route.at(d).grade
-    road_view = _RoadView(route, d, ph)
-
-    head = _heading(route, d)
-    turn_near = (_heading(route, d + 45) - head + math.pi) % math.tau - math.pi
-    turn_far = (_heading(route, d + 110) - head + math.pi) % math.tau - math.pi
-    curve = max(-1.0, min(1.0, (0.55 * turn_near + 0.45 * turn_far) / 0.65))
+    road_view, head, curve, middle, half = _world_geometry(route, d, W, ph)
 
     hy = min(road_view.top, round(road_view.level))
     ground_h = ph - hy
@@ -561,12 +584,6 @@ def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ft
             pb.fill_ellipse(cx - 2.8 * sz, cy + 0.4 * sz, 3.6 * sz, 1.8 * sz, (242, 248, 255), 0.88)
             pb.fill_ellipse(cx + 2.6 * sz, cy + 0.5 * sz, 3.4 * sz, 1.7 * sz, (242, 248, 255), 0.88)
             pb.fill_ellipse(cx, cy - 0.4 * sz, 4.4 * sz, 2.2 * sz, (254, 254, 252), 0.94)
-
-    def middle(t):
-        return W * 0.5 + curve * ((1.0 - t) ** 2) * W * 0.30
-
-    def half(t):
-        return max(1.2, t * W * 0.34)
 
     sun_left = sun_x < W * 0.5
     world = World(pb, road_view, route, d, ride.elapsed, middle, half, sun_left) if route.scenery else None

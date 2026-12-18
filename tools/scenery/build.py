@@ -28,6 +28,30 @@ HILLY = {"sugar-crash"}
 OVERRIDES = {
     "urban-sprawl": [(0, 870, "shops"), (870, 2050, "campus"), (3850, 4900, "shops"), (5730, 5918, "shops")],
 }
+# Hand-verified Purdue campus mall stretches (road type, name, optional left/right cover) and landmark fixes,
+# preserved across future `build.py urban-sprawl` rebuilds.
+MALL_OVERRIDES = {
+    "urban-sprawl": [
+        (849, 1054, "path", "Memorial Mall", "lawn", "campus"),
+        (1054, 1366, "path", "Centennial Mall", "campus", "campus"),
+        (1366, 1470, "path", "Purdue Mall", "campus", "campus"),
+        (1470, 1798, "path", "Stadium Mall", "campus", "campus"),
+    ],
+}
+LANDMARK_OVERRIDES = {
+    "urban-sprawl": [
+        # (match_dist, match_side, match_kind, match_label, replacement_row_or_None)
+        (980, "left", "park_sign", "Founders Park", [980, "left", "park_sign", 6, "", "", "", "Memorial Mall"]),
+        (1123, "right", "warehouse", "", [1123, "right", "hall", 13, "huge/4", "red brick", "terracotta", "Wetherill Lab"]),
+        (1179, "left", "warehouse", "", [1179, "left", "hall", 19, "huge/3", "red brick", "terracotta", "Stanley Coulter Hall"]),
+        (1246, "left", "fountain", "", [1246, "left", "pond", 23, "small", "", "", ""]),
+        (1282, "right", "hall", "Wilmeth Active Learning Center", [1282, "right", "hall", 20, "huge/3", "red brick", "terracotta", "Wilmeth Active Learning Center"]),
+        (1435, "right", "hall", "Hovde Hall", [1418, "left", "hall", 32, "huge", "red brick and limestone", "terracotta", "Hovde Hall"]),
+        (1646, "left", "school", "Heine Pharmacy", [1646, "left", "hall", 27, "huge", "red brick", "terracotta", "Heine Pharmacy"]),
+        (1701, "left", "school", "Student Health Center", [1701, "left", "hall", 13, "large", "brick", "", "Student Health Center"]),
+        (None, "right", "hall", "Neil Armstrong Hall", [1715, "right", "hall", 18, "huge/3", "red brick", "grey", "Neil Armstrong Hall"]),
+    ],
+}
 ABBREVIATIONS = (("North ", "N "), ("South ", "S "), ("East ", "E "), ("West ", "W "), (" Road", " Rd"),
                  (" Street", " St"), (" Avenue", " Ave"), (" Boulevard", " Blvd"), (" Drive", " Dr"),
                  (" Highway", " Hwy"), ("County Road ", "CR "), ("State Road ", "SR "), (" Court", " Ct"),
@@ -797,6 +821,24 @@ def build(slug):
             # where the stream's sign already stands it says enough
         kept.append(f)
     features = kept
+
+    for start_m, end_m, road_kind, mall_name, left_cover, right_cover in MALL_OVERRIDES.get(slug, ()):
+        for i in range(count):
+            d_m = i * track.length / count
+            if start_m <= d_m < end_m:
+                road[i], name[i], poles[i] = road_kind, mall_name, "none"
+                sides["left"][i][0] = left_cover
+                sides["right"][i][0] = right_cover
+    for m_dist, m_side, m_kind, m_label, repl in LANDMARK_OVERRIDES.get(slug, ()):
+        if m_dist is None:
+            if not any(f[7] == m_label for f in features):
+                features.append(list(repl))
+            continue
+        for idx, f in enumerate(features):
+            if abs(f[0] - m_dist) <= 15 and f[1] == m_side and f[2] == m_kind and (not m_label or f[7] == m_label):
+                features[idx] = list(repl)
+                break
+    features.sort(key=lambda f: f[0])
 
     rows = []
     for i in range(count):
