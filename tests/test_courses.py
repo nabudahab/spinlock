@@ -1,12 +1,14 @@
+from bisect import bisect_right
+import math
 import unittest
 from unittest.mock import patch
 
 from spinlock.ride import Ride
-from spinlock.scenery import COVERS, Side
-from spinlock.screen import Canvas, PixelBuffer, _render_world_hd, world_labels
+from spinlock.scenery import COVERS, SURFACES, Side
+from spinlock.screen import Canvas, PixelBuffer, _render_world_hd, _world_geometry, world_labels
 from spinlock.sprites import LEAVES, NEEDLES, PAINTERS, Brush, colour
 from spinlock.terrain import make_route
-from spinlock.world import GROUND, ROADS, World, _is_mall, _mall_style
+from spinlock.world import GROUND, PLAN_GROUND, ROADS, World
 
 COURSES = (("urban-sprawl", 5918), ("kerber", 6523), ("sugar-crash", 22633),
            ("nicotine", 58003), ("advanced", 67685), ("excommunicated", 167998))
@@ -169,30 +171,94 @@ class IndianaCourseTests(unittest.TestCase):
                     hidden = sum(scene[y][x] != without_walls[y][x] for x, y in crown)
                     self.assertEqual(hidden, 0, "the forest wall covered part of a foreground crown")
 
-    def test_purdue_memorial_mall_is_a_campus_walkway(self):
+    def test_purdue_campus_is_drawn_from_its_ground_plan(self):
         city = make_route("urban-sprawl", 0)
-        for d, expected in ((920, "memorial"), (1210, "centennial"), (1420, "purdue"), (1600, "stadium")):
-            section = city.scenery.at(d)
-            self.assertEqual(section.road, "path")
-            self.assertTrue(_is_mall(section))
-            self.assertEqual(_mall_style(section), expected)
-        hovde = [mark for _, mark in city.scenery.landmarks_ahead(1350, 120) if mark.label == "Hovde Hall"]
-        self.assertEqual(len(hovde), 1)
-        self.assertEqual(hovde[0].side, -1)
-        buf = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1210), False, landscape_only=True)
-        # No double-yellow road centerline on the Centennial Mall / Bell Tower bikeway.
-        center_band = [buf.px[y][x] for y in range(110, 168) for x in range(150, 170)]
-        self.assertNotIn((228, 188, 60), center_band)
-        # Lap 2 stays pixel-identical to Lap 1 (no drift between mall ground, walls, and decor).
-        lap1 = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1220), False, landscape_only=True).px
-        lap2 = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1220 + city.length), False, landscape_only=True).px
-        self.assertEqual(lap1, lap2)
-        # Gateway to the Future arch draws right before 1792 m and never projects behind once passed.
-        before_arch = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1780), False, landscape_only=True).px
-        self.assertIn((34, 38, 44), [before_arch[y][x] for y in range(25, 85) for x in range(110, 210)])
-        past_arch = _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=1795), False, landscape_only=True).px
-        arch_band = [past_arch[y][x] for y in range(15, 55) for x in range(120, 200)]
-        self.assertNotIn((34, 38, 44), arch_band)
+        plan = city.scenery.plan
+        self.assertEqual((plan.start, plan.end), (849.0, 1808.0))
+        self.assertIsNone(make_route("kerber", 0).scenery.plan)
+        # Every copy of the ground covers the whole plan, edge to edge, in surfaces the renderer knows.
+        for step, cell, half, rows in plan.levels:
+            self.assertGreaterEqual(len(rows) * step, plan.end - plan.start)
+            for ends, codes in rows:
+                self.assertEqual(len(ends), len(codes))
+                self.assertEqual(ends[-1], half)
+                self.assertTrue(all(a < b for a, b in zip(ends, ends[1:])))
+                self.assertLess(max(codes), len(PLAN_GROUND))
+        self.assertEqual(len(SURFACES), len(PLAN_GROUND))
+
+        def under(station, right=None):
+            ends, codes = plan.ground(0, station)
+            right = plan.offset(station) if right is None else right
+            return SURFACES[codes[bisect_right(ends, right)]]
+
+        # The rider keeps to the paving the whole way: Memorial Mall's concrete bike path, Centennial
+        # Mall's asphalt lane, the pavers round the Engineering Fountain and Stadium Mall's walk.
+        self.assertEqual({under(d) for d in range(849, 1808)} - set("cbdpkyj"), set())
+        self.assertIn(under(950), "by")
+        self.assertEqual(under(1200), "d")
+        self.assertEqual(under(1385), "p")
+        self.assertEqual(under(1560), "c")
+        self.assertEqual(under(1600), "k")  # one of Stadium Mall's brick cross walks
+        # On the bike path the rider keeps right of its yellow centre line, with path still to the right.
+        lined = 0
+        for station in range(870, 1070):
+            ends, codes = plan.ground(0, station)
+            for line in (ends[n] for n, code in enumerate(codes) if SURFACES[code] == "y" and abs(ends[n]) < 8):
+                lined += 1
+                self.assertTrue(0.0 < plan.offset(station) - line < 1.6, station)
+                self.assertEqual(under(station, plan.offset(station) + 0.4), "b")
+        self.assertGreater(lined, 50)
+        # A slanted edge slides from one row of the ground to the next where the rows hold the same surfaces.
+        n = next(n for n, (a, b) in enumerate(zip(plan.levels[0][3], plan.levels[0][3][1:])) if a[1] == b[1] and a[0] != b[0])
+        (first, _), (second, _) = plan.levels[0][3][n], plan.levels[0][3][n + 1]
+        slid, _ = plan.edges(0, plan.start + (n + 1) * 0.5)
+        self.assertEqual(slid, [(a + b) / 2 for a, b in zip(first, second)])
+        self.assertEqual(plan.edges(0, plan.start + (n + 0.5) * 0.5)[0], list(first))
+        # The fountain stands in a round basin ringed by paving, with lawn between the walks that meet at it.
+        fountain = next(thing for thing in plan.things if thing[3] == "eng_fountain")
+        station, right = fountain[0], fountain[1]
+        self.assertEqual(under(station, right), "e")
+        self.assertEqual({under(station, right - 12.5), under(station, right + 12.5),
+                          under(station - 13.5, right), under(station + 13.5, right)}, {"p"})
+        ring = {under(station + 26 * math.cos(turn / 16 * math.tau), right + 24 * math.sin(turn / 16 * math.tau))
+                for turn in range(16)}
+        self.assertTrue({"g", "p"} <= ring or {"g", "c"} <= ring)
+        self.assertGreater(abs(plan.offset(station) - right), 9.3)  # and the rider goes round it
+        # Things stand where they do on the ground, and every painter and wall style can be drawn.
+        kinds = {thing[3] for thing in plan.things}
+        self.assertTrue({"oak", "maple", "bush", "lamp", "bench", "bell", "gateway"} <= kinds)
+        # Trees are the size their shadows show: Stadium Mall's rows are young, Memorial Mall has old oaks.
+        trees = [thing for thing in plan.things if thing[2] == "t" and thing[3] != "bush"]
+        rows = [thing[3] for thing in trees if 1450 < thing[0] < 1760 and abs(thing[1]) < 16]
+        self.assertGreater(rows.count("street"), 0.8 * len(rows))
+        self.assertIn("oak", {thing[3] for thing in trees if thing[0] < 1080})
+        self.assertTrue(all(abs(thing[1] - plan.offset(thing[0])) > 1.5 for thing in trees))  # none in the rider's way
+        self.assertTrue(all(thing[3] in PAINTERS or thing[3] == "gateway" for thing in plan.things if thing[2] == "p"))
+        self.assertTrue(all(wall in ("hedge", "brick", "limestone") for wall, _, _ in plan.styles))
+        self.assertTrue({"Hovde Hall", "Stewart Center", "Mechanical Engineering", "Electrical Engineering",
+                         "Elliott Hall of Music", "Neil Armstrong Hall"} <= {name[3] for name in plan.names})
+        self.assertLess(next(name for name in plan.names if name[3] == "Hovde Hall")[1], 0)
+        # Landmarks placed by the roadside tables are left to the plan while it lasts.
+        road_view, _, _, middle, half = _world_geometry(city, 780.0, 320, 168)
+        marks = World(PixelBuffer(320, 168), road_view, city, 780.0, 0.0, middle, half, True).marks
+        self.assertTrue(marks)
+        self.assertTrue(all(not 849 <= mark.distance < 1808 for _, mark in marks))
+
+        def frame(distance):
+            return _render_world_hd(Canvas(320, 84), 0, 84, city, Ride(distance=distance), False, landscape_only=True).px
+
+        # No road centre line on the Centennial Mall bike lane.
+        lane = frame(1210)
+        self.assertNotIn((228, 188, 60), [lane[y][x] for y in range(110, 168) for x in range(150, 170)])
+        # Lap 2 stays pixel-identical to lap 1.
+        self.assertEqual(frame(1220), frame(1220 + city.length))
+        # The Gateway to the Future arch spans the walk ahead, and is gone once passed.
+        before, past = frame(1770), frame(1795)
+        self.assertIn((34, 38, 44), [before[y][x] for y in range(25, 110) for x in range(100, 220)])
+        self.assertNotIn((34, 38, 44), [past[y][x] for y in range(15, 55) for x in range(120, 200)])
+        # The fountain's captions reach the GUI.
+        labels = [text for _, _, _, _, text, _, _ in world_labels(city, Ride(distance=1340), 320, 84)]
+        self.assertIn("Engineering Fountain", labels)
 
     def test_downtown_attica_labels_and_detailed_storefronts(self):
         nic = make_route("nicotine", 0)

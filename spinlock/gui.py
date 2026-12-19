@@ -320,7 +320,14 @@ class Window:
             sway = (-2, 0, 2, 0)[phase]
         blink = not paused and int(ride.elapsed * 3.5) % 2 == 0
         rider = self.riders[phase, blink]
-        self.page.blit(rider, rider.get_rect(midbottom=(area.centerx + area.w//10 + sway, area.bottom-13)))
+        # A road is seen from its middle, with the rider in the right-hand lane. A ground plan is seen
+        # from the rider's own line along its paths, so there the rider is in the middle of the view.
+        lane = area.w // 10
+        plan = route.scenery.plan if route.scenery else None
+        if plan:
+            at = ride.distance % route.length
+            lane = round(lane * min(1.0, max(0.0, plan.start - at, at - plan.end) / 40))
+        self.page.blit(rider, rider.get_rect(midbottom=(area.centerx + lane + sway, area.bottom-13)))
 
     def _world_labels(self, route, ride, w, rows, area, has_banner):
         """Draw up to three non-overlapping street blades, town boards and landmark captions."""

@@ -13,8 +13,10 @@ use std::sync::OnceLock;
 use crate::color::{colour, lighten, p, rgb, shade, shade_to, tint, Rgb};
 use crate::pixels::PixelBuffer;
 use crate::pymath::*;
-use crate::scenery::{Beyond, Canopy, Cover, Landmark, Poles, Road, Scenery, Section, Side};
-use crate::sprites::{draw_tree, paint, Brush, Painter, TreeKind, CAR_TONES};
+use crate::scenery::{
+    Beyond, Canopy, Cover, HallRoof, Landmark, Plan, PlanKind, PlanName, PlanStyle, PlanThing, Poles, Road, Scenery, Section, Side,
+};
+use crate::sprites::{draw_tree, paint, Brush, Painter, TreeKind, CAR_TONES, DARK};
 use crate::terrain::Route;
 use crate::view::{RoadView, NEAR};
 
@@ -99,60 +101,46 @@ fn ground_style(cover: Cover) -> (Pattern, f64, Rgb, Rgb) {
 
 const VERGE: [Rgb; 2] = [rgb(84, 146, 68), rgb(76, 136, 62)];
 const WALK: [Rgb; 2] = [rgb(178, 174, 164), rgb(168, 164, 154)];
-const MALL_BRICK: [Rgb; 2] = [rgb(176, 126, 112), rgb(164, 116, 102)];
-const MALL_CONCRETE: [Rgb; 2] = [rgb(204, 198, 186), rgb(196, 190, 178)];
-const MALL_CURB: Rgb = rgb(214, 210, 198);
-const MALL_BIKE: [Rgb; 2] = [rgb(104, 110, 118), rgb(98, 104, 112)];
-const MALL_TAN_PAVER: [Rgb; 2] = [rgb(192, 180, 162), rgb(182, 170, 152)];
-const MALL_MULCH: [Rgb; 2] = [rgb(86, 62, 44), rgb(74, 52, 38)];
 const SHOULDER: [Rgb; 2] = [rgb(100, 100, 104), rgb(106, 106, 110)];
 const CROSS_ROAD: Rgb = rgb(112, 110, 104);
-const CROSS_WALK: Rgb = rgb(200, 194, 182);
-const INTERSTATE: (Rgb, Rgb, Rgb) = (rgb(84, 86, 90), rgb(98, 126, 78), rgb(200, 200, 190));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MallStyle {
-    None,
-    Memorial,
-    Centennial,
-    Purdue,
-    Stadium,
+enum PlanPattern {
+    /// bands along the ride
+    Z,
+    /// stripes across it
+    X,
+    Check,
+    Speck,
+    Flat,
 }
 
-fn mall_style(section: &Section) -> MallStyle {
-    if !(section.road == Road::Path
-        && (matches!(section.left.cover, Cover::Campus | Cover::Lawn) || matches!(section.right.cover, Cover::Campus | Cover::Lawn))
-        && (section.left.beyond == Beyond::Town || section.right.beyond == Beyond::Town))
-    {
-        return MallStyle::None;
-    }
-    let name = lower(&section.name);
-    if name.contains("memorial mall") {
-        MallStyle::Memorial
-    } else if name.contains("centennial mall") {
-        MallStyle::Centennial
-    } else if name.contains("purdue mall") {
-        MallStyle::Purdue
-    } else if name.contains("stadium mall") {
-        MallStyle::Stadium
-    } else {
-        MallStyle::None
-    }
-}
-
-fn is_mall(section: &Section) -> bool {
-    mall_style(section) != MallStyle::None
-}
-
-fn section_road_width(section: &Section) -> f64 {
-    match mall_style(section) {
-        MallStyle::Memorial => 0.62,
-        MallStyle::Centennial => 0.56,
-        MallStyle::Purdue => 0.78,
-        MallStyle::Stadium => 0.72,
-        MallStyle::None => road_width(section.road),
-    }
-}
+/// `PLAN_GROUND`: the ground of a plan, by surface (see `Plan` in scenery.rs): how its two tones
+/// alternate and over how many metres.
+const PLAN_GROUND: [(PlanPattern, f64, Rgb, Rgb); 15] = [
+    (PlanPattern::Z, 3.0, rgb(204, 198, 186), rgb(196, 190, 178)),     // c concrete walk
+    (PlanPattern::Z, 4.0, rgb(92, 94, 100), rgb(98, 100, 106)),        // a asphalt
+    (PlanPattern::X, 4.0, rgb(92, 168, 78), rgb(82, 158, 70)),         // g lawn, mown in stripes
+    (PlanPattern::Check, 1.5, rgb(192, 180, 162), rgb(182, 170, 152)), // p tan pavers
+    (PlanPattern::Check, 1.2, rgb(176, 126, 112), rgb(164, 116, 102)), // k brick pavers
+    (PlanPattern::Z, 3.0, rgb(180, 178, 170), rgb(172, 170, 162)),     // b concrete bike path
+    (PlanPattern::Z, 4.0, rgb(104, 110, 118), rgb(98, 104, 112)),      // d asphalt bike lane
+    (PlanPattern::Speck, 0.8, rgb(86, 62, 44), rgb(70, 50, 36)),       // m mulch
+    (PlanPattern::Speck, 0.35, rgb(62, 118, 52), rgb(232, 104, 152)),  // f flower bed
+    (PlanPattern::Z, 3.0, rgb(58, 112, 148), rgb(74, 128, 162)),       // w water
+    (PlanPattern::Flat, 1.0, rgb(88, 62, 54), rgb(88, 62, 54)),        // x under a building
+    (PlanPattern::Speck, 0.9, rgb(44, 96, 52), rgb(62, 118, 60)),      // h shrubs
+    (PlanPattern::Flat, 1.0, rgb(228, 188, 60), rgb(228, 188, 60)),    // y yellow line
+    (PlanPattern::Flat, 1.0, rgb(170, 164, 152), rgb(170, 164, 152)),  // j joint in the paving
+    (PlanPattern::Z, 2.0, rgb(226, 222, 212), rgb(216, 214, 208)),     // e fountain floor
+];
+const PLAN_LAWN: u8 = 2;
+const PLAN_FLOWERS: u8 = 8;
+const PLAN_SHRUBS: u8 = 11;
+const PLAN_MULCH: u8 = 7;
+/// metres either side of a plan's riding line that count as its road
+const PLAN_LANE: f64 = 1.2;
+const INTERSTATE: (Rgb, Rgb, Rgb) = (rgb(84, 86, 90), rgb(98, 126, 78), rgb(200, 200, 190));
 
 fn is_tall(kind: &str) -> bool {
     matches!(kind, "turbine" | "water_tower" | "cell_tower" | "pylon" | "grain_elevator" | "chimney" | "silo")
@@ -272,8 +260,6 @@ pub enum Wall {
     Guardrail,
     Truss,
     Girder,
-    Seatwall,
-    Hedge,
 }
 
 const WOODS_SPAN: f64 = 96.0;
@@ -300,8 +286,6 @@ impl Wall {
             Wall::Guardrail => (1.3, 3),
             Wall::Truss => (1.0, 16),
             Wall::Girder => (1.0, 24),
-            Wall::Seatwall => (0.8, 4),
-            Wall::Hedge => (0.45, 16),
         }
     }
 
@@ -316,8 +300,6 @@ impl Wall {
             Wall::Guardrail => rail_column(n, v, level),
             Wall::Truss => truss_column(n, v, level),
             Wall::Girder => girder_column(n, v, level),
-            Wall::Seatwall => seatwall_column(n, v, level),
-            Wall::Hedge => hedge_column(n, v, level),
         }
     }
 
@@ -661,56 +643,123 @@ fn rail_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
     column
 }
 
-/// Low Indiana limestone seating wall: overhanging bullnose cap, split-face blocks, grooved base.
-fn seatwall_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let (cap, shadow) = (rgb(234, 228, 212), rgb(174, 168, 154));
-    let block = if imod(v, 2) == 0 { rgb(212, 204, 186) } else { rgb(206, 198, 180) };
-    let joint = rgb(190, 182, 166);
-    let base = if imod(v, 2) == 0 { rgb(192, 186, 172) } else { rgb(180, 174, 160) };
-    let nf = n.max(1) as f64;
+const HALL_PITCH: f64 = 0.3; // metres per texture cell along a plan's wall
+const HALL_BAY: i64 = 12; // cells to a window bay
+const HALL_CELLS: i64 = HALL_BAY * 4;
+const HALL_BASE: f64 = 1.2;
+const HALL_STOREY: f64 = 3.8;
+const HALL_TRIM: Rgb = rgb(214, 206, 186);
+const HEDGE_HEIGHT: f64 = 0.9;
+const HEDGE_TONES: [Rgb; 3] = [rgb(34, 82, 44), rgb(48, 106, 54), rgb(78, 138, 68)]; // shade, leaf, sunlit top
+
+/// `HALL_ROOFS`: metres the roof shows above the eaves, and its colour.
+fn hall_roof(roof: HallRoof) -> (f64, Rgb) {
+    match roof {
+        HallRoof::Tile => (2.6, rgb(182, 96, 64)),
+        HallRoof::Slate => (2.6, rgb(92, 98, 108)),
+        HallRoof::Flat => (0.7, HALL_TRIM),
+    }
+}
+
+/// Metres from the ground to the top of a plan's wall.
+fn hall_height(style: PlanStyle) -> f64 {
+    if style.hedge {
+        return HEDGE_HEIGHT;
+    }
+    HALL_BASE + style.storeys as f64 * HALL_STOREY + hall_roof(style.roof).0
+}
+
+/// A clipped hedge: a sunlit top over leaves flecked with shade, darker at the foot.
+fn hedge_column(n: i64, v: i64, level: i64, dim: i64) -> Vec<Option<Rgb>> {
+    let [mut dark, mut leaf, mut top] = HEDGE_TONES;
+    if dim != 0 {
+        let amount = 0.10 * dim as f64;
+        dark = shade(dark, amount);
+        leaf = shade(leaf, amount);
+        top = shade(top, amount);
+    }
     let mut column = Vec::with_capacity(n as usize);
     for i in 0..n {
-        let f = i as f64 / nf;
-        let tone = if i == 0 || f < 0.24 {
-            cap
-        } else if f < 0.34 && n >= 5 {
-            shadow
-        } else if f >= 0.80 && n >= 4 {
-            base
-        } else if imod(v, 4) == 0 {
-            joint
+        let y = trunc_i(((n - i) as f64 - 0.5) / n as f64 * HEDGE_HEIGHT / 0.15); // sixths of its height above the ground
+        let k = hash2(v * 3 + 1, y);
+        let tone = if i == 0 || (y >= 4 && imod(k, 3) == 0) {
+            top
+        } else if y == 0 || imod(k, 4) == 0 {
+            dark
         } else {
-            block
+            leaf
         };
         column.push(Some(tint(tone, level)));
     }
     column
 }
 
-/// Trimmed dark-green campus yew/boxwood evergreen hedge.
-fn hedge_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let (hi, mid, dark, deep, mulch) = (rgb(82, 140, 60), rgb(50, 100, 42), rgb(38, 82, 34), rgb(26, 56, 26), rgb(78, 56, 40));
-    let nf = n.max(1) as f64;
+/// A campus hall: a stone base, a window to every bay and storey, a door every fourth bay, then the roof.
+fn hall_column(n: i64, v: i64, level: i64, style: PlanStyle, dim: i64) -> Vec<Option<Rgb>> {
+    if style.hedge {
+        return hedge_column(n, v, level, dim);
+    }
+    let mut body = style.body;
+    let (rise, mut tile) = hall_roof(style.roof);
+    let (mut trim, mut glass, mut glass_hi, warm) = (HALL_TRIM, rgb(62, 84, 104), rgb(104, 132, 154), rgb(150, 130, 94));
+    if dim != 0 {
+        let d = dim as f64;
+        body = shade(body, 0.13 * d);
+        tile = shade(tile, 0.10 * d);
+        trim = shade(trim, 0.09 * d);
+        glass = shade(glass, 0.10 * d);
+        glass_hi = shade(glass_hi, 0.16 * d);
+    }
+    let (course, eaves, ridge) = (shade(body, 0.10), shade(tile, 0.34), lighten(tile, 0.20));
+    let tall = HALL_BASE + style.storeys as f64 * HALL_STOREY + rise;
+    let (bay, slot) = (idiv(v, HALL_BAY), imod(v, HALL_BAY));
+    let glazed = (3..=8).contains(&slot);
+    let door = imod(bay, 4) == 1 && (4..=7).contains(&slot);
     let mut column = Vec::with_capacity(n as usize);
     for i in 0..n {
-        let f = i as f64 / nf;
-        let k = hash2(v * 7, i * 11);
-        let tone = if i == n - 1 && n >= 5 {
-            mulch
-        } else if f < 0.24 {
-            if imod(k, 3) != 0 { hi } else { mid }
-        } else if f < 0.72 {
-            if imod(k, 7) == 0 {
-                hi
-            } else if imod(k, 3) == 0 {
-                dark
+        let y = ((n - i) as f64 - 0.5) / n as f64 * tall; // metres above the ground
+        let tone = if y >= tall - rise {
+            if style.roof == HallRoof::Flat {
+                trim
             } else {
-                mid
+                let up = (y - (tall - rise)) / rise;
+                if up > 0.82 {
+                    ridge
+                } else if up < 0.14 {
+                    eaves
+                } else if imod(slot, 3) == 0 {
+                    shade(tile, 0.08)
+                } else {
+                    tile
+                }
             }
-        } else if imod(k, 2) == 0 {
-            dark
+        } else if door && y < 2.7 {
+            if y < 2.4 && (5..=6).contains(&slot) {
+                DARK
+            } else {
+                trim
+            }
+        } else if y < HALL_BASE {
+            shade(trim, 0.10)
         } else {
-            deep
+            let rel = (y - HALL_BASE) / HALL_STOREY;
+            let storey = trunc_i(rel);
+            let part = rel - storey as f64; // 0 at the floor, 1 at the ceiling
+            if glazed && (0.26..0.80).contains(&part) {
+                if !(0.31..0.74).contains(&part) {
+                    trim
+                } else if imod(hash2(bay * 7 + 3, storey), 8) == 0 {
+                    warm
+                } else if slot == 4 && part > 0.52 {
+                    glass_hi
+                } else {
+                    glass
+                }
+            } else if n >= 24 && imod(i, 3) == 2 {
+                course
+            } else {
+                body
+            }
         };
         column.push(Some(tint(tone, level)));
     }
@@ -720,46 +769,68 @@ fn hedge_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
 type Front = Option<(Option<Rgb>, i64)>;
 type ColumnKey = (Wall, i64, i64, i64, Front);
 
-/// Wall columns as `world._COLUMNS` caches them, kept flat: the cells of every column live in one
-/// arena, so the periodic clear (as in Python, past 24000 columns) frees two buffers, not 48000.
-#[derive(Default)]
-struct Columns {
-    index: HashMap<ColumnKey, (u32, u32, u32)>,
+type HallKey = (PlanStyle, i64, i64, i64, i64); // style, dim, n, cell, level
+
+/// Wall columns as `world._column` caches them, kept flat: the cells of every column live in one
+/// arena, so the periodic clear (past 24000 columns) frees two buffers, not 48000.
+struct Columns<K> {
+    index: HashMap<K, (u32, u32, u32)>,
     cells: Vec<Option<Rgb>>,
 }
 
+impl<K: std::hash::Hash + Eq> Columns<K> {
+    fn new() -> Self {
+        Columns { index: HashMap::new(), cells: Vec::new() }
+    }
+
+    /// Call `paint(first painted cell, cells)` with the cached column, building it on a miss.
+    fn with<R>(&mut self, key: K, build: impl FnOnce() -> Vec<Option<Rgb>>, paint: impl FnOnce(usize, &[Option<Rgb>]) -> R) -> R {
+        let (first, offset, len) = match self.index.get(&key) {
+            Some(&found) => found,
+            None => {
+                if self.index.len() > 24000 {
+                    self.index.clear();
+                    self.cells.clear();
+                }
+                let column = build();
+                let first = column.iter().position(|t| t.is_some()).unwrap_or(column.len());
+                let found = (first as u32, self.cells.len() as u32, column.len() as u32);
+                self.cells.extend_from_slice(&column);
+                self.index.insert(key, found);
+                found
+            }
+        };
+        paint(first as usize, &self.cells[offset as usize..(offset + len) as usize])
+    }
+}
+
 thread_local! {
-    static COLUMNS: RefCell<Columns> = RefCell::new(Columns::default());
+    static COLUMNS: RefCell<Columns<ColumnKey>> = RefCell::new(Columns::new());
+    static HALLS: RefCell<Columns<HallKey>> = RefCell::new(Columns::new());
 }
 
 /// Call `paint(first painted cell, cells)` with the cached column, building it on a miss.
 fn with_column<R>(kind: Wall, n: i64, cell: i64, level: i64, front: Front, paint: impl FnOnce(usize, &[Option<Rgb>]) -> R) -> R {
     COLUMNS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let key = (kind, n, cell, level, front);
-        let (first, offset, len) = match cache.index.get(&key) {
-            Some(&found) => found,
-            None => {
-                if cache.index.len() > 24000 {
-                    cache.index.clear();
-                    cache.cells.clear();
-                }
-                let column = match front {
-                    Some((paint, floors)) => facade_column(n, cell, level, false, paint, floors),
-                    None => kind.column(n, cell, level),
-                };
-                let first = column.iter().position(|t| t.is_some()).unwrap_or(column.len());
-                let found = (first as u32, cache.cells.len() as u32, column.len() as u32);
-                cache.cells.extend_from_slice(&column);
-                cache.index.insert(key, found);
-                found
-            }
-        };
-        paint(first as usize, &cache.cells[offset as usize..(offset + len) as usize])
+        cache.borrow_mut().with(
+            (kind, n, cell, level, front),
+            || match front {
+                Some((paint, floors)) => facade_column(n, cell, level, false, paint, floors),
+                None => kind.column(n, cell, level),
+            },
+            paint,
+        )
     })
 }
 
+/// The same for a column of a plan's wall.
+fn with_hall_column<R>(style: PlanStyle, dim: i64, n: i64, cell: i64, level: i64, paint: impl FnOnce(usize, &[Option<Rgb>]) -> R) -> R {
+    HALLS.with(|cache| cache.borrow_mut().with((style, dim, n, cell, level), || hall_column(n, cell, level, style, dim), paint))
+}
+
 const TOWN: [Rgb; 5] = [rgb(152, 142, 134), rgb(168, 152, 136), rgb(136, 140, 148), rgb(178, 168, 152), rgb(142, 118, 108)];
+const CAMPUS_BRICK: [Rgb; 4] = [rgb(156, 82, 64), rgb(144, 74, 58), rgb(168, 92, 72), rgb(150, 86, 68)];
+const CAMPUS_ROOFS: [Rgb; 4] = [rgb(176, 88, 60), rgb(152, 76, 56), rgb(92, 96, 104), rgb(164, 84, 58)];
 const VILLAGE: [Rgb; 5] = [rgb(214, 212, 204), rgb(196, 186, 166), rgb(168, 172, 176), rgb(150, 84, 66), rgb(206, 198, 176)];
 const ROOFS: [Rgb; 4] = [rgb(84, 84, 90), rgb(110, 70, 62), rgb(96, 92, 88), rgb(70, 76, 88)];
 
@@ -768,6 +839,7 @@ enum Sky {
     Woods,
     Treeline,
     Hill,
+    Campus,
     Town,
     Village,
     Water,
@@ -782,6 +854,14 @@ fn skyline(kind: Sky, u: f64) -> (f64, f64) {
         Sky::Woods => (0.0, 0.15 + 0.08 * scallop + 0.04 * roll),
         Sky::Treeline => (0.04 + 0.02 * roll, 0.08 + 0.05 * scallop),
         Sky::Hill => (0.22 + 0.16 * roll, 0.10 + 0.05 * scallop + 0.05 * (u * 0.06 + 0.8).sin()),
+        Sky::Campus => {
+            let k = hash2(floordiv_py(u, 6.0) as i64, 17);
+            if imod(k, 5) < 3 {
+                (0.045 + 0.02 * roll, 0.115 + 0.06 * scallop)
+            } else {
+                (0.045 + 0.02 * roll, 0.085 + 0.03 * imod(k, 3) as f64)
+            }
+        }
         Sky::Town => {
             let k = hash2(floordiv_py(u, 5.0) as i64, 9);
             (0.05, 0.07 + 0.10 * imod(k, 5) as f64 / 4.0 + if imod(k, 23) == 0 { 0.12 } else { 0.0 })
@@ -859,7 +939,11 @@ pub enum Scene<'a> {
     Tree { side: i64, offset: f64, seed: i64, kind: TreeKind },
     Pole { side: i64, offset: f64, gap: f64 },
     Thing { painter: Painter, side: i64, offset: f64, seed: i64 },
-    Gateway { width: f64 },
+    /// A flat piece of a plan's wall from its near end to its far end: metres ahead, right and along the wall.
+    PlanWall { an: f64, dn: f64, un: f64, af: f64, df: f64, uf: f64, style: usize, dim: i64 },
+    PlanTree { right: f64, seed: i64, kind: TreeKind, size: i64 },
+    PlanThing { thing: &'a PlanThing },
+    PlanName { name: &'a PlanName },
 }
 
 pub struct World<'a> {
@@ -880,6 +964,21 @@ pub struct World<'a> {
     fronts: HashMap<(i64, i64), (Option<Rgb>, i64)>,
     fronted: Vec<&'a Landmark>,
     spans: Vec<(f64, &'a Landmark)>,
+    /// Inside a ground plan everything is drawn from the plan, in metres right of its centre line;
+    /// the rider keeps *offset* metres right of that line.
+    plan: Option<&'a Plan>,
+    offset: f64,
+}
+
+/// Whether a ground plan covers this point of the lap.
+fn planned(plan: Option<&Plan>, length: f64, distance: f64) -> bool {
+    match plan {
+        Some(plan) => {
+            let station = fmod_py(distance, length);
+            plan.start <= station && station < plan.end
+        }
+        None => false,
+    }
 }
 
 impl<'a> World<'a> {
@@ -887,6 +986,11 @@ impl<'a> World<'a> {
     pub fn new(pb: &PixelBuffer, view: &'a RoadView<'a>, route: &'a Route, distance: f64, elapsed: f64, geo: Geometry, sun_left: bool) -> Self {
         let scene = route.scenery.as_ref().expect("a course with scenery");
         let scale = fmin(pb.w as f64 / 120.0, pb.h as f64 / 56.0);
+        let plan = scene.plan.as_ref();
+        let offset = match plan {
+            Some(plan) if planned(Some(plan), scene.length, distance) => plan.offset(fmod_py(distance, scene.length)),
+            _ => 0.0,
+        };
         let mut world = World {
             view,
             scene,
@@ -900,11 +1004,17 @@ impl<'a> World<'a> {
             spread: 4.4 * scale,
             labels: Vec::new(),
             wires: HashMap::new(),
-            marks: scene.landmarks_ahead(distance, view.far, 12.0),
+            marks: scene
+                .landmarks_ahead(distance, view.far, 12.0)
+                .into_iter()
+                .filter(|(_, mark)| !planned(plan, scene.length, mark.distance as f64))
+                .collect(),
             sections: scene.spans(distance, view.far),
             fronts: HashMap::new(),
             fronted: Vec::new(),
             spans: Vec::new(),
+            plan,
+            offset,
         };
         // A named building standing in a row of storefronts is drawn as part of the row, in its own colours.
         for &(ahead, mark) in &world.marks {
@@ -961,6 +1071,21 @@ impl<'a> World<'a> {
         self.sections[self.sections.len() - 1].2
     }
 
+    /// Whether a ground plan covers this point of the lap.
+    #[inline]
+    pub fn planned(&self, distance: f64) -> bool {
+        planned(self.plan, self.scene.length, distance)
+    }
+
+    /// Screen x of a rider *lane* half-roads to the right of the line everyone rides.
+    pub fn lane(&self, ahead: f64, t: f64, lane: f64) -> f64 {
+        if let Some(plan) = self.plan.filter(|_| self.planned(self.d + ahead)) {
+            let along = plan.offset(fmod_py(self.d + ahead, self.scene.length)) - self.offset;
+            return self.geo.middle(t) + self.spread * t * (along + lane * PLAN_LANE);
+        }
+        self.geo.middle(t) + lane * self.geo.half(t)
+    }
+
     // --- sky line -----------------------------------------------------------------------------
 
     /// The far distance: a pale plain or ridge, then a nearer tree line or roofline.
@@ -972,8 +1097,11 @@ impl<'a> World<'a> {
             if side.cover == Cover::Woods {
                 return Sky::Woods;
             }
+            if side.cover == Cover::Campus {
+                return Sky::Campus;
+            }
             let built = side.cover == Cover::Shops || side.beyond == Beyond::Town;
-            if side.cover == Cover::Campus || (built && city) {
+            if built && city {
                 return Sky::Town;
             }
             if built {
@@ -1009,6 +1137,16 @@ impl<'a> World<'a> {
             }
             let (body, crest);
             match kind {
+                Sky::Campus => {
+                    let k = hash2(floordiv_py(u, 6.0) as i64, 17);
+                    if imod(k, 5) < 3 || near < 3 {
+                        body = rgb(58, 106, 66);
+                        crest = rgb(88, 136, 86);
+                    } else {
+                        body = CAMPUS_BRICK[imod(k, 4) as usize];
+                        crest = CAMPUS_ROOFS[imod(idiv(k, 5), 4) as usize];
+                    }
+                }
                 Sky::Town => {
                     let block = floordiv_py(u, 5.0) as i64;
                     let k = hash2(block, 9);
@@ -1090,9 +1228,8 @@ impl<'a> World<'a> {
             match kind {
                 "crossroad" | "t-left" | "t-right" => {
                     let arms: &[i64] = if kind == "crossroad" { &[-1, 1] } else if kind == "t-left" { &[-1] } else { &[1] };
-                    let tone = if is_mall(self.section(fmax(0.0, ahead))) { CROSS_WALK } else { CROSS_ROAD };
                     for &arm in arms {
-                        marks.push((ahead - 4.0, ahead + 4.0, arm, 0.0, 400.0, tone));
+                        marks.push((ahead - 4.0, ahead + 4.0, arm, 0.0, 400.0, CROSS_ROAD));
                     }
                 }
                 "rail" => {
@@ -1157,18 +1294,15 @@ impl<'a> World<'a> {
             let beyond = if index > 0 { rows[index - 1].2 } else { ahead + 40.0 };
             let z = self.d + ahead;
             let section = self.section(ahead);
-            let mstyle = mall_style(section);
             let level = haze_level(t);
             let m = spread * t;
             let mid = self.geo.middle(t);
+            if let Some(plan) = self.plan.filter(|_| self.planned(z)) {
+                self.plan_row(pb, plan, py, t, ahead, beyond, level, mid, m);
+                continue;
+            }
             let (left, right);
-            if mstyle != MallStyle::None && !section.bridge {
-                let width = section_road_width(section);
-                let wide = self.geo.half(t) * width;
-                left = trunc_i(mid - wide);
-                right = trunc_i(mid + wide) + 1;
-                self.mall_ground(pb, py, left, right, mid, m, z, beyond, level, t, section, mstyle);
-            } else {
+            {
                 let style = road_style(section.road);
                 let wide = self.geo.half(t) * style.width;
                 left = trunc_i(mid - wide);
@@ -1319,286 +1453,89 @@ impl<'a> World<'a> {
         }
     }
 
+    /// One screen row of a ground plan: runs of surface, measured from the plan's centre line.
     #[allow(clippy::too_many_arguments)]
-    fn mall_ground(
-        &self,
-        pb: &mut PixelBuffer,
-        py: i64,
-        left: i64,
-        right: i64,
-        mid: f64,
-        m: f64,
-        z: f64,
-        beyond: f64,
-        level: i64,
-        t: f64,
-        section: &Section,
-        style: MallStyle,
-    ) {
+    fn plan_row(&self, pb: &mut PixelBuffer, plan: &Plan, py: i64, t: f64, ahead: f64, beyond: f64, level: i64, mid: f64, m: f64) {
         let w = self.w;
-        let dim = if section.canopy == Canopy::Partial { 0.08 } else { 0.0 };
-        let z_lap = fmod_py(z, self.scene.length);
-        let z_beyond = fmod_py(self.d + beyond, self.scene.length);
-
-        let span_bounds = |edge_x: i64, side: i64, d0: f64, d1: f64| -> (i64, i64) {
-            let p = trunc_i(edge_x as f64 + side as f64 * m * d0);
-            let q = trunc_i(edge_x as f64 + side as f64 * m * d1);
-            (p.min(q).max(0), p.max(q).min(w))
+        let station = fmod_py(self.d + ahead, self.scene.length);
+        let span = beyond - ahead; // metres of ride this row of pixels covers: the further, the coarser the copy
+        let depth = if span < 1.0 {
+            0
+        } else if span < 4.0 {
+            1
+        } else if span < 16.0 {
+            2
+        } else {
+            3
         };
-
-        let paint_span = |pb: &mut PixelBuffer, edge_x: i64, side: i64, d0: f64, d1: f64, tone: Rgb| {
-            let (xa, xb) = span_bounds(edge_x, side, d0, d1);
-            if xb > xa {
-                let c = if dim > 0.0 { shade(tone, dim) } else { tone };
-                pb.fill_row(py, xa, xb, tint(c, level));
-            }
-        };
-
-        let paint_speckled = |pb: &mut PixelBuffer,
-                              xa: i64,
-                              xb: i64,
-                              base_tone: Rgb,
-                              alt_tone: Rgb,
-                              flower_a: Rgb,
-                              flower_b: Rgb,
-                              z_step: f64,
-                              x_step: f64,
-                              seed_salt: i64| {
-            if xb <= xa {
-                return;
-            }
-            pb.fill_row(py, xa, xb, tint(base_tone, level));
-            if t < 0.09 || m <= 0.0 {
-                return;
-            }
-            let zi = trunc_i(z_lap / z_step);
-            let inv = 1.0 / fmax(1.0, m * x_step);
-            let (fa, fb, alt) = (tint(flower_a, level), tint(flower_b, level), tint(alt_tone, level));
-            for x in xa..xb {
-                let ci = trunc_i((x as f64 - mid) * inv);
-                let k = hash2(zi * 97 + ci, seed_salt);
-                if imod(k, 5) == 0 {
-                    pb.put(x, py, fa);
-                } else if imod(k, 7) == 0 {
-                    pb.put(x, py, fb);
-                } else if imod(k, 3) == 0 {
-                    pb.put(x, py, alt);
-                }
-            }
-        };
-
-        let paint_pavers = |pb: &mut PixelBuffer, xa: i64, xb: i64, z_step: f64, x_step: f64, palette: &[Rgb], seed_salt: i64| {
-            if xb <= xa {
-                return;
-            }
-            if t < 0.08 || m <= 0.0 {
-                pb.fill_row(py, xa, xb, tint(palette[0], level));
-                return;
-            }
-            let zi = trunc_i(z_lap / z_step);
-            let inv = 1.0 / fmax(1.0, m * x_step);
-            let mut tones = [rgb(0, 0, 0); 5];
-            let n = palette.len().min(tones.len());
-            for (dst, &src) in tones.iter_mut().zip(palette.iter()) {
-                *dst = tint(src, level);
-            }
-            let ni = n as i64;
-            for x in xa..xb {
-                let ci = trunc_i((x as f64 - mid) * inv);
-                pb.put(x, py, tones[imod(hash2(zi * 53 + ci + (zi & 1), seed_salt), ni) as usize]);
-            }
-        };
-
-        if left > 0 {
-            self.cover(pb, py, 0, w.min(left), section.left.cover, z_lap, mid, m, level, t);
+        let mut slid = Vec::new();
+        let (ends, codes) = plan.edges(depth, station, &mut slid);
+        let origin = mid - m * self.offset;
+        let mut at = w.min(0i64.max(trunc_i(origin - m * plan.levels[depth].half)));
+        if at > 0 {
+            self.plan_fill(pb, py, 0, at, PLAN_LAWN, station, origin, m, level, t);
         }
-        if right < w {
-            self.cover(pb, py, 0i64.max(right), w, section.right.cover, z_lap, mid, m, level, t);
+        let mut before: Option<u8> = None;
+        let kerb = if t > 0.1 { Some(tint(shade(PLAN_GROUND[PLAN_LAWN as usize].2, 0.28), level)) } else { None };
+        let soft = |code: u8| matches!(code, PLAN_FLOWERS | PLAN_SHRUBS | PLAN_MULCH);
+        for (index, &code) in codes.iter().enumerate() {
+            let end = w.min(0i64.max(trunc_i(origin + m * ends[index])));
+            if end > at {
+                self.plan_fill(pb, py, at, end, code, station, origin, m, level, t);
+                // A dark edge where lawn meets paving.
+                if let (Some(kerb), Some(before)) = (kerb, before) {
+                    if at > 0 && (code == PLAN_LAWN) != (before == PLAN_LAWN) && !soft(code) && !soft(before) {
+                        pb.put(if code == PLAN_LAWN { at } else { at - 1 }, py, kerb);
+                    }
+                }
+                at = end;
+            }
+            before = Some(code);
         }
+        if at < w {
+            self.plan_fill(pb, py, at, w, PLAN_LAWN, station, origin, m, level, t);
+        }
+    }
 
-        let slab_joint = t > 0.08 && trunc_i(z_lap / 3.2) != trunc_i(z_beyond / 3.2);
-
-        match style {
-            MallStyle::Memorial => {
-                let zp = fmod_py(z_lap, 34.0);
-                if zp < 2.8 {
-                    paint_span(pb, left, -1, 0.0, 42.0, MALL_CONCRETE[0]);
-                } else if (2.8..4.6).contains(&zp) {
-                    let (xa, xb) = span_bounds(left, -1, 0.4, 8.5);
-                    paint_speckled(pb, xa, xb, rgb(54, 102, 44), rgb(42, 86, 36), rgb(222, 74, 72), rgb(238, 134, 48), 0.7, 0.6, 17);
-                } else if t > 0.10 && 0 <= left - 1 && left - 1 < w {
-                    pb.put(left - 1, py, tint(rgb(64, 118, 52), level));
-                }
-                paint_span(pb, right, 1, 0.0, 0.4, MALL_CURB);
-                let mut apron_tone = MALL_CONCRETE[(trunc_i(z_lap / 3.2) & 1) as usize];
-                if slab_joint {
-                    apron_tone = shade(apron_tone, 0.14);
-                }
-                paint_span(pb, right, 1, 0.4, 5.0, shade(apron_tone, 0.06));
-                let (xa, xb) = span_bounds(right, 1, 5.0, 6.2);
-                paint_speckled(pb, xa, xb, MALL_MULCH[0], rgb(52, 98, 44), rgb(68, 122, 52), rgb(82, 58, 42), 0.8, 0.7, 19);
-                let (a, b) = (left.max(0), w.min(right));
-                if b > a {
-                    let mut surf = MALL_CONCRETE[(trunc_i(z_lap / 3.2) & 1) as usize];
-                    if slab_joint {
-                        surf = shade(surf, 0.16);
-                    }
-                    if dim > 0.0 {
-                        surf = shade(surf, dim);
-                    }
-                    pb.fill_row(py, a, b, tint(surf, level));
-                    if t > 0.11 {
-                        let seam = trunc_i(mid);
-                        if a < seam && seam < b {
-                            pb.put(seam, py, tint(shade(surf, 0.14), level));
+    #[allow(clippy::too_many_arguments)]
+    fn plan_fill(&self, pb: &mut PixelBuffer, py: i64, a: i64, b: i64, code: u8, station: f64, origin: f64, m: f64, level: i64, t: f64) {
+        let (pattern, size, tone_a, tone_b) = PLAN_GROUND[code as usize];
+        let band = trunc_i(station / size) & 1;
+        match pattern {
+            PlanPattern::Flat => pb.fill_row(py, a, b, tint(tone_a, level)),
+            PlanPattern::Z => pb.fill_row(py, a, b, tint(if band != 0 { tone_a } else { tone_b }, level)),
+            PlanPattern::Speck => {
+                pb.fill_row(py, a, b, tint(tone_a, level));
+                if t >= 0.09 {
+                    let inv = 1.0 / fmax(1.0, m * size);
+                    let fleck = tint(tone_b, level);
+                    let gold = if code == PLAN_FLOWERS { tint(rgb(244, 214, 92), level) } else { fleck };
+                    let cell = trunc_i(station / size) * 97;
+                    for x in a..b {
+                        let k = hash2(cell + ((x as f64 - origin) * inv).floor() as i64, 41 + code as i64);
+                        if imod(k, 3) == 0 {
+                            pb.put(x, py, if imod(k, 5) == 1 { gold } else { fleck });
                         }
                     }
                 }
             }
-            MallStyle::Centennial => {
-                let zp = fmod_py(z_lap, 26.0);
-                let cross = zp < 3.4;
-                let band = fmod_py(z_lap, 13.0) < 1.3;
-                paint_span(pb, left, -1, 0.0, 0.5, MALL_CURB);
-                if cross {
-                    let (xa, xb) = span_bounds(left, -1, 0.5, 5.2);
-                    paint_pavers(pb, xa, xb, 0.7, 0.55, &[MALL_BRICK[0], MALL_BRICK[1], rgb(184, 142, 126)], 23);
+            PlanPattern::X | PlanPattern::Check => {
+                if m * size < 2.0 {
+                    let tone = if pattern == PlanPattern::X {
+                        shade_to(tone_a, 0.5, tone_b)
+                    } else if band != 0 {
+                        tone_a
+                    } else {
+                        tone_b
+                    };
+                    pb.fill_row(py, a, b, tint(tone, level));
                 } else {
-                    let mut sw = MALL_CONCRETE[(trunc_i(z_lap / 2.8) & 1) as usize];
-                    if t > 0.08 && trunc_i(z_lap / 2.8) != trunc_i(z_beyond / 2.8) {
-                        sw = shade(sw, 0.14);
-                    }
-                    paint_span(pb, left, -1, 0.5, 3.0, sw);
-                    if zp < 12.0 {
-                        paint_span(pb, left, -1, 3.0, 5.2, rgb(186, 182, 174));
-                    } else {
-                        let (xa, xb) = span_bounds(left, -1, 3.0, 5.2);
-                        paint_speckled(pb, xa, xb, rgb(56, 102, 44), rgb(44, 86, 36), rgb(238, 196, 40), rgb(222, 86, 142), 0.7, 0.55, 29);
-                    }
-                }
-                paint_span(pb, right, 1, 0.0, 0.5, MALL_CURB);
-                if cross {
-                    paint_span(pb, right, 1, 0.5, 3.0, MALL_CONCRETE[0]);
-                } else {
-                    let (xa, xb) = span_bounds(right, 1, 0.5, 2.6);
-                    paint_speckled(pb, xa, xb, rgb(56, 104, 44), rgb(72, 120, 52), rgb(242, 198, 38), rgb(226, 174, 26), 0.65, 0.5, 31);
-                    paint_span(pb, right, 1, 2.6, 3.0, MALL_CURB);
-                }
-                if band {
-                    paint_span(pb, right, 1, 3.0, 9.4, rgb(216, 212, 202));
-                } else {
-                    let (xa, xb) = span_bounds(right, 1, 3.0, 9.4);
-                    paint_pavers(
-                        pb,
-                        xa,
-                        xb,
-                        0.65,
-                        0.55,
-                        &[rgb(182, 134, 120), rgb(168, 120, 106), rgb(176, 130, 114), rgb(156, 112, 100)],
-                        37,
-                    );
-                }
-                if !cross {
-                    let (xa, xb) = span_bounds(right, 1, 9.4, 11.8);
-                    paint_speckled(pb, xa, xb, rgb(64, 112, 50), rgb(84, 62, 44), rgb(202, 222, 118), rgb(82, 132, 60), 0.75, 0.6, 41);
-                }
-                let (a, b) = (left.max(0), w.min(right));
-                if b > a {
-                    let mut surf = MALL_BIKE[(trunc_i(z_lap / 4.0) & 1) as usize];
-                    if dim > 0.0 {
-                        surf = shade(surf, dim);
-                    }
-                    if cross && t > 0.08 {
-                        let span = 1i64.max(right - left);
-                        let (light_bar, dark_bar) = (tint(rgb(212, 208, 198), level), tint(rgb(84, 88, 96), level));
-                        for x in a..b {
-                            pb.put(x, py, if imod(idiv((x - left) * 9, span), 2) == 0 { light_bar } else { dark_bar });
-                        }
-                    } else {
-                        pb.fill_row(py, a, b, tint(surf, level));
-                    }
-                }
-            }
-            MallStyle::Purdue => {
-                let cross = fmod_py(z_lap, 28.0) < 3.6;
-                for side in [-1i64, 1] {
-                    let ex = if side < 0 { left } else { right };
-                    paint_span(pb, ex, side, 0.0, 0.7, MALL_CURB);
-                    if t > 0.10 {
-                        let trim_x = trunc_i(ex as f64 + side as f64 * m * 0.7);
-                        if 0 <= trim_x && trim_x < w {
-                            pb.put(trim_x, py, tint(rgb(116, 112, 106), level));
-                        }
-                    }
-                    if cross {
-                        let (xa, xb) = span_bounds(ex, side, 0.7, 16.0);
-                        paint_pavers(pb, xa, xb, 0.7, 0.6, &[MALL_TAN_PAVER[0], MALL_TAN_PAVER[1], rgb(198, 188, 172)], 43);
-                    } else {
-                        let (xa, xb) = span_bounds(ex, side, 4.8, 6.6);
-                        paint_speckled(pb, xa, xb, rgb(76, 56, 42), rgb(52, 98, 42), rgb(220, 66, 130), rgb(240, 108, 162), 0.6, 0.5, 47);
-                    }
-                }
-                let (a, b) = (left.max(0), w.min(right));
-                if b > a {
-                    let p0 = if dim > 0.0 { shade(MALL_TAN_PAVER[0], dim) } else { MALL_TAN_PAVER[0] };
-                    let p1 = if dim > 0.0 { shade(MALL_TAN_PAVER[1], dim) } else { MALL_TAN_PAVER[1] };
-                    paint_pavers(pb, a, b, 0.75, 0.65, &[p0, p1, shade(p0, 0.06)], 53);
-                }
-            }
-            MallStyle::Stadium | MallStyle::None => {
-                let zp = fmod_py(z_lap, 38.0);
-                let plaza = zp < 6.5;
-                for side in [-1i64, 1] {
-                    let ex = if side < 0 { left } else { right };
-                    paint_span(pb, ex, side, 0.0, 0.4, MALL_CURB);
-                    if plaza {
-                        paint_span(pb, ex, side, 0.4, 5.0, MALL_CONCRETE[0]);
-                        let (xa, xb) = span_bounds(ex, side, 5.0, 7.2);
-                        paint_speckled(pb, xa, xb, rgb(54, 102, 42), MALL_MULCH[0], rgb(232, 132, 38), rgb(218, 76, 126), 0.7, 0.6, 59);
-                    } else {
-                        let (xa, xb) = span_bounds(ex, side, 4.2, 5.4);
-                        paint_speckled(pb, xa, xb, rgb(64, 114, 50), MALL_MULCH[0], rgb(78, 134, 58), rgb(88, 64, 46), 0.9, 0.7, 61);
-                        paint_span(pb, ex, side, 7.2, 9.2, MALL_CONCRETE[1]);
-                    }
-                }
-                let (a, b) = (left.max(0), w.min(right));
-                if b > a {
-                    if plaza {
-                        let border = zp < 0.55 || zp > 5.95;
-                        if border {
-                            pb.fill_row(py, a, b, tint(MALL_CURB, level));
-                        } else {
-                            paint_pavers(
-                                pb,
-                                a,
-                                b,
-                                0.55,
-                                0.50,
-                                &[
-                                    rgb(158, 104, 94),
-                                    rgb(114, 116, 122),
-                                    rgb(176, 160, 142),
-                                    rgb(138, 92, 86),
-                                    rgb(130, 130, 134),
-                                ],
-                                67,
-                            );
-                        }
-                    } else {
-                        let mut surf = MALL_CONCRETE[(trunc_i(z_lap / 3.2) & 1) as usize];
-                        if slab_joint {
-                            surf = shade(surf, 0.16);
-                        }
-                        if dim > 0.0 {
-                            surf = shade(surf, dim);
-                        }
-                        pb.fill_row(py, a, b, tint(surf, level));
-                        if t > 0.11 {
-                            let seam = trunc_i(mid);
-                            if a < seam && seam < b {
-                                pb.put(seam, py, tint(shade(surf, 0.14), level));
-                            }
-                        }
+                    let (first, second) = (tint(tone_a, level), tint(tone_b, level));
+                    let inv = 1.0 / (m * size);
+                    let band = if pattern == PlanPattern::X { 0 } else { band };
+                    for x in a..b {
+                        let cell = ((x as f64 - origin) * inv).floor() as i64 + band;
+                        pb.put(x, py, if cell & 1 != 0 { first } else { second });
                     }
                 }
             }
@@ -1672,13 +1609,6 @@ impl<'a> World<'a> {
             out.push((if rail { Wall::Guardrail } else { Wall::Parapet }, 0.5, 1.1));
             return out;
         }
-        let mstyle = mall_style(section);
-        if mstyle == MallStyle::Centennial && k == 1 {
-            return vec![(Wall::Seatwall, 9.4, 1.10)];
-        }
-        if mstyle == MallStyle::Purdue {
-            return vec![(Wall::Hedge, 6.2, 1.20), (Wall::Seatwall, 5.2, 1.10)];
-        }
         match spec.cover {
             Cover::Woods => vec![(Wall::Woods, spec.edge + WOODS_BACKSET, WOODS_FULL)],
             Cover::Corn => vec![(Wall::Corn, spec.edge, 2.5)],
@@ -1713,7 +1643,7 @@ impl<'a> World<'a> {
         let mut runs = vec![(SLABS[0], 0.0, self.sections[0].2)];
         runs.extend(self.sections.iter().copied());
         for &(start, end, section) in &runs {
-            let width = section_road_width(section);
+            let width = road_width(section.road);
             for (k, side) in [(0usize, -1i64), (1, 1)] {
                 for (kind, offset, height) in self.walls(section, k) {
                     for pair in SLABS.windows(2) {
@@ -1729,18 +1659,7 @@ impl<'a> World<'a> {
                             continue;
                         }
                         let mut pieces = vec![(a, b)];
-                        let mut cut_spans = gaps[gi(side)].clone();
-                        if matches!(kind, Wall::Seatwall | Wall::Hedge) {
-                            let period = if mall_style(section) == MallStyle::Centennial { 26.0 } else { 28.0 };
-                            let station = fmod_py(self.d, self.scene.length);
-                            let k0 = ((station + a - 6.0) / period).floor() as i64;
-                            let k1 = ((station + b + 2.0) / period).floor() as i64 + 1;
-                            for kk in k0..k1 {
-                                let base = kk as f64 * period;
-                                cut_spans.push((base - 1.5 - station, base + 5.0 - station));
-                            }
-                        }
-                        for (lo, hi) in cut_spans {
+                        for &(lo, hi) in &gaps[gi(side)] {
                             let mut nxt = Vec::new();
                             for (pa, pb) in pieces {
                                 if hi <= pa || lo >= pb {
@@ -1769,26 +1688,14 @@ impl<'a> World<'a> {
         // storefronts begins, or starts again across a side street, so does the side of its first building.
         for pair in self.sections.windows(2) {
             let (before, (start, _, section)) = (pair[0].2, pair[1]);
-            let (b_style, s_style) = (mall_style(before), mall_style(section));
-            if b_style == MallStyle::Stadium && s_style != MallStyle::Stadium {
-                let arch = start - 6.0;
-                if 0.5 < arch && arch < far {
-                    out.push((arch, Scene::Gateway { width: section_road_width(before) }));
-                }
-            }
             if !(0.5 < start && start < far) {
                 continue;
-            }
-            if s_style == MallStyle::Memorial && b_style != MallStyle::Memorial {
-                for side in [-1i64, 1] {
-                    out.push((start, Scene::Thing { painter: Painter::Pier, side, offset: 0.9, seed: 0 }));
-                }
             }
             for (k, side) in [(0usize, -1i64), (1, 1)] {
                 let had: Vec<Wall> = self.walls(before, k).into_iter().map(|w| w.0).collect();
                 for (kind, offset, height) in self.walls(section, k) {
                     if matches!(kind, Wall::Woods | Wall::Corn | Wall::Facade | Wall::Shopfront) && !had.contains(&kind) {
-                        out.push((start, Scene::Face { kind, side, offset, height, ahead: start, width: section_road_width(section) }));
+                        out.push((start, Scene::Face { kind, side, offset, height, ahead: start, width: road_width(section.road) }));
                     }
                 }
             }
@@ -1802,7 +1709,7 @@ impl<'a> World<'a> {
                 let section = self.section(hi);
                 for (kind, offset, height) in self.walls(section, if side < 0 { 0 } else { 1 }) {
                     if kind.is_front() {
-                        out.push((hi, Scene::Face { kind, side, offset, height, ahead: hi, width: section_road_width(section) }));
+                        out.push((hi, Scene::Face { kind, side, offset, height, ahead: hi, width: road_width(section.road) }));
                     }
                 }
             }
@@ -1816,7 +1723,7 @@ impl<'a> World<'a> {
                 _ => 160.0,
             };
             let (kind, height) = if lower(&mark.label).contains("rail") { (Wall::Truss, 9.0) } else { (Wall::Girder, 6.5) };
-            let width = section_road_width(self.section(fmax(0.0, ahead)));
+            let width = road_width(self.section(fmax(0.0, ahead)).road);
             for pair in SLABS.windows(2) {
                 let (near, beyond) = (pair[0], pair[1]);
                 let (a, b) = (fmax(ahead - length / 2.0, near), fmin(fmin(ahead + length / 2.0, beyond), far));
@@ -1829,8 +1736,11 @@ impl<'a> World<'a> {
             }
         }
         self.decor(far, &mut out);
+        if let Some(plan) = self.plan {
+            self.plan_sprites(plan, far, &mut out);
+        }
         for (ahead, mark) in self.scene.landmarks_ahead(self.d, 2600.0, 0.0) {
-            if ahead <= 1.0 {
+            if ahead <= 1.0 || self.planned(mark.distance as f64) {
                 continue;
             }
             if is_tall(&mark.kind) && (mark.setback > 160 || ahead > far) {
@@ -1858,14 +1768,13 @@ impl<'a> World<'a> {
                     let seed = hash2(i, side + 7);
                     let at = i as f64 * spacing + imod(seed, 6) as f64;
                     let ahead = at - start;
-                    if !(-4.0 < ahead && ahead <= far) || at >= length {
+                    if !(-4.0 < ahead && ahead <= far) || at >= length || self.planned(at) {
                         continue;
                     }
                     let section = self.scene.at(at);
                     let spec = if k == 0 { &section.left } else { &section.right };
                     let cover = spec.cover;
                     let urban = matches!(section.road, Road::Street | Road::Avenue | Road::Brick);
-                    let mall = is_mall(section);
                     let thing = |painter, offset, seed| Scene::Thing { painter, side, offset, seed };
                     if section.bridge {
                         if ahead > 0.5 && ((imod(seed, 5) == 0 && urban) || (section.road == Road::Highway && imod(seed, 9) == 0)) {
@@ -1882,7 +1791,6 @@ impl<'a> World<'a> {
                     } else if spec.line && imod(seed, 2) == 0 {
                         out.push((ahead, tree(fmax(2.0, spec.edge * 0.5 + 1.5), TreeKind::Oak)));
                     } else if matches!(cover, Cover::Lawn | Cover::Yards | Cover::Campus | Cover::Golf | Cover::Cemetery)
-                        && !mall
                         && imod(seed, if cover == Cover::Campus { 5 } else { 9 }) == 0
                     {
                         let kind = if imod(seed, 3) == 0 { TreeKind::Pine } else { TreeKind::Maple };
@@ -1909,88 +1817,6 @@ impl<'a> World<'a> {
                         } else if imod(seed, 6) == 2 && cover == Cover::Shops {
                             out.push((ahead, tree(1.8, TreeKind::Street)));
                         }
-                    } else if mall {
-                        match mall_style(section) {
-                            MallStyle::Memorial => {
-                                if imod(seed, 4) == 0 {
-                                    let off = (if side < 0 { 7.5 } else { 9.0 }) + imod(seed >> 3, 16) as f64;
-                                    let kind = if imod(seed, 2) == 0 { TreeKind::Oak } else { TreeKind::Maple };
-                                    out.push((ahead, tree(off, kind)));
-                                }
-                                if ahead > 0.5 {
-                                    if imod(i, 4) == 1 && mall_style(self.scene.at(at - 6.0)) == MallStyle::Memorial {
-                                        out.push((ahead, thing(Painter::Lamp, if side < 0 { 1.4 } else { 1.5 }, if side > 0 { 2 } else { 1 })));
-                                    } else if side > 0 && imod(i, 3) == 0 {
-                                        out.push((ahead, thing(Painter::BikeRack, 3.6, seed)));
-                                    } else if side > 0 && imod(i, 4) == 2 {
-                                        out.push((ahead, thing(Painter::Planter, 5.4, 1)));
-                                    } else if side < 0 && imod(i, 6) == 3 {
-                                        out.push((ahead, thing(Painter::Bench, 2.2, 0)));
-                                    } else if side > 0 && imod(i, 5) == 3 {
-                                        out.push((ahead, thing(Painter::Bench, 2.4, 1)));
-                                    }
-                                }
-                            }
-                            MallStyle::Centennial => {
-                                if imod(seed, 4) == 0 {
-                                    let off = (if side < 0 { 8.0 } else { 13.0 }) + imod(seed >> 3, 14) as f64;
-                                    let kind = if imod(seed, 2) == 0 { TreeKind::Oak } else { TreeKind::Maple };
-                                    out.push((ahead, tree(off, kind)));
-                                }
-                                if ahead > 0.5 && fmod_py(at, 26.0) >= 4.2 {
-                                    if side > 0 && imod(i, 3) == 1 {
-                                        out.push((ahead, thing(Painter::Lamp, 1.55, 2)));
-                                    } else if side < 0 && imod(i, 4) == 2 {
-                                        out.push((ahead, thing(Painter::Lamp, 3.2, 2)));
-                                    } else if side < 0 && imod(i, 3) == 0 && fmod_py(at, 26.0) < 12.0 {
-                                        out.push((ahead, thing(Painter::BikeRack, 3.9, seed)));
-                                    } else if side < 0 && imod(i, 5) == 4 {
-                                        out.push((ahead, thing(Painter::Bench, 3.4, 1)));
-                                    } else if side > 0 && imod(i, 4) == 0 {
-                                        out.push((ahead, thing(Painter::Bench, 8.2, 1)));
-                                    } else if side > 0 && imod(i, 3) == 2 {
-                                        out.push((ahead, thing(Painter::Planter, 8.7, if imod(i, 6) == 2 { 0 } else { 1 })));
-                                    }
-                                }
-                            }
-                            MallStyle::Purdue => {
-                                if imod(seed, 4) == 0 {
-                                    let kind = if imod(seed, 2) == 0 { TreeKind::Maple } else { TreeKind::Oak };
-                                    out.push((ahead, tree(8.5 + imod(seed >> 3, 14) as f64, kind)));
-                                }
-                                if ahead > 0.5 {
-                                    if imod(i, 4) == 1 {
-                                        out.push((ahead, thing(Painter::Lamp, 1.3, if imod(i, 8) == 1 { 2 } else { 1 })));
-                                    } else if fmod_py(at, 28.0) < 5.5 && imod(i, 2) == 0 {
-                                        out.push((ahead, thing(Painter::Pier, 5.0, 1)));
-                                    }
-                                }
-                            }
-                            MallStyle::Stadium | MallStyle::None => {
-                                if imod(i, 2) == 0 {
-                                    let at_grid = i as f64 * spacing;
-                                    let a_grid = at_grid - start;
-                                    if -4.0 < a_grid && a_grid <= far && at_grid < length && fmod_py(at_grid, 38.0) >= 7.0 {
-                                        let kind = if imod(i, 4) == 0 { TreeKind::Maple } else { TreeKind::Oak };
-                                        out.push((a_grid, tree(4.8, kind)));
-                                    }
-                                }
-                                if ahead > 0.5 {
-                                    let in_plaza = fmod_py(at, 38.0) < 6.8;
-                                    if in_plaza && imod(i, 2) == 0 {
-                                        out.push((ahead, thing(Painter::Bench, 2.4, 1)));
-                                    } else if in_plaza {
-                                        out.push((ahead, thing(Painter::Planter, 2.9, 2)));
-                                    } else if imod(i, 4) == 1 {
-                                        out.push((ahead, thing(Painter::Lamp, 1.5, 1)));
-                                    } else if imod(i, 5) == 3 {
-                                        out.push((ahead, thing(Painter::BikeRack, 3.4, seed)));
-                                    } else if imod(i, 3) == 0 {
-                                        out.push((ahead, thing(Painter::Planter, 5.8, 1)));
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1998,7 +1824,7 @@ impl<'a> World<'a> {
             for i in 0i64.max((start / pole_gap).floor() as i64)..((start + far) / pole_gap).floor() as i64 + 1 {
                 let at = i as f64 * pole_gap;
                 let ahead = at - start;
-                if !(1.0 < ahead && ahead <= far) || at >= length {
+                if !(1.0 < ahead && ahead <= far) || at >= length || self.planned(at) {
                     continue;
                 }
                 let section = self.scene.at(at);
@@ -2028,23 +1854,112 @@ impl<'a> World<'a> {
         }
     }
 
+    /// The walls and standing things of a ground plan, by metres ahead of the rider.
+    fn plan_sprites(&self, plan: &'a Plan, far: f64, out: &mut Vec<(f64, Scene<'a>)>) {
+        let start = fmod_py(self.d, self.scene.length);
+        let (lo, hi) = (start + SLABS[0], start + far);
+        if hi <= plan.start || lo >= plan.end {
+            return;
+        }
+        let off = self.offset;
+        // (how far to the side, near end, far end, style, dim)
+        let mut seen: Vec<(f64, (f64, f64, f64), (f64, f64, f64), usize, i64)> = Vec::new();
+        for wall in &plan.walls[bisect_left(&plan.wall_ends, lo)..] {
+            let (s0, d0, s1, d1) = (wall.s0, wall.d0, wall.s1, wall.d1);
+            if fmin(s0, s1) >= hi {
+                if fmax(s0, s1) - plan.reach >= hi {
+                    break;
+                }
+                continue;
+            }
+            let (a0, a1) = (s0 - start, s1 - start);
+            if (a1 - a0) * (off - d0) + (d1 - d0) * (NEAR + a0) <= 0.0 {
+                continue; // its outside faces away from the rider
+            }
+            // A wall that faces the rider is in half light; one alongside is lit or shaded by the sun.
+            let dim = if (d1 - d0).abs() > (a1 - a0).abs() {
+                1
+            } else if ((d0 + d1) / 2.0 > off) == self.sun_left {
+                0
+            } else {
+                2
+            };
+            let (near, beyond) = if a0 <= a1 { ((a0, d0, wall.u0), (a1, d1, wall.u1)) } else { ((a1, d1, wall.u1), (a0, d0, wall.u0)) };
+            seen.push((((d0 + d1) / 2.0 - off).abs(), near, beyond, wall.style, dim));
+        }
+        // Painted from the far end of the sight line to the near: among equals, the outermost first.
+        seen.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)); // stable, like sort(reverse=True)
+        for &(_, (an, dn, un), (af, df, uf), style, dim) in &seen {
+            let depth = af - an;
+            if depth < 0.05 {
+                if SLABS[0] < an && an < far {
+                    out.push((af, Scene::PlanWall { an, dn, un, af, df, uf, style, dim }));
+                }
+                continue;
+            }
+            for pair in SLABS.windows(2) {
+                let (a, b) = (fmax(an, pair[0]), fmin(fmin(af, pair[1]), far));
+                if b - a < 0.02 {
+                    continue;
+                }
+                let (fa, fb) = ((a - an) / depth, (b - an) / depth);
+                out.push((
+                    b,
+                    Scene::PlanWall {
+                        an: a,
+                        dn: dn + (df - dn) * fa,
+                        un: un + (uf - un) * fa,
+                        af: b,
+                        df: dn + (df - dn) * fb,
+                        uf: un + (uf - un) * fb,
+                        style,
+                        dim,
+                    },
+                ));
+            }
+        }
+        for thing in &plan.things[bisect_left(&plan.thing_stations, start - 4.0)..] {
+            let ahead = thing.station - start;
+            if ahead > far {
+                break;
+            }
+            match thing.kind {
+                PlanKind::Tree(kind) => {
+                    if kind != TreeKind::Bush || ahead < 150.0 {
+                        out.push((ahead, Scene::PlanTree { right: thing.right, seed: thing.variant, kind, size: thing.size }));
+                    }
+                }
+                _ => out.push((ahead, Scene::PlanThing { thing })),
+            }
+        }
+        for name in &plan.names {
+            let ahead = name.station - start;
+            if 6.0 < ahead && ahead < 90.0 {
+                out.push((ahead, Scene::PlanName { name }));
+            }
+        }
+    }
+
     /// Draw one sprite; *ahead* is the depth it was sorted by.
     pub fn draw(&mut self, pb: &mut PixelBuffer, ahead: f64, payload: &Scene<'a>) {
         match *payload {
             Scene::Slab { kind, side, offset, height, near, far, width } => return self.slab(pb, kind, side, offset, height, near, far, width),
             Scene::Face { kind, side, offset, height, ahead, width } => return self.face(pb, kind, side, offset, height, ahead, width),
+            Scene::PlanWall { an, dn, un, af, df, uf, style, dim } => return self.plan_wall(pb, an, dn, un, af, df, uf, style, dim),
             Scene::Skyline { mark, ahead: along } => return self.skyline(pb, mark, along, ahead),
             _ => {}
         }
         let (t, y) = self.view.project(ahead);
         let base = round_i(y) as f64;
-        let section = self.section(ahead);
-        let width = section_road_width(section);
         let level = haze_level(t);
         let m = self.unit * t;
+        if matches!(*payload, Scene::PlanTree { .. } | Scene::PlanThing { .. } | Scene::PlanName { .. }) {
+            return self.plan_thing(pb, payload, ahead, t, base, level, m);
+        }
+        let section = self.section(ahead);
+        let width = road_width(section.road);
         let (side, offset) = match *payload {
             Scene::Mark { mark } => return self.mark(pb, mark, ahead, t, base, width, level, m),
-            Scene::Gateway { width: gw } => return self.gateway(pb, t, base, gw, level, m),
             Scene::Tree { side, offset, .. } | Scene::Pole { side, offset, .. } | Scene::Thing { side, offset, .. } => (side, offset),
             _ => unreachable!(),
         };
@@ -2074,12 +1989,11 @@ impl<'a> World<'a> {
             last = first + 1;
         }
         let clip = pb.clip_bottom;
-        let base_d = if matches!(kind, Wall::Seatwall | Wall::Hedge) { fmod_py(self.d, self.scene.length) } else { self.d };
         for x in first.max(0)..w.min(last) {
             let f = if span.abs() < 0.01 { 0.5 } else { fmin(1.0, fmax(0.0, (x as f64 + 0.5 - x0) / span)) };
             let t = t0 + f * (t1 - t0);
             let base = trunc_i(y0 + f * (y1 - y0));
-            let cell = trunc_i((base_d + NEAR / t - NEAR) / cell_size);
+            let cell = trunc_i((self.d + NEAR / t - NEAR) / cell_size);
             let (mut tall, mut front) = (height, None);
             if kind.is_front() {
                 let s = self.storefront(kind, side, cell);
@@ -2218,10 +2132,96 @@ impl<'a> World<'a> {
         }
     }
 
+    /// Screen x of a point *right* metres to the right of a plan's centre line.
+    #[inline]
+    fn plan_x(&self, t: f64, right: f64) -> f64 {
+        self.geo.middle(fmin(t, 1.0)) + self.spread * t * (right - self.offset)
+    }
+
+    /// A flat piece of wall from its near end to its far end: metres ahead, right and along the wall.
     #[allow(clippy::too_many_arguments)]
-    fn gateway(&self, pb: &mut PixelBuffer, t: f64, base: f64, width: f64, level: i64, m: f64) {
-        let lx = self.x(t, -1, 1.4, width);
-        let rx = self.x(t, 1, 1.4, width);
+    fn plan_wall(&self, pb: &mut PixelBuffer, an: f64, dn: f64, un: f64, af: f64, df: f64, uf: f64, style: usize, dim: i64) {
+        let Some(plan) = self.plan else { return };
+        let style = plan.styles[style];
+        let tall = hall_height(style);
+        let (t0, y0) = self.view.project(af);
+        let (t1, y1) = self.view.project(an);
+        let (x0, x1) = (self.plan_x(t0, df), self.plan_x(t1, dn));
+        let (span, depth) = (x1 - x0, af - an);
+        let (r0, r1) = (round_i(x0), round_i(x1));
+        let (first_x, mut last_x) = (r0.min(r1), r0.max(r1));
+        if last_x == first_x {
+            last_x = first_x + 1;
+        }
+        let clip = pb.clip_bottom;
+        for x in first_x.max(0)..self.w.min(last_x) {
+            let f = if span.abs() < 0.01 { 0.5 } else { fmin(1.0, fmax(0.0, (x as f64 + 0.5 - x0) / span)) };
+            let t = t0 + f * (t1 - t0);
+            let base = trunc_i(y0 + f * (y1 - y0));
+            // How far along the piece this column looks: by its depth, or straight across a wall seen square on.
+            let g = if depth > 0.05 { fmin(1.0, fmax(0.0, (af - (NEAR / t - NEAR)) / depth)) } else { f };
+            let n = 1i64.max(trunc_i(tall * self.unit * t + 0.5));
+            if n <= 400 {
+                let cell = imod(trunc_i((uf + (un - uf) * g) / HALL_PITCH), HALL_CELLS);
+                with_hall_column(style, dim, n, cell, haze_level(t), |first, column| {
+                    let top = base - column.len() as i64 + 1;
+                    let skip = (first as i64).max(-top);
+                    let stop = (column.len() as i64).min(clip - top);
+                    for i in skip..stop {
+                        if let Some(tone) = column[i as usize] {
+                            pb.put(x, top + i, tone);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// A tree, a piece of furniture, a monument or a building's name standing on a plan.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_thing(&mut self, pb: &mut PixelBuffer, payload: &Scene<'a>, ahead: f64, t: f64, base: f64, level: i64, m: f64) {
+        let (ink, plate) = (rgb(244, 244, 240), rgb(30, 34, 46));
+        let thing = match *payload {
+            Scene::PlanName { name } => {
+                let x = self.plan_x(t, name.right);
+                return self.label(x, base - name.height * m - 2.0, &name.label, ahead, ink, plate, 90.0, 2);
+            }
+            Scene::PlanTree { right, seed, kind, size } => {
+                let x = self.plan_x(t, right);
+                if !(x < -40.0 * m - 4.0 || x > self.w as f64 + 40.0 * m + 4.0) {
+                    draw_tree(pb, x, base, m * size as f64 / 100.0, kind, seed, level, self.sun_left);
+                }
+                return;
+            }
+            Scene::PlanThing { thing } => thing,
+            _ => unreachable!(),
+        };
+        let x = self.plan_x(t, thing.right);
+        if x < -40.0 * m - 4.0 || x > self.w as f64 + 40.0 * m + 4.0 {
+            return;
+        }
+        let tall = match thing.kind {
+            PlanKind::Thing(painter) => {
+                let mut brush = Brush::new(pb, x, base, m * thing.size as f64 / 100.0, level).sun(self.sun_left);
+                brush.spin = self.elapsed;
+                paint(painter, &mut brush, thing.variant, if thing.right > self.offset { 1 } else { -1 });
+                painter.height() * m * thing.size as f64 / 100.0
+            }
+            _ => {
+                self.gateway(pb, t, base, thing.right, thing.variant as f64 / 10.0, level, m);
+                7.0 * m
+            }
+        };
+        if !thing.caption.is_empty() {
+            self.label(x, base - tall - 2.0, &thing.caption, ahead, ink, plate, 150.0, 0);
+        }
+    }
+
+    /// Purdue's Gateway to the Future arch: twin stepped limestone piers with lanterns and a curved steel arch.
+    #[allow(clippy::too_many_arguments)]
+    fn gateway(&self, pb: &mut PixelBuffer, t: f64, base: f64, right: f64, half: f64, level: i64, m: f64) {
+        let lx = self.plan_x(t, right - half);
+        let rx = self.plan_x(t, right + half);
         if rx < -20.0 || lx > self.w as f64 + 20.0 {
             return;
         }
@@ -2269,7 +2269,7 @@ impl<'a> World<'a> {
                 let t2 = NEAR / (NEAR + nearer);
                 (t2, self.view.project(0.0).1 + (t2 - 1.0) * (self.h as f64 * 0.56))
             };
-            let width = section_road_width(self.section(fmax(0.0, nearer)));
+            let width = road_width(self.section(fmax(0.0, nearer)).road);
             let x2 = self.x(t2, side, offset, width);
             let top2 = y2 - 9.5 * self.unit * t2;
             let wire = tint(rgb(52, 52, 58), 8i64.min(level + 1));
@@ -2513,5 +2513,5 @@ impl<'a> World<'a> {
 /// How many wall columns are cached on this thread (for profiling).
 #[doc(hidden)]
 pub fn cached_columns() -> usize {
-    COLUMNS.with(|cache| cache.borrow().index.len())
+    COLUMNS.with(|cache| cache.borrow().index.len()) + HALLS.with(|cache| cache.borrow().index.len())
 }

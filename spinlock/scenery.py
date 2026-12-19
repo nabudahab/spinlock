@@ -1,16 +1,19 @@
 """Offline roadside scenery, indexed by distance in the riding direction.
 
-Two bundled gzip-compressed CSV tables describe every mapped course (see docs/scenery.md):
+Three bundled gzip-compressed CSV tables describe every mapped course (see docs/scenery.md):
 
 roadsides.csv.gz  one row wherever the view changes: what borders each side of the road,
                   whether trees close over it, the kind of road, pole lines and its name.
 landmarks.csv.gz  single things beside the road: buildings, bins, towers, signs, crossings.
+plans.csv.gz      stretches drawn from a ground plan instead: the ground itself, row by row, every
+                  wall that can be seen from the saddle, and each tree, lamp and bench where it stands.
 """
 from array import array
 from bisect import bisect_right
 import csv
 from dataclasses import dataclass
 import gzip
+from math import sqrt
 from pathlib import Path
 from sys import intern
 
@@ -85,13 +88,71 @@ class Landmark:
     floors: int = 0         # storeys, where a scout counted them (written "huge/7" in the size column)
 
 
-class Scenery:
-    __slots__ = ("length", "_starts", "_sections", "_landmarks", "_stations", "city")
+SURFACES = "cagpkbdmfwxhyje"  # the letters a plan's ground rows are written in (see docs/scenery.md)
 
-    def __init__(self, length, sections, landmarks):
+
+class Plan:
+    """A stretch of a course drawn from a ground plan, in metres along the ride and to its right."""
+    __slots__ = ("start", "end", "step", "axis", "levels", "walls", "wall_ends", "reach", "styles",
+                 "things", "thing_stations", "names")
+
+    def __init__(self, start, end, step, axis, levels, walls, styles, things, names):
+        self.start, self.end, self.step = start, end, step
+        self.axis = axis        # (lat, lon, metres the rider keeps right of the plan's centre line) every *step*
+        self.levels = levels    # (metres of ride per row, metres per cell, metres to each side, rows), finest first
+        self.walls = walls      # (s0, d0, s1, d1, u0, u1, style), ordered by where each ends
+        self.wall_ends = array("d", (max(wall[0], wall[2]) for wall in walls))
+        self.reach = max((abs(wall[2] - wall[0]) for wall in walls), default=0.0)
+        self.styles = styles    # (wall colour, roof, storeys)
+        self.things = things    # (station, right, kind, style, variant, size, caption), ordered by station
+        self.thing_stations = array("d", (thing[0] for thing in things))
+        self.names = names      # (station, right, height, label)
+
+    def _row(self, station):
+        f = min(len(self.axis) - 1.0, max(0.0, (station - self.start) / self.step))
+        n = min(len(self.axis) - 2, int(f))
+        return self.axis[n], self.axis[n + 1], f - n
+
+    def offset(self, station):
+        """How far right of the plan's centre line the rider is at *station*."""
+        a, b, f = self._row(station)
+        return a[2] + (b[2] - a[2]) * f
+
+    def place(self, station):
+        """Latitude and longitude of the plan's centre line at *station*."""
+        a, b, f = self._row(station)
+        return a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f
+
+    def ground(self, level, station):
+        """The (right edges in metres, surfaces) of the ground row of *level* under *station*."""
+        step, _, _, rows = self.levels[level]
+        return rows[min(len(rows) - 1, max(0, int((station - self.start) / step)))]
+
+    def edges(self, level, station):
+        """The ground under *station* as ``ground`` gives it, with slanted sides kept straight.
+
+        Where the rows either side of *station* hold the same surfaces in the same order, each edge
+        slides from its place in one row to its place in the next rather than jumping there.
+        """
+        step, _, _, rows = self.levels[level]
+        f = (station - self.start) / step - 0.5
+        n = int(f)
+        if f > 0.0 and n + 1 < len(rows):
+            (ends, codes), (after, others) = rows[n], rows[n + 1]
+            if codes == others:
+                k = f - n
+                return [a + (b - a) * k for a, b in zip(ends, after)], codes
+        return self.ground(level, station)
+
+
+class Scenery:
+    __slots__ = ("length", "_starts", "_sections", "_landmarks", "_stations", "city", "plan")
+
+    def __init__(self, length, sections, landmarks, plan=None):
         if not sections:
             sections = [(0, Section(Side(), Side()))]
         self.length = length
+        self.plan = plan
         self._starts = array("i", (int(start) for start, _ in sections))
         self._sections = tuple(section for _, section in sections)
         self._landmarks = tuple(sorted(landmarks, key=lambda mark: mark.distance))
@@ -176,4 +237,57 @@ def load_scenery(slug, length):
                     intern(size_raw), intern(row[6]), intern(row[7]), row[8],
                     int(floors_raw) if floors_raw else 0,
                 ))
-    return Scenery(length, sections, marks)
+    return Scenery(length, sections, marks, load_plan(slug))
+
+
+def load_plan(slug):
+    """The ground plan of course *slug*, or None where it has none."""
+    if not ((DATA / "plans.csv.gz").exists() or (DATA / "plans.csv").exists()):
+        return None
+    head, steps, axis, ground, walls, things, names = None, {}, [], {}, [], [], []
+    styles = {}
+    # Columns: route, kind, a, b, c, d, e, style, label
+    with open_data("plans") as src:
+        rows = csv.reader(src)
+        next(rows, None)
+        for row in rows:
+            if row[0] != slug:
+                continue
+            kind = row[1]
+            if kind == "plan":
+                head = (int(row[2]) / 10, int(row[3]) / 10, int(row[4]) / 10)
+            elif kind == "level":
+                steps[int(row[2])] = (int(row[3]) / 10, int(row[4]) / 10, int(row[5]) / 10)
+            elif kind == "a":
+                axis.append((int(row[3]) / 1e7, int(row[4]) / 1e7, int(row[5]) / 100))
+            elif kind[0] == "g":
+                _, cell, half = steps[int(kind[1:])]
+                ends, codes, cells, count = array("d"), bytearray(), 0, 0
+                for char in row[7]:
+                    if char.isdigit():
+                        count = count * 10 + int(char)
+                    else:
+                        if codes:
+                            cells += count
+                            ends.append(cells * cell - half)
+                        codes.append(SURFACES.index(char))
+                        count = 0
+                cells += count
+                ends.append(cells * cell - half)
+                ground.setdefault(int(kind[1:]), []).append((ends, bytes(codes)))
+            elif kind == "w":
+                s0, d0, s1, d1, u0 = (int(value) / 10 for value in row[2:7])
+                wall, roof, storeys = row[7].split("/")
+                style = styles.setdefault((intern(wall), intern(roof), int(storeys)), len(styles))
+                walls.append((s0, d0, s1, d1, u0, u0 + sqrt((s1 - s0) * (s1 - s0) + (d1 - d0) * (d1 - d0)), style))
+            elif kind in ("t", "p"):
+                things.append((int(row[2]) / 10, int(row[3]) / 10, kind, intern(row[7]), int(row[4]),
+                               int(row[5]), row[8]))
+            elif kind == "n":
+                names.append((int(row[2]) / 10, int(row[3]) / 10, int(row[4]) / 10, row[8]))
+    if head is None:
+        return None
+    levels = tuple((*steps[level], tuple(ground[level])) for level in sorted(steps))
+    walls.sort(key=lambda wall: max(wall[0], wall[2]))
+    things.sort(key=lambda thing: thing[0])
+    return Plan(*head, tuple(axis), levels, tuple(walls), tuple(styles), tuple(things), tuple(names))

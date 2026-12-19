@@ -29,10 +29,11 @@ OVERRIDES = {
     "urban-sprawl": [(0, 870, "shops"), (870, 2050, "campus"), (3850, 4900, "shops"), (5730, 5918, "shops")],
 }
 # Hand-verified Purdue campus mall stretches (road type, name, optional left/right cover) and landmark fixes,
-# preserved across future `build.py urban-sprawl` rebuilds.
+# preserved across future `build.py urban-sprawl` rebuilds. The 3D view draws these stretches from the
+# ground plan (plan.py); the sections and landmarks here serve the plain views and the far backdrop.
 MALL_OVERRIDES = {
     "urban-sprawl": [
-        (849, 1054, "path", "Memorial Mall", "lawn", "campus"),
+        (849, 1054, "path", "Memorial Mall", "campus", "campus"),
         (1054, 1366, "path", "Centennial Mall", "campus", "campus"),
         (1366, 1470, "path", "Purdue Mall", "campus", "campus"),
         (1470, 1798, "path", "Stadium Mall", "campus", "campus"),
@@ -41,12 +42,19 @@ MALL_OVERRIDES = {
 LANDMARK_OVERRIDES = {
     "urban-sprawl": [
         # (match_dist, match_side, match_kind, match_label, replacement_row_or_None)
-        (980, "left", "park_sign", "Founders Park", [980, "left", "park_sign", 6, "", "", "", "Memorial Mall"]),
+        (980, "left", "park_sign", "Founders Park", None),
         (1123, "right", "warehouse", "", [1123, "right", "hall", 13, "huge/4", "red brick", "terracotta", "Wetherill Lab"]),
         (1179, "left", "warehouse", "", [1179, "left", "hall", 19, "huge/3", "red brick", "terracotta", "Stanley Coulter Hall"]),
-        (1246, "left", "fountain", "", [1246, "left", "pond", 23, "small", "", "", ""]),
+        (None, "left", "hall", "Psychological Sciences", [1280, "left", "hall", 95, "huge/4", "red brick", "terracotta", "Psychological Sciences"]),
+        (1246, "left", "fountain", "", [1246, "left", "fountain", 23, "", "", "", "Loeb Fountain"]),
         (1282, "right", "hall", "Wilmeth Active Learning Center", [1282, "right", "hall", 20, "huge/3", "red brick", "terracotta", "Wilmeth Active Learning Center"]),
+        (1349, "left", "hall", "Elliott Hall of Music", [1349, "left", "hall", 22, "huge/4", "red brick", "grey", "Elliott Hall of Music"]),
+        (1377, "right", "hall", "Mechanical Engineering", [1396, "right", "hall", 42, "huge/3", "red brick", "terracotta", "Mechanical Engineering"]),
         (1435, "right", "hall", "Hovde Hall", [1418, "left", "hall", 32, "huge", "red brick and limestone", "terracotta", "Hovde Hall"]),
+        (1421, "left", "park_sign", "Purdue Mall", None),
+        (None, "right", "hall", "Electrical Engineering", [1436, "right", "hall", 52, "huge/3", "red brick", "terracotta", "Electrical Engineering"]),
+        (None, "right", "hall", "Materials & Electrical Engineering", [1468, "right", "hall", 38, "huge/4", "red brick", "grey", "Materials & Electrical Engineering"]),
+        (None, "right", "hall", "Physics Building", [1548, "right", "hall", 62, "huge/3", "red brick", "terracotta", "Physics Building"]),
         (1646, "left", "school", "Heine Pharmacy", [1646, "left", "hall", 27, "huge", "red brick", "terracotta", "Heine Pharmacy"]),
         (1701, "left", "school", "Student Health Center", [1701, "left", "hall", 13, "large", "brick", "", "Student Health Center"]),
         (None, "right", "hall", "Neil Armstrong Hall", [1715, "right", "hall", 18, "huge/3", "red brick", "grey", "Neil Armstrong Hall"]),
@@ -836,7 +844,7 @@ def build(slug):
             continue
         for idx, f in enumerate(features):
             if abs(f[0] - m_dist) <= 15 and f[1] == m_side and f[2] == m_kind and (not m_label or f[7] == m_label):
-                features[idx] = list(repl)
+                features[idx:idx + 1] = [list(repl)] if repl else []
                 break
     features.sort(key=lambda f: f[0])
 

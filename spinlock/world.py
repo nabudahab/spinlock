@@ -7,10 +7,11 @@ buildings coloured as scouted, pole lines, signs and the skyline.
 Distances are in metres. `t` is the perspective factor of a point ahead of the rider:
 1 at the camera and 0 at the horizon. One metre is `unit * t` pixels.
 """
+from bisect import bisect_left
 from functools import lru_cache
 import math
 
-from .sprites import CAR_PAINT, CAR_TONES, PAINT, PAINTERS, Brush, colour, draw_tree, hash2, lighten, shade, tint
+from .sprites import CAR_PAINT, CAR_TONES, DARK, PAINT, PAINTERS, Brush, colour, draw_tree, hash2, lighten, shade, tint
 
 NEAR = 10.0
 SLABS = (-8.0, 0, 1.6, 3.4, 5.4, 7.6, 10, 13, 16.5, 20.5, 25, 30, 36, 43, 51, 60, 70, 82, 96, 112, 130,
@@ -49,37 +50,36 @@ GROUND = {
 }
 VERGE = ((84, 146, 68), (76, 136, 62))
 WALK = ((178, 174, 164), (168, 164, 154))
-MALL_BRICK = ((176, 126, 112), (164, 116, 102))
-MALL_CONCRETE = ((204, 198, 186), (196, 190, 178))
-MALL_CURB = (214, 210, 198)
-MALL_BIKE = ((104, 110, 118), (98, 104, 112))
-MALL_TAN_PAVER = ((192, 180, 162), (182, 170, 152))
-MALL_MULCH = ((86, 62, 44), (74, 52, 38))
 SHOULDER = ((100, 100, 104), (106, 106, 110))
 CROSS_ROAD = (112, 110, 104)
-CROSS_WALK = (200, 194, 182)
-
-
-MALL_WIDTH = {"memorial": 0.62, "centennial": 0.56, "purdue": 0.78, "stadium": 0.72}
-
-
-def _mall_style(section):
-    """Campus mall sub-style: a key of MALL_WIDTH, or '' if not a campus mall."""
-    if not (section.road == "path"
-            and (section.left.cover in ("campus", "lawn") or section.right.cover in ("campus", "lawn"))
-            and "town" in (section.left.beyond, section.right.beyond)):
-        return ""
-    name = section.name.lower()
-    return next((style for style in MALL_WIDTH if f"{style} mall" in name), "")
-
-
-def _is_mall(section):
-    """Wide campus pedestrian/cycle mall (e.g. Purdue Memorial, Centennial, Purdue and Stadium Malls)."""
-    return bool(_mall_style(section))
+# The ground of a plan, by surface (see Plan in scenery.py): how its two tones alternate ("z" in bands
+# along the ride, "x" in stripes across it, "check" both ways, "speck" scattered, "flat") and over how
+# many metres.
+PLAN_GROUND = (
+    ("z", 3.0, (204, 198, 186), (196, 190, 178)),      # c concrete walk
+    ("z", 4.0, (92, 94, 100), (98, 100, 106)),         # a asphalt
+    ("x", 4.0, (92, 168, 78), (82, 158, 70)),          # g lawn, mown in stripes
+    ("check", 1.5, (192, 180, 162), (182, 170, 152)),  # p tan pavers
+    ("check", 1.2, (176, 126, 112), (164, 116, 102)),  # k brick pavers
+    ("z", 3.0, (180, 178, 170), (172, 170, 162)),      # b concrete bike path
+    ("z", 4.0, (104, 110, 118), (98, 104, 112)),       # d asphalt bike lane
+    ("speck", 0.8, (86, 62, 44), (70, 50, 36)),        # m mulch
+    ("speck", 0.35, (62, 118, 52), (232, 104, 152)),   # f flower bed
+    ("z", 3.0, (58, 112, 148), (74, 128, 162)),        # w water
+    ("flat", 1.0, (88, 62, 54), (88, 62, 54)),         # x under a building
+    ("speck", 0.9, (44, 96, 52), (62, 118, 60)),       # h shrubs
+    ("flat", 1.0, (228, 188, 60), (228, 188, 60)),     # y yellow line
+    ("flat", 1.0, (170, 164, 152), (170, 164, 152)),   # j joint in the paving
+    ("z", 2.0, (226, 222, 212), (216, 214, 208)),      # e fountain floor
+)
+PLAN_LAWN, PLAN_FLOWERS, PLAN_SHRUBS, PLAN_MULCH = 2, 8, 11, 7
+PLAN_LANE = 1.2  # metres of a plan's path that count as half a road: riders keep within it of the riding line
 
 
 def _road_width(section):
-    return MALL_WIDTH.get(_mall_style(section)) or ROADS[section.road][0]
+    return ROADS[section.road][0]
+
+
 TALL = {"turbine", "water_tower", "cell_tower", "pylon", "grain_elevator", "chimney", "silo"}
 SIGNS = {"town_sign", "park_sign", "sign"}
 CROSSINGS = {"crossroad", "t-left", "t-right", "rail", "creek", "river", "underpass", "overhead"}
@@ -348,44 +348,77 @@ def _rail_column(n, v, level):
     return column
 
 
-def _seatwall_column(n, v, level):
-    """Low Indiana limestone seating wall: overhanging smooth bullnose cap, split-face blocks, grooved base."""
-    cap, shadow = (234, 228, 212), (174, 168, 154)
-    block = (212, 204, 186) if v % 2 == 0 else (206, 198, 180)
-    joint = (190, 182, 166)
-    base = (192, 186, 172) if v % 2 == 0 else (180, 174, 160)
+HALL_PITCH = 0.3    # metres per texture cell along a plan's wall
+HALL_BAY = 12       # cells to a window bay
+HALL_CELLS = HALL_BAY * 4
+HALL_BASE, HALL_STOREY = 1.2, 3.8
+HALL_WALLS = {"brick": (158, 84, 64), "limestone": (206, 198, 178)}
+HALL_TRIM = (214, 206, 186)
+# Metres the roof shows above the eaves, and its colour.
+HALL_ROOFS = {"tile": (2.6, (182, 96, 64)), "slate": (2.6, (92, 98, 108)), "flat": (0.7, HALL_TRIM)}
+HEDGE_HEIGHT = 0.9
+HEDGE_TONES = ((34, 82, 44), (48, 106, 54), (78, 138, 68))  # shade, leaf, sunlit top
+
+
+def hall_height(wall, storeys, roof):
+    """Metres from the ground to the top of a plan's wall."""
+    if wall == "hedge":
+        return HEDGE_HEIGHT
+    return HALL_BASE + storeys * HALL_STOREY + HALL_ROOFS[roof][0]
+
+
+def _hedge_column(n, v, level, dim):
+    """A clipped hedge: a sunlit top over leaves flecked with shade, darker at the foot."""
+    dark, leaf, top = (shade(tone, 0.10 * dim) for tone in HEDGE_TONES) if dim else HEDGE_TONES
     column = []
     for i in range(n):
-        f = i / max(1, n)
-        if i == 0 or f < 0.24:
-            tone = cap
-        elif f < 0.34 and n >= 5:
-            tone = shadow
-        elif f >= 0.80 and n >= 4:
-            tone = base
-        elif v % 4 == 0:
-            tone = joint
-        else:
-            tone = block
+        y = int((n - i - 0.5) / n * HEDGE_HEIGHT / 0.15)  # sixths of its height above the ground
+        k = hash2(v * 3 + 1, y)
+        tone = top if i == 0 or (y >= 4 and k % 3 == 0) else dark if y == 0 or k % 4 == 0 else leaf
         column.append(tint(tone, level))
     return column
 
 
-def _hedge_column(n, v, level):
-    """Trimmed dark-green campus yew/boxwood evergreen hedge."""
-    hi, mid, dark, deep, mulch = (82, 140, 60), (50, 100, 42), (38, 82, 34), (26, 56, 26), (78, 56, 40)
+def _hall_column(n, v, level, wall, storeys, roof, dim):
+    """A campus hall: a stone base, a window to every bay and storey, a door every fourth bay, then the roof."""
+    if wall == "hedge":
+        return _hedge_column(n, v, level, dim)
+    body = HALL_WALLS.get(wall) or colour(wall) or HALL_WALLS["brick"]
+    rise, tile = HALL_ROOFS[roof]
+    trim, glass, glass_hi, warm = HALL_TRIM, (62, 84, 104), (104, 132, 154), (150, 130, 94)
+    if dim:
+        body, tile, trim = shade(body, 0.13 * dim), shade(tile, 0.10 * dim), shade(trim, 0.09 * dim)
+        glass, glass_hi = shade(glass, 0.10 * dim), shade(glass_hi, 0.16 * dim)
+    course, eaves, ridge = shade(body, 0.10), shade(tile, 0.34), lighten(tile, 0.20)
+    tall = HALL_BASE + storeys * HALL_STOREY + rise
+    bay, slot = divmod(v, HALL_BAY)
+    glazed, door = 3 <= slot <= 8, bay % 4 == 1 and 4 <= slot <= 7
     column = []
     for i in range(n):
-        f = i / max(1, n)
-        k = hash2(v * 7, i * 11)
-        if i == n - 1 and n >= 5:
-            tone = mulch
-        elif f < 0.24:
-            tone = hi if k % 3 != 0 else mid
-        elif f < 0.72:
-            tone = hi if k % 7 == 0 else dark if k % 3 == 0 else mid
+        y = (n - i - 0.5) / n * tall  # metres above the ground
+        if y >= tall - rise:
+            if roof == "flat":
+                tone = trim
+            else:
+                up = (y - (tall - rise)) / rise
+                tone = ridge if up > 0.82 else eaves if up < 0.14 else shade(tile, 0.08) if slot % 3 == 0 else tile
+        elif door and y < 2.7:
+            tone = DARK if y < 2.4 and 5 <= slot <= 6 else trim
+        elif y < HALL_BASE:
+            tone = shade(trim, 0.10)
         else:
-            tone = dark if k % 2 == 0 else deep
+            rel = (y - HALL_BASE) / HALL_STOREY
+            storey = int(rel)
+            part = rel - storey  # 0 at the floor, 1 at the ceiling
+            if glazed and 0.26 <= part < 0.80:
+                if part < 0.31 or part >= 0.74:
+                    tone = trim
+                elif hash2(bay * 7 + 3, storey) % 8 == 0:
+                    tone = warm
+                else:
+                    tone = glass_hi if slot == 4 and part > 0.52 else glass
+            else:
+                tone = course if n >= 24 and i % 3 == 2 else body
         column.append(tint(tone, level))
     return column
 
@@ -401,21 +434,25 @@ WALLS = {
     "guardrail": (_rail_column, 1.3, 3),
     "truss": (_truss_column, 1.0, 16),
     "girder": (_girder_column, 1.0, 24),
-    "seatwall": (_seatwall_column, 0.8, 4),
-    "hedge": (_hedge_column, 0.45, 16),
 }
 
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=4096)
 def _column(kind, n, cell, level, front=None):
     """Build and cache a single wall texture column as (first_opaque_row, tuple_of_rgb_or_None)."""
-    column = (_facade_column(n, cell, level, False, front[0], front[1]) if front
-              else WALLS[kind][0](n, cell, level))
+    if kind == "hall":
+        column = _hall_column(n, cell, level, *front)
+    elif front:
+        column = _facade_column(n, cell, level, False, front[0], front[1])
+    else:
+        column = WALLS[kind][0](n, cell, level)
     first = next((i for i, tone in enumerate(column) if tone is not None), len(column))
     return first, tuple(column)
 
 
 TOWN = ((152, 142, 134), (168, 152, 136), (136, 140, 148), (178, 168, 152), (142, 118, 108))
+CAMPUS_BRICK = ((156, 82, 64), (144, 74, 58), (168, 92, 72), (150, 86, 68))
+CAMPUS_ROOFS = ((176, 88, 60), (152, 76, 56), (92, 96, 104), (164, 84, 58))
 VILLAGE = ((214, 212, 204), (196, 186, 166), (168, 172, 176), (150, 84, 66), (206, 198, 176))
 ROOFS = ((84, 84, 90), (110, 70, 62), (96, 92, 88), (70, 76, 88))
 
@@ -430,6 +467,11 @@ def _skyline(kind, u):
         return 0.04 + 0.02 * roll, 0.08 + 0.05 * scallop
     if kind == "hill":
         return 0.22 + 0.16 * roll, 0.10 + 0.05 * scallop + 0.05 * math.sin(u * 0.06 + 0.8)
+    if kind == "campus":
+        k = hash2(int(u // 6), 17)
+        if k % 5 < 3:
+            return 0.045 + 0.02 * roll, 0.115 + 0.06 * scallop
+        return 0.045 + 0.02 * roll, 0.085 + 0.03 * (k % 3)
     if kind == "town":
         k = hash2(int(u // 5), 9)
         return 0.05, 0.07 + 0.10 * (k % 5) / 4 + (0.12 if k % 23 == 0 else 0.0)
@@ -450,7 +492,7 @@ class World:
     """Per-frame renderer for mapped course backdrops, ground, walls, and landmarks."""
     __slots__ = ("pb", "view", "scene", "d", "elapsed", "middle", "half", "sun_left",
                  "w", "h", "unit", "spread", "labels", "wires", "marks", "sections",
-                 "fronts", "fronted", "spans")
+                 "fronts", "fronted", "spans", "plan", "offset")
 
     def __init__(self, pb, view, route, distance, elapsed, middle, half, sun_left):
         self.pb, self.view, self.scene = pb, view, route.scenery
@@ -463,7 +505,12 @@ class World:
         self.spread = 4.4 * scale  # pixels per metre away from the road
         self.labels = []
         self.wires = {}
-        self.marks = list(self.scene.landmarks_ahead(distance, view.far, behind=12))
+        # Inside a ground plan everything is drawn from the plan, in metres right of its centre line;
+        # the rider keeps *offset* metres right of that line.
+        self.plan = self.scene.plan
+        self.offset = self.plan.offset(distance % self.scene.length) if self.planned(distance) else 0.0
+        self.marks = [(ahead, mark) for ahead, mark in self.scene.landmarks_ahead(distance, view.far, behind=12)
+                      if not self.planned(mark.distance)]
         self.sections = list(self.scene.spans(distance, view.far))
         # Named buildings inside a storefront row are integrated into the facade in their own colours.
         self.fronts, self.fronted = {}, set()
@@ -492,6 +539,18 @@ class World:
                 return section
         return self.sections[-1][2]
 
+    def planned(self, distance):
+        """Whether a ground plan covers this point of the lap."""
+        plan = self.plan
+        return plan is not None and plan.start <= distance % self.scene.length < plan.end
+
+    def lane(self, ahead, t, lane):
+        """Screen x of a rider *lane* half-roads to the right of the line everyone rides."""
+        if self.planned(self.d + ahead):
+            along = self.plan.offset((self.d + ahead) % self.scene.length) - self.offset
+            return self.middle(t) + self.spread * t * (along + lane * PLAN_LANE)
+        return self.middle(t) + lane * self.half(t)
+
     # --- sky line ---------------------------------------------------------------------
 
     def backdrop(self, hy, pan):
@@ -502,8 +561,10 @@ class World:
         def far_kind(side):
             if side.cover == "woods":
                 return "woods"
+            if side.cover == "campus":
+                return "campus"
             built = side.cover == "shops" or side.beyond == "town"
-            if side.cover == "campus" or (built and self.scene.city):
+            if built and self.scene.city:
                 return "town"
             return "village" if built else side.beyond
 
@@ -522,7 +583,14 @@ class World:
             ridge_top = shade(ridge, 0.3, (196, 220, 214))
             for y in range(max(0, hy - far), hy - near):
                 px[y][x] = ridge if y > hy - far else ridge_top
-            if kind == "town":
+            if kind == "campus":
+                k = hash2(int(u // 6), 17)
+                if k % 5 < 3 or near < 3:
+                    body, crest = (58, 106, 66), (88, 136, 86)
+                else:
+                    body = CAMPUS_BRICK[k % len(CAMPUS_BRICK)]
+                    crest = CAMPUS_ROOFS[(k // 5) % len(CAMPUS_ROOFS)]
+            elif kind == "town":
                 k = hash2(int(u // 5), 9)
                 body = (80, 122, 90) if (int(u) % 5 == 4 and k % 3) else TOWN[k % len(TOWN)]
                 crest = shade(body, 0.35)
@@ -572,8 +640,7 @@ class World:
         for ahead, mark in self.marks:
             if mark.kind in ("crossroad", "t-left", "t-right"):
                 arms = (-1, 1) if mark.kind == "crossroad" else (-1,) if mark.kind == "t-left" else (1,)
-                tone = CROSS_WALK if _is_mall(self.section(max(0.0, ahead))) else CROSS_ROAD
-                marks += [(ahead - 4.0, ahead + 4.0, arm, 0.0, 400.0, tone) for arm in arms]
+                marks += [(ahead - 4.0, ahead + 4.0, arm, 0.0, 400.0, CROSS_ROAD) for arm in arms]
             elif mark.kind == "rail":
                 marks.append((ahead - 2.6, ahead + 2.6, 0, -1.0, 400.0, (126, 118, 104)))
                 marks += [(ahead + o - 0.35, ahead + o + 0.35, 0, -1.0, 400.0, (62, 58, 56)) for o in (-0.9, 0.9)]
@@ -605,92 +672,88 @@ class World:
             beyond = rows[index - 1][2] if index else ahead + 40.0
             z = self.d + ahead
             section = self.section(ahead)
-            mall_style = _mall_style(section)
             level = haze_level(t)
             m = spread * t
             mid = self.middle(t)
             row = pb.px[py]
-            if mall_style and not section.bridge:
-                width = _road_width(section)
-                wide = self.half(t) * width
-                left, right = int(mid - wide), int(mid + wide) + 1
-                self._mall_ground(row, left, right, mid, m, z, beyond, level, t, section, mall_style)
-            else:
-                width, tone_a, tone_b, centre, edges, apron = ROADS[section.road]
-                wide = self.half(t) * width
-                left, right = int(mid - wide), int(mid + wide) + 1
-                band = int(z / 7.0) & 1
-                for side in (-1, 1):
-                    spec = section.left if side < 0 else section.right
-                    strip = 3.0 if apron == "walk" else 1.6 if apron == "shoulder" else 0.0
-                    if section.bridge:
-                        strip, gap = 0.0, 0.5
-                    else:
-                        gap = max(spec.edge, strip + (0.0 if spec.cover in ("shops", "lot") else 0.6))
-                    road_x = left if side < 0 else right
-                    strip_x = int(road_x + side * m * strip)
-                    cover_x = int(road_x + side * m * gap)
-                    spans = ((0, cover_x), (cover_x, strip_x), (strip_x, road_x)) if side < 0 \
-                        else ((cover_x, w), (strip_x, cover_x), (road_x, strip_x))
-                    a, b = max(0, spans[0][0]), min(w, spans[0][1])
-                    if b > a:
-                        self._cover(row, a, b, spec.cover, z, mid, m, level, t)
-                        if t > 0.1 and 0 <= cover_x < w and spec.cover not in ("shops", "lot", "water"):
-                            row[cover_x] = tint(shade(GROUND.get(spec.cover, GROUND["meadow"])[2], 0.28), level)
-                    a, b = max(0, spans[1][0]), min(w, spans[1][1])
-                    if b > a:
-                        tone = WALK if spec.cover in ("shops", "lot") or section.bridge else VERGE
-                        row[a:b] = [tint(tone[band], level)] * (b - a)
-                    a, b = max(0, spans[2][0]), min(w, spans[2][1])
-                    if b > a:
-                        tone = WALK if apron == "walk" else SHOULDER
-                        row[a:b] = [tint(tone[int(z / 2.5) & 1], level)] * (b - a)
-                a, b = max(0, left), min(w, right)
+            if self.planned(z):
+                self._plan_row(row, t, ahead, beyond, level, mid, m)
+                continue
+            width, tone_a, tone_b, centre, edges, apron = ROADS[section.road]
+            wide = self.half(t) * width
+            left, right = int(mid - wide), int(mid + wide) + 1
+            band = int(z / 7.0) & 1
+            for side in (-1, 1):
+                spec = section.left if side < 0 else section.right
+                strip = 3.0 if apron == "walk" else 1.6 if apron == "shoulder" else 0.0
+                if section.bridge:
+                    strip, gap = 0.0, 0.5
+                else:
+                    gap = max(spec.edge, strip + (0.0 if spec.cover in ("shops", "lot") else 0.6))
+                road_x = left if side < 0 else right
+                strip_x = int(road_x + side * m * strip)
+                cover_x = int(road_x + side * m * gap)
+                spans = ((0, cover_x), (cover_x, strip_x), (strip_x, road_x)) if side < 0 \
+                    else ((cover_x, w), (strip_x, cover_x), (road_x, strip_x))
+                a, b = max(0, spans[0][0]), min(w, spans[0][1])
                 if b > a:
-                    surface = tone_a if int(z / 4.0) & 1 else tone_b
-                    if section.bridge:
-                        surface = shade(surface, 0.25, (150, 150, 150))
-                    if section.canopy == "tunnel":
-                        surface = shade(surface, 0.30)
-                    elif section.canopy == "partial":
-                        surface = shade(surface, 0.12)
-                    row[a:b] = [tint(surface, level)] * (b - a)
-                    if t > 0.07 and not section.bridge and section.road != "path":  # worn wheel tracks and crumbling edges
-                        track = tint(shade(surface, 0.10), level)
-                        worn = max(1, int(wide * 0.15))
-                        for lane in ((-0.5, 0.5) if centre else (-0.4, 0.4)):
-                            x = int(mid + lane * wide - worn / 2)
-                            if a <= x and x + worn <= b:
-                                row[x:x + worn] = [track] * worn
-                        if not edges:
-                            row[a] = row[b - 1] = tint(shade(surface, 0.22, (92, 98, 76)), level)
-                    if section.canopy == "tunnel" and t > 0.12:  # dappled sun through leaves
-                        patch = tint(shade(surface, 0.30, (150, 150, 130)), level)
-                        cell = int(z / 2.6)
-                        pw = max(1, int(m * 0.8))
-                        for n in range(3):
-                            seed = hash2(cell, n)
-                            if seed % 3:
-                                cx = max(a, int(mid + ((seed % 200) / 100.0 - 1.0) * wide * 0.9))
-                                ex = min(b, cx + pw)
-                                if ex > cx:
-                                    row[cx:ex] = [patch] * (ex - cx)
-                    line = max(1, int(m * 0.25))
-                    if edges and t > 0.05:
-                        white = tint((234, 234, 226), level)
-                        for lx, rx in ((max(0, left + line), min(w, left + 2 * line)),
-                                       (max(0, right - 2 * line), min(w, right - line))):
-                            if rx > lx:
-                                row[lx:rx] = [white] * (rx - lx)
-                    if centre == "double" or (centre == "dash" and int(z / 4.5) % 2 == 0):
-                        lx, rx = max(0, int(mid - line / 2)), min(w, int(mid - line / 2) + line)
+                    self._cover(row, a, b, spec.cover, z, mid, m, level, t)
+                    if t > 0.1 and 0 <= cover_x < w and spec.cover not in ("shops", "lot", "water"):
+                        row[cover_x] = tint(shade(GROUND.get(spec.cover, GROUND["meadow"])[2], 0.28), level)
+                a, b = max(0, spans[1][0]), min(w, spans[1][1])
+                if b > a:
+                    tone = WALK if spec.cover in ("shops", "lot") or section.bridge else VERGE
+                    row[a:b] = [tint(tone[band], level)] * (b - a)
+                a, b = max(0, spans[2][0]), min(w, spans[2][1])
+                if b > a:
+                    tone = WALK if apron == "walk" else SHOULDER
+                    row[a:b] = [tint(tone[int(z / 2.5) & 1], level)] * (b - a)
+            a, b = max(0, left), min(w, right)
+            if b > a:
+                surface = tone_a if int(z / 4.0) & 1 else tone_b
+                if section.bridge:
+                    surface = shade(surface, 0.25, (150, 150, 150))
+                if section.canopy == "tunnel":
+                    surface = shade(surface, 0.30)
+                elif section.canopy == "partial":
+                    surface = shade(surface, 0.12)
+                row[a:b] = [tint(surface, level)] * (b - a)
+                if t > 0.07 and not section.bridge and section.road != "path":  # worn wheel tracks and crumbling edges
+                    track = tint(shade(surface, 0.10), level)
+                    worn = max(1, int(wide * 0.15))
+                    for lane in ((-0.5, 0.5) if centre else (-0.4, 0.4)):
+                        x = int(mid + lane * wide - worn / 2)
+                        if a <= x and x + worn <= b:
+                            row[x:x + worn] = [track] * worn
+                    if not edges:
+                        row[a] = row[b - 1] = tint(shade(surface, 0.22, (92, 98, 76)), level)
+                if section.canopy == "tunnel" and t > 0.12:  # dappled sun through leaves
+                    patch = tint(shade(surface, 0.30, (150, 150, 130)), level)
+                    cell = int(z / 2.6)
+                    pw = max(1, int(m * 0.8))
+                    for n in range(3):
+                        seed = hash2(cell, n)
+                        if seed % 3:
+                            cx = max(a, int(mid + ((seed % 200) / 100.0 - 1.0) * wide * 0.9))
+                            ex = min(b, cx + pw)
+                            if ex > cx:
+                                row[cx:ex] = [patch] * (ex - cx)
+                line = max(1, int(m * 0.25))
+                if edges and t > 0.05:
+                    white = tint((234, 234, 226), level)
+                    for lx, rx in ((max(0, left + line), min(w, left + 2 * line)),
+                                   (max(0, right - 2 * line), min(w, right - line))):
                         if rx > lx:
-                            row[lx:rx] = [tint((228, 188, 60), level)] * (rx - lx)
-                    if apron == "walk" and t > 0.08:
-                        kerb = tint((206, 202, 190), level)
-                        for x in (left - 1, right):
-                            if 0 <= x < w:
-                                row[x] = kerb
+                            row[lx:rx] = [white] * (rx - lx)
+                if centre == "double" or (centre == "dash" and int(z / 4.5) % 2 == 0):
+                    lx, rx = max(0, int(mid - line / 2)), min(w, int(mid - line / 2) + line)
+                    if rx > lx:
+                        row[lx:rx] = [tint((228, 188, 60), level)] * (rx - lx)
+                if apron == "walk" and t > 0.08:
+                    kerb = tint((206, 202, 190), level)
+                    for x in (left - 1, right):
+                        if 0 <= x < w:
+                            row[x] = kerb
             for near_edge, far_edge, arm, inner, outer, tone in marks:
                 if near_edge < beyond and far_edge > ahead:
                     fill = tint(tone, level)
@@ -704,196 +767,61 @@ class World:
                         if xb > xa:
                             row[xa:xb] = [fill] * (xb - xa)
 
-    def _mall_ground(self, row, left, right, mid, m, z, beyond, level, t, section, style):
-        """Real-life Purdue campus mall ground & layered hardscape/planting sides."""
-        w = self.w
-        dim = 0.08 if section.canopy == "partial" else 0.0
-        # Wrap periodic mall geometry to lap distance so ground, walls, and decor stay locked on Lap 2+.
-        z_lap = z % self.scene.length
-        z_beyond = (self.d + beyond) % self.scene.length
+    def _plan_row(self, row, t, ahead, beyond, level, mid, m):
+        """One screen row of a ground plan: runs of surface, measured from the plan's centre line."""
+        plan, w = self.plan, self.w
+        station = (self.d + ahead) % self.scene.length
+        span = beyond - ahead  # metres of ride this row of pixels covers: the further, the coarser the copy
+        depth = 0 if span < 1.0 else 1 if span < 4.0 else 2 if span < 16.0 else 3
+        ends, codes = plan.edges(depth, station)
+        origin = mid - m * self.offset
+        at = min(w, max(0, int(origin - m * plan.levels[depth][2])))
+        if at > 0:
+            self._plan_fill(row, 0, at, PLAN_LAWN, station, origin, m, level, t)
+        before = -1
+        kerb = tint(shade(PLAN_GROUND[PLAN_LAWN][2], 0.28), level) if t > 0.1 else None
+        for index in range(len(codes)):
+            code = codes[index]
+            end = min(w, max(0, int(origin + m * ends[index])))
+            if end > at:
+                self._plan_fill(row, at, end, code, station, origin, m, level, t)
+                # A dark edge where lawn meets paving.
+                if kerb and at > 0 and before >= 0 and (code == PLAN_LAWN) != (before == PLAN_LAWN) \
+                        and code not in (PLAN_FLOWERS, PLAN_SHRUBS, PLAN_MULCH) \
+                        and before not in (PLAN_FLOWERS, PLAN_SHRUBS, PLAN_MULCH):
+                    row[at if code == PLAN_LAWN else at - 1] = kerb
+                at = end
+            before = code
+        if at < w:
+            self._plan_fill(row, at, w, PLAN_LAWN, station, origin, m, level, t)
 
-        def span_bounds(edge_x, side, d0, d1):
-            xa, xb = sorted((int(edge_x + side * m * d0), int(edge_x + side * m * d1)))
-            return max(0, xa), min(w, xb)
-
-        def paint_span(edge_x, side, d0, d1, tone):
-            xa, xb = span_bounds(edge_x, side, d0, d1)
-            if xb > xa:
-                row[xa:xb] = [tint(shade(tone, dim) if dim else tone, level)] * (xb - xa)
-
-        def paint_speckled(xa, xb, base_tone, alt_tone, flower_a, flower_b, z_step, x_step, seed_salt):
-            if xb <= xa:
-                return
-            row[xa:xb] = [tint(base_tone, level)] * (xb - xa)
-            if t < 0.09 or m <= 0:
-                return
-            zi = int(z_lap / z_step)
-            inv = 1.0 / max(1.0, m * x_step)
-            fa, fb, alt = tint(flower_a, level), tint(flower_b, level), tint(alt_tone, level)
-            for x in range(xa, xb):
-                ci = int((x - mid) * inv)
-                k = hash2(zi * 97 + ci, seed_salt)
-                if k % 5 == 0:
-                    row[x] = fa
-                elif k % 7 == 0:
-                    row[x] = fb
-                elif k % 3 == 0:
-                    row[x] = alt
-
-        def paint_pavers(xa, xb, z_step, x_step, palette, seed_salt):
-            if xb <= xa:
-                return
-            if t < 0.08 or m <= 0:
-                row[xa:xb] = [tint(palette[0], level)] * (xb - xa)
-                return
-            zi = int(z_lap / z_step)
-            inv = 1.0 / max(1.0, m * x_step)
-            tones = tuple(tint(c, level) for c in palette)
-            n = len(tones)
-            for x in range(xa, xb):
-                ci = int((x - mid) * inv)
-                row[x] = tones[hash2(zi * 53 + ci + (zi & 1), seed_salt) % n]
-
-        # 1. Base campus turf across both sides.
-        if left > 0:
-            self._cover(row, 0, min(w, left), section.left.cover, z_lap, mid, m, level, t)
-        if right < w:
-            self._cover(row, max(0, right), w, section.right.cover, z_lap, mid, m, level, t)
-
-        slab_joint = t > 0.08 and int(z_lap / 3.2) != int(z_beyond / 3.2)
-
-        def paint_slabs(a, b):
-            if b <= a:
-                return
-            surf = MALL_CONCRETE[int(z_lap / 3.2) & 1]
-            if slab_joint:
-                surf = shade(surf, 0.16)
-            if dim:
-                surf = shade(surf, dim)
-            row[a:b] = [tint(surf, level)] * (b - a)
-            if t > 0.11:
-                seam = int(mid)
-                if a < seam < b:
-                    row[seam] = tint(shade(surf, 0.14), level)
-
-        if style == "memorial":
-            # Left: Memorial Mall Green (flush lawn, periodic diagonal/cross concrete walkways & flowerbed borders).
-            cross = (z_lap % 34.0) < 2.8
-            if cross:
-                paint_span(left, -1, 0.0, 42.0, MALL_CONCRETE[0])
-            elif 2.8 <= (z_lap % 34.0) < 4.6:
-                xa, xb = span_bounds(left, -1, 0.4, 8.5)
-                paint_speckled(xa, xb, (54, 102, 44), (42, 86, 36), (222, 74, 72), (238, 134, 48), 0.7, 0.6, 17)
-            elif t > 0.10 and 0 <= left - 1 < w:
-                row[left - 1] = tint((64, 118, 52), level)
-            # Right: Stewart Center concrete apron / sidewalk + foundation mulch/shrub border.
-            paint_span(right, 1, 0.0, 0.4, MALL_CURB)
-            apron_tone = MALL_CONCRETE[int(z_lap / 3.2) & 1]
-            if slab_joint:
-                apron_tone = shade(apron_tone, 0.14)
-            paint_span(right, 1, 0.4, 5.0, shade(apron_tone, 0.06))
-            xa, xb = span_bounds(right, 1, 5.0, 6.2)
-            paint_speckled(xa, xb, MALL_MULCH[0], (52, 98, 44), (68, 122, 52), (82, 58, 42), 0.8, 0.7, 19)
-            # Central path: brushed warm buff concrete slabs with crisp center control joint (Hello Walk).
-            paint_slabs(max(0, left), min(w, right))
-
-        elif style == "centennial":
-            # Centennial Mall: slate cycle track, left sidewalk + bike pads, right rain garden + rose-brick promenade.
-            cross = (z_lap % 26.0) < 3.4
-            band = (z_lap % 13.0) < 1.3
-            # Left side: curb, concrete sidewalk (brick apron at crosswalks), bike-rack pads & perennial beds.
-            paint_span(left, -1, 0.0, 0.5, MALL_CURB)
-            if cross:
-                xa, xb = span_bounds(left, -1, 0.5, 5.2)
-                paint_pavers(xa, xb, 0.7, 0.55, (MALL_BRICK[0], MALL_BRICK[1], (184, 142, 126)), 23)
-            else:
-                sw = MALL_CONCRETE[int(z_lap / 2.8) & 1]
-                if t > 0.08 and int(z_lap / 2.8) != int(z_beyond / 2.8):
-                    sw = shade(sw, 0.14)
-                paint_span(left, -1, 0.5, 3.0, sw)
-                if (z_lap % 26.0) < 12.0:
-                    paint_span(left, -1, 3.0, 5.2, (186, 182, 174))
-                else:
-                    xa, xb = span_bounds(left, -1, 3.0, 5.2)
-                    paint_speckled(xa, xb, (56, 102, 44), (44, 86, 36), (238, 196, 40), (222, 86, 142), 0.7, 0.55, 29)
-            # Right side: curb -> rain garden with Black-eyed Susans -> inner curb -> wide brick promenade -> beds.
-            paint_span(right, 1, 0.0, 0.5, MALL_CURB)
-            if cross:
-                paint_span(right, 1, 0.5, 3.0, MALL_CONCRETE[0])
-            else:
-                xa, xb = span_bounds(right, 1, 0.5, 2.6)
-                paint_speckled(xa, xb, (56, 104, 44), (72, 120, 52), (242, 198, 38), (226, 174, 26), 0.65, 0.5, 31)
-                paint_span(right, 1, 2.6, 3.0, MALL_CURB)
-            if band:
-                paint_span(right, 1, 3.0, 9.4, (216, 212, 202))
-            else:
-                xa, xb = span_bounds(right, 1, 3.0, 9.4)
-                paint_pavers(xa, xb, 0.65, 0.55, ((182, 134, 120), (168, 120, 106), (176, 130, 114), (156, 112, 100)), 37)
-            # Raised mulched hydrangea/grass planting bed behind the limestone seat wall.
-            if not cross:
-                xa, xb = span_bounds(right, 1, 9.4, 11.8)
-                paint_speckled(xa, xb, (64, 112, 50), (84, 62, 44), (202, 222, 118), (82, 132, 60), 0.75, 0.6, 41)
-            # Rider's dedicated 2-way bike lane: slate gray with concrete-and-charcoal zebra crosswalks.
-            a, b = max(0, left), min(w, right)
-            if b > a:
-                surf = MALL_BIKE[int(z_lap / 4.0) & 1]
-                if dim:
-                    surf = shade(surf, dim)
-                if cross and t > 0.08:
-                    span = max(1, right - left)
-                    light_bar, dark_bar = tint((212, 208, 198), level), tint((84, 88, 96), level)
-                    for x in range(a, b):
-                        row[x] = light_bar if ((x - left) * 9 // span) % 2 == 0 else dark_bar
-                else:
-                    row[a:b] = [tint(surf, level)] * (b - a)
-
-        elif style == "purdue":
-            # Purdue Mall / Engineering Fountain: warm tan pavers, concrete curbs, sculpted lawn, pink begonia borders.
-            cross = (z_lap % 28.0) < 3.6
-            for side in (-1, 1):
-                ex = left if side < 0 else right
-                paint_span(ex, side, 0.0, 0.7, MALL_CURB)
-                if t > 0.10:
-                    trim_x = int(ex + side * m * 0.7)
-                    if 0 <= trim_x < w:
-                        row[trim_x] = tint((116, 112, 106), level)
-                if cross:
-                    xa, xb = span_bounds(ex, side, 0.7, 16.0)
-                    paint_pavers(xa, xb, 0.7, 0.6, (MALL_TAN_PAVER[0], MALL_TAN_PAVER[1], (198, 188, 172)), 43)
-                else:
-                    xa, xb = span_bounds(ex, side, 4.8, 6.6)
-                    paint_speckled(xa, xb, (76, 56, 42), (52, 98, 42), (220, 66, 130), (240, 108, 162), 0.6, 0.5, 47)
-            a, b = max(0, left), min(w, right)
-            if b > a:
-                p0, p1 = (shade(c, dim) for c in MALL_TAN_PAVER) if dim else MALL_TAN_PAVER
-                paint_pavers(a, b, 0.75, 0.65, (p0, p1, shade(p0, 0.06)), 53)
-
+    def _plan_fill(self, row, a, b, code, station, origin, m, level, t):
+        pattern, size, tone_a, tone_b = PLAN_GROUND[code]
+        band = int(station / size) & 1
+        if pattern == "flat":
+            row[a:b] = [tint(tone_a, level)] * (b - a)
+        elif pattern == "z":
+            row[a:b] = [tint(tone_a if band else tone_b, level)] * (b - a)
+        elif pattern == "speck":
+            row[a:b] = [tint(tone_a, level)] * (b - a)
+            if t >= 0.09:
+                inv = 1.0 / max(1.0, m * size)
+                fleck = tint(tone_b, level)
+                gold = tint((244, 214, 92), level) if code == PLAN_FLOWERS else fleck
+                cell = int(station / size) * 97
+                for x in range(a, b):
+                    k = hash2(cell + math.floor((x - origin) * inv), 41 + code)
+                    if k % 3 == 0:
+                        row[x] = gold if k % 5 == 1 else fleck
+        elif m * size < 2.0:
+            row[a:b] = [tint(shade(tone_a, 0.5, tone_b) if pattern == "x" else tone_a if band else tone_b, level)] \
+                * (b - a)
         else:
-            # Stadium Mall: brushed concrete promenade, periodic 3-tone herringbone brick crosswalk plazas & tree allée.
-            plaza = (z_lap % 38.0) < 6.5
-            for side in (-1, 1):
-                ex = left if side < 0 else right
-                paint_span(ex, side, 0.0, 0.4, MALL_CURB)
-                if plaza:
-                    paint_span(ex, side, 0.4, 5.0, MALL_CONCRETE[0])
-                    xa, xb = span_bounds(ex, side, 5.0, 7.2)
-                    paint_speckled(xa, xb, (54, 102, 42), MALL_MULCH[0], (232, 132, 38), (218, 76, 126), 0.7, 0.6, 59)
-                else:
-                    xa, xb = span_bounds(ex, side, 4.2, 5.4)
-                    paint_speckled(xa, xb, (64, 114, 50), MALL_MULCH[0], (78, 134, 58), (88, 64, 46), 0.9, 0.7, 61)
-                    paint_span(ex, side, 7.2, 9.2, MALL_CONCRETE[1])
-            a, b = max(0, left), min(w, right)
-            if b > a:
-                if plaza:
-                    border = (z_lap % 38.0) < 0.55 or (z_lap % 38.0) > 5.95
-                    if border:
-                        row[a:b] = [tint(MALL_CURB, level)] * (b - a)
-                    else:
-                        paint_pavers(a, b, 0.55, 0.50,
-                                     ((158, 104, 94), (114, 116, 122), (176, 160, 142), (138, 92, 86), (130, 130, 134)),
-                                     67)
-                else:
-                    paint_slabs(a, b)
+            first, second = tint(tone_a, level), tint(tone_b, level)
+            inv = 1.0 / (m * size)
+            if pattern == "x":
+                band = 0
+            row[a:b] = [first if (math.floor((x - origin) * inv) + band) & 1 else second for x in range(a, b)]
 
     def _cover(self, row, a, b, cover, z, mid, m, level, t):
         pattern, stripe, tone_a, tone_b = GROUND.get(cover, GROUND["meadow"])
@@ -939,11 +867,6 @@ class World:
         if section.bridge:
             woods = [("woods", max(6.0, spec.edge) + WOODS_BACKSET, WOODS_FULL)] if spec.cover == "woods" else []
             return woods + [("guardrail" if woods or section.road in ("lane", "path") else "parapet", 0.5, 1.1)]
-        style = _mall_style(section)
-        if style == "centennial" and k == 1:
-            return [("seatwall", 9.4, 1.10)]
-        if style == "purdue":
-            return [("hedge", 6.2, 1.20), ("seatwall", 5.2, 1.10)]
         if spec.cover == "woods":
             return [("woods", spec.edge + WOODS_BACKSET, WOODS_FULL)]
         if spec.cover == "corn":
@@ -980,15 +903,7 @@ class World:
                             yield b, ("slab", kind, side, offset + back, height, a, b, width)
                             continue
                         pieces = [(a, b)]
-                        cut_spans = list(gaps[side])
-                        if kind in ("seatwall", "hedge"):
-                            period = 26.0 if _mall_style(section) == "centennial" else 28.0
-                            station = self.d % self.scene.length
-                            k0 = math.floor((station + a - 6.0) / period)
-                            k1 = math.floor((station + b + 2.0) / period) + 1
-                            for kk in range(k0, k1):
-                                cut_spans.append((kk * period - 1.5 - station, kk * period + 5.0 - station))
-                        for lo, hi in cut_spans:
+                        for lo, hi in gaps[side]:
                             nxt = []
                             for pa, pb in pieces:
                                 if hi <= pa or lo >= pb:
@@ -1002,18 +917,10 @@ class World:
                         for pa, pb in pieces:
                             if pb - pa >= 0.05:
                                 yield pb, ("slab", kind, side, offset, height, pa, pb, width)
-        # End-cap walls where woods, corn, or a storefront row begin, plus campus mall gateways.
+        # End-cap walls where woods, corn, or a storefront row begin.
         for (_, _, before), (start, _, section) in zip(self.sections, self.sections[1:]):
-            b_style, s_style = _mall_style(before), _mall_style(section)
-            if b_style == "stadium" and s_style != "stadium":
-                arch = start - 6.0
-                if 0.5 < arch < far:
-                    yield arch, ("gateway", _road_width(before))
             if not 0.5 < start < far:
                 continue
-            if s_style == "memorial" and b_style != "memorial":
-                for side in (-1, 1):
-                    yield start, ("pier", side, 0.9, 0)
             for k, side in ((0, -1), (1, 1)):
                 had = {kind for kind, _, _ in self._walls(before, k)}
                 for kind, offset, height in self._walls(section, k):
@@ -1036,8 +943,10 @@ class World:
                 if b - a >= 0.05:
                     yield b, ("slab", kind, mark.side, reach(mark.setback), height, a, b, width)
         yield from self._decor(far)
+        if self.plan:
+            yield from self._plan_sprites(far)
         for ahead, mark in self.scene.landmarks_ahead(self.d, 2600):
-            if ahead <= 1.0:
+            if ahead <= 1.0 or self.planned(mark.distance):
                 continue
             if mark.kind in TALL and (mark.setback > 160 or ahead > far):
                 depth = math.hypot(ahead, mark.setback)
@@ -1059,7 +968,7 @@ class World:
                     seed = hash2(i, side + 7)
                     at = i * spacing + seed % 6
                     ahead = at - start
-                    if not -4.0 < ahead <= far or at >= length:
+                    if not -4.0 < ahead <= far or at >= length or self.planned(at):
                         continue
                     section = self.scene.at(at)
                     spec = section.left if k == 0 else section.right
@@ -1075,7 +984,7 @@ class World:
                                           "pine" if seed % 7 == 0 else "oak")
                     elif spec.trees == "line" and seed % 2 == 0:
                         yield ahead, ("tree", side, max(2.0, spec.edge * 0.5 + 1.5), seed, "oak")
-                    elif cover in ("lawn", "yards", "campus", "golf", "cemetery") and not _is_mall(section) and seed % (5 if cover == "campus" else 9) == 0:
+                    elif cover in ("lawn", "yards", "campus", "golf", "cemetery") and seed % (5 if cover == "campus" else 9) == 0:
                         yield ahead, ("tree", side, spec.edge + 2 + (seed >> 3) % 28, seed,
                                       "pine" if seed % 3 == 0 else "maple")
                     elif cover == "scrub" and seed % 3 == 0:
@@ -1097,72 +1006,11 @@ class World:
                             yield ahead, ("lamp", side, 1.0)
                         elif seed % 6 == 2 and cover == "shops":
                             yield ahead, ("tree", side, 1.8, seed, "street")
-                    elif _is_mall(section):
-                        style = _mall_style(section)
-                        if style == "memorial":
-                            if seed % 4 == 0:
-                                off = (7.5 if side < 0 else 9.0) + (seed >> 3) % 16
-                                yield ahead, ("tree", side, off, seed, "oak" if seed % 2 == 0 else "maple")
-                            if ahead > 0.5:
-                                if i % 4 == 1 and _mall_style(self.scene.at(at - 6.0)) == "memorial":
-                                    yield ahead, ("lamp", side, 1.4 if side < 0 else 1.5, 2 if side > 0 else 1)
-                                elif side > 0 and i % 3 == 0:
-                                    yield ahead, ("bike_rack", side, 3.6, seed)
-                                elif side > 0 and i % 4 == 2:
-                                    yield ahead, ("planter", side, 5.4, 1)
-                                elif side < 0 and i % 6 == 3:
-                                    yield ahead, ("bench", side, 2.2, 0)
-                                elif side > 0 and i % 5 == 3:
-                                    yield ahead, ("bench", side, 2.4, 1)
-                        elif style == "centennial":
-                            if seed % 4 == 0:
-                                off = (8.0 if side < 0 else 13.0) + (seed >> 3) % 14
-                                yield ahead, ("tree", side, off, seed, "oak" if seed % 2 == 0 else "maple")
-                            if ahead > 0.5 and (at % 26.0) >= 4.2:
-                                if side > 0 and i % 3 == 1:
-                                    # Iconic Purdue black lamppost with twin overflowing pink petunia baskets in the rain garden.
-                                    yield ahead, ("lamp", side, 1.55, 2)
-                                elif side < 0 and i % 4 == 2:
-                                    yield ahead, ("lamp", side, 3.2, 2)
-                                elif side < 0 and i % 3 == 0 and (at % 26.0) < 12.0:
-                                    yield ahead, ("bike_rack", side, 3.9, seed)
-                                elif side < 0 and i % 5 == 4:
-                                    yield ahead, ("bench", side, 3.4, 1)
-                                elif side > 0 and i % 4 == 0:
-                                    yield ahead, ("bench", side, 8.2, 1)
-                                elif side > 0 and i % 3 == 2:
-                                    yield ahead, ("planter", side, 8.7, 0 if i % 6 == 2 else 1)
-                        elif style == "purdue":
-                            if seed % 4 == 0:
-                                yield ahead, ("tree", side, 8.5 + (seed >> 3) % 14, seed, "maple" if seed % 2 == 0 else "oak")
-                            if ahead > 0.5:
-                                if i % 4 == 1:
-                                    yield ahead, ("lamp", side, 1.3, 2 if i % 8 == 1 else 1)
-                                elif (at % 28.0) < 5.5 and i % 2 == 0:
-                                    yield ahead, ("pier", side, 5.0, 1)
-                        else:  # stadium mall: crisp formal tree allée + paver plaza furniture
-                            if i % 2 == 0:
-                                at_grid = i * spacing
-                                a_grid = at_grid - start
-                                if -4.0 < a_grid <= far and at_grid < length and (at_grid % 38.0) >= 7.0:
-                                    yield a_grid, ("tree", side, 4.8, seed, "maple" if i % 4 == 0 else "oak")
-                            if ahead > 0.5:
-                                in_plaza = (at % 38.0) < 6.8
-                                if in_plaza and i % 2 == 0:
-                                    yield ahead, ("bench", side, 2.4, 1)
-                                elif in_plaza:
-                                    yield ahead, ("planter", side, 2.9, 2)
-                                elif i % 4 == 1:
-                                    yield ahead, ("lamp", side, 1.5, 1)
-                                elif i % 5 == 3:
-                                    yield ahead, ("bike_rack", side, 3.4, seed)
-                                elif i % 3 == 0:
-                                    yield ahead, ("planter", side, 5.8, 1)
             pole_gap = 46.0
             for i in range(max(0, math.floor(start / pole_gap)), math.floor((start + far) / pole_gap) + 1):
                 at = i * pole_gap
                 ahead = at - start
-                if not 1.0 < ahead <= far or at >= length:
+                if not 1.0 < ahead <= far or at >= length or self.planned(at):
                     continue
                 section = self.scene.at(at)
                 if section.bridge or section.poles == "none":
@@ -1175,6 +1023,59 @@ class World:
                     and self.section(ahead).road in ("lane", "road", "highway"):
                 yield ahead + 2.2, ("mailbox", mark.side, 1.4)
 
+    def _plan_sprites(self, far):
+        """The walls and standing things of a ground plan, by metres ahead of the rider."""
+        plan = self.plan
+        start = self.d % self.scene.length
+        lo, hi = start + SLABS[0], start + far
+        if hi <= plan.start or lo >= plan.end:
+            return
+        off = self.offset
+        seen = []
+        walls = plan.walls
+        for index in range(bisect_left(plan.wall_ends, lo), len(walls)):
+            s0, d0, s1, d1, u0, u1, style = walls[index]
+            if min(s0, s1) >= hi:
+                if max(s0, s1) - plan.reach >= hi:
+                    break
+                continue
+            a0, a1 = s0 - start, s1 - start
+            if (a1 - a0) * (off - d0) + (d1 - d0) * (NEAR + a0) <= 0.0:
+                continue  # its outside faces away from the rider
+            # A wall that faces the rider is in half light; one alongside is lit or shaded by the sun.
+            dim = 1 if abs(d1 - d0) > abs(a1 - a0) else 0 if ((d0 + d1) / 2 > off) == self.sun_left else 2
+            piece = (a0, d0, u0, a1, d1, u1) if a0 <= a1 else (a1, d1, u1, a0, d0, u0)
+            seen.append((abs((d0 + d1) / 2 - off), *piece, style, dim))
+        # Painted from the far end of the sight line to the near: among equals, the outermost first.
+        seen.sort(key=lambda piece: piece[0], reverse=True)
+        for _, an, dn, un, af, df, uf, style, dim in seen:
+            depth = af - an
+            if depth < 0.05:
+                if SLABS[0] < an < far:
+                    yield af, ("pwall", an, dn, un, af, df, uf, style, dim)
+                continue
+            for near, beyond in zip(SLABS, SLABS[1:]):
+                a, b = max(an, near), min(af, beyond, far)
+                if b - a < 0.02:
+                    continue
+                fa, fb = (a - an) / depth, (b - an) / depth
+                yield b, ("pwall", a, dn + (df - dn) * fa, un + (uf - un) * fa,
+                          b, dn + (df - dn) * fb, un + (uf - un) * fb, style, dim)
+        things = plan.things
+        for index in range(bisect_left(plan.thing_stations, start - 4.0), len(things)):
+            s, d, kind, style, variant, size, caption = things[index]
+            ahead = s - start
+            if ahead > far:
+                break
+            if kind == "t":
+                if style != "bush" or ahead < 150.0:
+                    yield ahead, ("ptree", d, variant, style, size)
+            else:
+                yield ahead, ("pthing", d, style, variant, size, caption)
+        for s, d, height, label in plan.names:
+            if 6.0 < s - start < 90.0:
+                yield s - start, ("pname", d, height, label)
+
     def draw(self, ahead, payload):
         """Draw one sprite; *ahead* is the depth it was sorted by."""
         kind = payload[0]
@@ -1182,17 +1083,19 @@ class World:
             return self._slab(*payload[1:])
         if kind == "face":
             return self._face(*payload[1:])
+        if kind == "pwall":
+            return self._plan_wall(*payload[1:])
         if kind == "skyline":
             return self._skyline(payload[1], payload[2], ahead)
         t, y = self.view.project(ahead)
         base = round(y)
-        width = _road_width(self.section(ahead))
         level = haze_level(t)
         m = self.unit * t
+        if kind in ("ptree", "pthing", "pname"):
+            return self._plan_thing(payload, ahead, t, base, level, m)
+        width = _road_width(self.section(ahead))
         if kind == "mark":
             return self._mark(payload[1], ahead, t, base, width, level, m)
-        if kind == "gateway":
-            return self._gateway(t, base, payload[1], level, m)
         side, offset = payload[1], payload[2]
         x = self.x(t, side, offset, width)
         if x < -40 * m - 4 or x > self.w + 40 * m + 4:
@@ -1223,12 +1126,11 @@ class World:
             last_x = first_x + 1
         clip = pb.clip_bottom
         is_shop = kind in ("facade", "shopfront")
-        base_d = (self.d % self.scene.length) if kind in ("seatwall", "hedge") else self.d
         for x in range(max(0, first_x), min(self.w, last_x)):
             f = 0.5 if abs(span) < 0.01 else min(1.0, max(0.0, (x + 0.5 - x0) / span))
             t = t0 + f * (t1 - t0)
             base = int(y0 + f * (y1 - y0))
-            cell = int((base_d + NEAR / t - NEAR) / cell_size)
+            cell = int((self.d + NEAR / t - NEAR) / cell_size)
             tall, front = (self._storefront(kind, side, cell)[0::3]) if is_shop else (height, None)
             n = max(1, int(tall * self.unit * t + 0.5))
             if n <= 400:
@@ -1316,10 +1218,64 @@ class World:
                     tone = face
                 px[top + i][x] = tone
 
-    def _gateway(self, t, base, width, level, m):
+    def _plan_x(self, t, right):
+        """Screen x of a point *right* metres to the right of a plan's centre line."""
+        return self.middle(min(t, 1.0)) + self.spread * t * (right - self.offset)
+
+    def _plan_wall(self, an, dn, un, af, df, uf, style, dim):
+        """A flat piece of wall from its near end to its far end: metres ahead, right and along the wall."""
+        wall, roof, storeys = self.plan.styles[style]
+        tall = hall_height(wall, storeys, roof)
+        front = (wall, storeys, roof, dim)
+        pb, px = self.pb, self.pb.px
+        t0, y0 = self.view.project(af)
+        t1, y1 = self.view.project(an)
+        x0, x1 = self._plan_x(t0, df), self._plan_x(t1, dn)
+        span, depth = x1 - x0, af - an
+        first_x, last_x = sorted((int(round(x0)), int(round(x1))))
+        if last_x == first_x:
+            last_x = first_x + 1
+        clip = pb.clip_bottom
+        for x in range(max(0, first_x), min(self.w, last_x)):
+            f = 0.5 if abs(span) < 0.01 else min(1.0, max(0.0, (x + 0.5 - x0) / span))
+            t = t0 + f * (t1 - t0)
+            base = int(y0 + f * (y1 - y0))
+            # How far along the piece this column looks: by its depth, or straight across a wall seen square on.
+            g = min(1.0, max(0.0, (af - (NEAR / t - NEAR)) / depth)) if depth > 0.05 else f
+            n = max(1, int(tall * self.unit * t + 0.5))
+            if n <= 400:
+                cell = int((uf + (un - uf) * g) / HALL_PITCH) % HALL_CELLS
+                self._blit_col(px, x, base, clip, *_column("hall", n, cell, haze_level(t), front))
+
+    def _plan_thing(self, payload, ahead, t, base, level, m):
+        """A tree, a piece of furniture, a monument or a building's name standing on a plan."""
+        kind, right = payload[0], payload[1]
+        x = self._plan_x(t, right)
+        if kind == "pname":
+            self._label(x, base - payload[2] * m - 2, payload[3], ahead, (244, 244, 240), (30, 34, 46), 90, 2)
+            return
+        if x < -40 * m - 4 or x > self.w + 40 * m + 4:
+            return
+        if kind == "ptree":
+            draw_tree(self.pb, x, base, m * payload[4] / 100, payload[3], payload[2], level, self.sun_left)
+            return
+        style, variant, size, caption = payload[2:]
+        if style == "gateway":
+            self._gateway(t, base, right, variant / 10, level, m)
+            tall = 7.0 * m
+        else:
+            painter = PAINTERS[style]
+            brush = Brush(self.pb, x, base, m * size / 100, level, self.sun_left)
+            brush.spin = self.elapsed
+            painter(brush, variant, 1 if right > self.offset else -1)
+            tall = painter.height * m * size / 100
+        if caption:
+            self._label(x, base - tall - 2, caption, ahead, (244, 244, 240), (30, 34, 46), 150, 0)
+
+    def _gateway(self, t, base, right, half, level, m):
         """Purdue Gateway to the Future Arch: twin stepped limestone piers with lanterns and curved steel arch."""
-        lx = self.x(t, -1, 1.4, width)
-        rx = self.x(t, 1, 1.4, width)
+        lx = self._plan_x(t, right - half)
+        rx = self._plan_x(t, right + half)
         if rx < -20 or lx > self.w + 20:
             return
         for px, side in ((lx, -1), (rx, 1)):
@@ -1523,8 +1479,22 @@ class World:
     def collect_labels(self):
         """Return candidate landmark, street-name and town-board captions without painting pixels."""
         self.labels.clear()
+        plan = self.plan
+        start = self.d % self.scene.length
+        if plan and start + self.view.far > plan.start and start < plan.end:
+            for s, right, kind, style, _, size, caption in plan.things:
+                if caption and 6.0 < s - start < 150.0:
+                    t, y = self.view.project(s - start)
+                    tall = (7.0 if style == "gateway" else PAINTERS[style].height * size / 100) * self.unit * t
+                    self._label(self._plan_x(t, right), round(y) - tall - 2, caption, s - start,
+                                (244, 244, 240), (30, 34, 46), 150, 0)
+            for s, right, height, label in plan.names:
+                if 6.0 < s - start < 90.0:
+                    t, y = self.view.project(s - start)
+                    self._label(self._plan_x(t, right), round(y) - height * self.unit * t - 2, label, s - start,
+                                (244, 244, 240), (30, 34, 46), 90, 2)
         for ahead, mark in self.scene.landmarks_ahead(self.d, self.view.far):
-            if not 6.0 < ahead < self.view.far or not mark.label:
+            if not 6.0 < ahead < self.view.far or not mark.label or self.planned(mark.distance):
                 continue
             if mark.kind in TALL and mark.setback > 160:
                 continue  # drawn on the distant skyline without a roadside caption

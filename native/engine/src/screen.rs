@@ -665,7 +665,10 @@ pub(crate) fn render_scene(
                 }
             }
             Sprite::Pacer { name, jersey, lane } => {
-                let rx = mid + lane * wide;
+                let rx = match world.as_ref() {
+                    Some(world) => world.lane(ahead, t, *lane),
+                    None => mid + lane * wide,
+                };
                 let p_phase = imod(trunc_i(ride.elapsed * 5.2), 4);
                 draw_pixel_cyclist(&mut pb, rx, base_y as f64, t * 0.95, *jersey, p_phase, false, 0);
                 if 7.0 < ahead && ahead < 52.0 && h >= 15 && base_y < pb.clip_bottom {
@@ -676,7 +679,12 @@ pub(crate) fn render_scene(
             }
             Sprite::Arch { label, col, laser } => {
                 let tall = 4i64.max(round_i(t * ph as f64 * 0.72));
-                let info = draw_hd_arch(&mut pb, top, mid - wide - 1.0, mid + wide + 1.0, base_y, tall, label, *col, *laser);
+                // Inside a ground plan the arch stands over the path the riders keep to.
+                let (left, right) = match world.as_ref().filter(|world| world.planned(d + ahead)) {
+                    Some(world) => (world.lane(ahead, t, -3.0), world.lane(ahead, t, 3.0)),
+                    None => (mid - wide - 1.0, mid + wide + 1.0),
+                };
+                let info = draw_hd_arch(&mut pb, top, left, right, base_y, tall, label, *col, *laser);
                 if let Some((lx, rx, row_y, label, accent)) = info {
                     if base_y - tall < pb.clip_bottom {
                         overlays.push(Overlay::Arch { lx, rx, row_y, label, accent });

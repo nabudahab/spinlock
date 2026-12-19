@@ -50,7 +50,7 @@ Excommunicated’s published endpoint lies 221 m from its start. The game follow
 
 ### Roadside scenery
 
-What stands beside each course comes from two bundled gzip-compressed tables, `roadsides.csv.gz` and `landmarks.csv.gz`. They are built from land cover, crop maps, building footprints, OpenStreetMap, the U.S. Wind Turbine Database and notes from image-reading scouts who worked through straightened aerial sheets of every kilometre. [Scenery data, how it is built, and attribution](scenery.md)
+What stands beside each course comes from bundled gzip-compressed tables: `roadsides.csv.gz` and `landmarks.csv.gz`, and `plans.csv.gz` for the Purdue campus on Urban Sprawl, which is drawn from a ground plan of its walks, lawns and buildings. They are built from land cover, crop maps, building footprints, OpenStreetMap, the U.S. Wind Turbine Database and notes from image-reading scouts who worked through straightened aerial sheets of every kilometre. [Scenery data, how it is built, and attribution](scenery.md)
 
 The renderer draws them as pixel art: crop rows that converge on the horizon, standing corn, forest edges that close into a tunnel on the Kerber and Sugar Crash climbs, white board fences, farmsteads with bins and machine sheds in their scouted colours, pole lines, kerbed streets of storefronts, the Purdue Bell Tower, Hovde Hall, the Memorial Union, the Tippecanoe County Courthouse, Triple XXX, the black railroad truss beside the Columbia Street bridge, and the turbines of the Benton and White County wind farms. Street-name blades, town boards and creek markers name the places a local rider would know. Trees, crop rows, façades, cars and animals are original art placed by rule; colours and sightlines are approximations.
 

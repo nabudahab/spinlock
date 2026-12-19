@@ -644,19 +644,19 @@ _static("fountain", 3, 4.5, 4, (
     ("D", 0, 3.35, 0.45, 0.45, (176, 212, 232)),
 ))
 
-# Purdue Engineering Fountain: circular wall, curved wings, four tapered concrete pylons and tall spray.
+# Purdue Engineering Fountain: a low rim round the basin, four concrete pylons that sweep out at the
+# foot, and the jet between them.
 _static("eng_fountain", 4, 12.5, 8.5, (
-    ("B", -7.8, 0, 7.8, 1.25, (218, 212, 198)), ("B", -7.8, 1.15, 7.8, 1.38, (234, 228, 214)),
-    *(("B", x - 0.25, 0.45, x + 0.25, 0.82, (124, 120, 112)) for x in (-6.6, -5.0, -3.4, -1.8, 1.8, 3.4, 5.0, 6.6)),
-    ("R", -7.2, -2.0, 1.25, 4.4, (212, 206, 192), 4.2, 0.0),
-    ("R", 2.0, 7.2, 1.25, 4.4, (200, 194, 180), 0.0, 4.2),
-    ("R", -3.6, -1.5, 1.25, 11.4, (226, 220, 206), 0.65, 0.15),
-    ("R", -1.8, -0.5, 1.25, 10.6, (210, 204, 190), 0.3, 0.25),
-    ("R", 0.5, 1.8, 1.25, 10.6, (206, 200, 186), 0.25, 0.3),
-    ("R", 1.5, 3.6, 1.25, 11.4, (218, 212, 198), 0.15, 0.65),
-    ("B", -0.65, 1.25, 0.65, 3.8, (172, 174, 176)),
-    ("R", -0.9, 0.9, 3.6, 10.2, (238, 244, 248), 0.72),
-    ("R", -0.55, 0.55, 3.8, 9.6, (192, 222, 238), 0.42),
+    ("B", -7.8, 0, 7.8, 0.4, (218, 212, 198)), ("B", -7.8, 0.32, 7.8, 0.5, (234, 228, 214)),
+    ("R", -7.2, -2.0, 0.4, 4.4, (212, 206, 192), 4.2, 0.0),
+    ("R", 2.0, 7.2, 0.4, 4.4, (200, 194, 180), 0.0, 4.2),
+    ("R", -3.6, -1.5, 0.4, 11.4, (226, 220, 206), 0.65, 0.15),
+    ("R", -1.8, -0.5, 0.4, 10.6, (210, 204, 190), 0.3, 0.25),
+    ("R", 0.5, 1.8, 0.4, 10.6, (206, 200, 186), 0.25, 0.3),
+    ("R", 1.5, 3.6, 0.4, 11.4, (218, 212, 198), 0.15, 0.65),
+    ("B", -0.65, 0.4, 0.65, 2.2, (172, 174, 176)),
+    ("R", -0.9, 0.9, 2.0, 10.2, (238, 244, 248), 0.72),
+    ("R", -0.55, 0.55, 2.2, 9.6, (192, 222, 238), 0.42),
 ))
 
 _static("tower", 4, 30, 3, (
@@ -1069,22 +1069,31 @@ def _stone(b, seed, side):
     b.box(-0.35, 0, 0.35, 0.9 + (seed % 3) * 0.25, (208, 206, 198) if seed % 3 else (152, 152, 150))
 
 
+@painter("statue", depth=0.5, height=3.4, half=0.9)
+def _statue(b, seed, side):
+    """A bronze figure on a stone plinth, or the Unfinished Block P (1)."""
+    if seed == 1:
+        rock, face = (170, 164, 150), (206, 198, 180)
+        b.boxes(((-0.85, 0.0, 0.85, 0.4, rock), (-0.7, 0.4, 0.05, 0.75, face), (-0.55, 0.4, -0.1, 3.0, face),
+                 (-0.7, 2.6, 0.6, 3.0, face), (0.35, 1.7, 0.75, 2.9, face), (-0.1, 1.5, 0.6, 1.85, face)))
+        return
+    stone, cap, bronze, lit = (198, 192, 176), (220, 214, 198), (92, 78, 56), (132, 112, 78)
+    b.boxes(((-0.8, 0.0, 0.8, 0.25, (170, 164, 150)), (-0.6, 0.25, 0.6, 1.3, stone), (-0.7, 1.2, 0.7, 1.4, cap),
+             (-0.28, 1.4, -0.04, 2.3, bronze), (0.04, 1.4, 0.28, 2.3, bronze),
+             (-0.36, 2.2, 0.36, 3.0, bronze), (-0.36, 2.3, -0.2, 3.0, lit),
+             (-0.52, 2.3, -0.36, 2.95, bronze), (0.36, 2.3, 0.52, 2.95, bronze)))
+    b.disc(0.0, 3.2, 0.22, 0.22, bronze)
+
+
 @painter("bench", depth=0.5, height=1.0, half=1.2)
 def _bench(b, seed, side):
-    if seed == 1:
-        # Black curved welded wire-mesh campus bench (Centennial Mall & Stadium Mall).
-        iron, mesh, hi = (28, 32, 38), (52, 58, 66), (76, 82, 90)
-        b.boxes(((-1.05, 0.0, -0.90, 0.48, iron), (0.90, 0.0, 1.05, 0.48, iron),
-                 (-1.12, 0.38, 1.12, 0.54, iron), (-1.06, 0.42, 1.06, 0.50, mesh),
-                 (-1.10, 0.54, 1.10, 0.92, iron), (-1.04, 0.58, 1.04, 0.86, mesh),
-                 (-1.14, 0.46, -1.00, 0.70, hi), (1.00, 0.46, 1.14, 0.70, hi),
-                 (-0.08, 0.48, 0.08, 0.90, iron)))
-        return
-    wood, wood_dk, iron = (146, 98, 62), (112, 72, 44), (38, 40, 46)
-    b.boxes(((-1.05, 0.0, -0.88, 0.48, iron), (0.88, 0.0, 1.05, 0.48, iron),
-             (-1.12, 0.42, 1.12, 0.56, wood), (-1.12, 0.36, 1.12, 0.43, wood_dk),
-             (-1.10, 0.62, 1.10, 0.88, wood), (-1.10, 0.84, 1.10, 0.90, wood_dk),
-             (-1.08, 0.48, -0.96, 0.92, iron), (0.96, 0.48, 1.08, 0.92, iron)))
+    # Black curved welded wire-mesh campus bench (Centennial Mall & Stadium Mall).
+    iron, mesh, hi = (28, 32, 38), (52, 58, 66), (76, 82, 90)
+    b.boxes(((-1.05, 0.0, -0.90, 0.48, iron), (0.90, 0.0, 1.05, 0.48, iron),
+             (-1.12, 0.38, 1.12, 0.54, iron), (-1.06, 0.42, 1.06, 0.50, mesh),
+             (-1.10, 0.54, 1.10, 0.92, iron), (-1.04, 0.58, 1.04, 0.86, mesh),
+             (-1.14, 0.46, -1.00, 0.70, hi), (1.00, 0.46, 1.14, 0.70, hi),
+             (-0.08, 0.48, 0.08, 0.90, iron)))
 
 
 @painter("bike_rack", depth=0.5, height=1.2, half=2.2)
@@ -1108,9 +1117,8 @@ def _bike_rack(b, seed, side):
 
 @painter("planter", depth=0.6, height=1.7, half=1.8)
 def _planter(b, seed, side):
-    """Campus landscape accents: limestone urn planter (0), mulched shrub/flower bed (1), trash bin + shrub (2)."""
-    kind = seed % 3
-    if kind == 0:
+    """Campus landscape accents: limestone urn planter (0), trash bin + shrub (2)."""
+    if seed % 3 == 0:
         stone, stone_lt, stone_dk = (212, 206, 190), (232, 226, 210), (174, 168, 152)
         b.boxes(((-0.78, 0.0, 0.78, 0.18, stone_dk), (-0.66, 0.18, 0.66, 0.96, stone),
                  (-0.72, 0.88, 0.72, 1.02, stone_lt), (-0.42, 1.02, 0.42, 1.18, stone_dk)))
@@ -1119,15 +1127,6 @@ def _planter(b, seed, side):
         for dx, dy, tone in ((-0.38, 1.56, (224, 72, 134)), (0.0, 1.62, (242, 114, 164)),
                              (0.36, 1.54, (214, 58, 118)), (-0.18, 1.50, (240, 184, 58))):
             b.disc(dx, dy, 0.22, 0.18, tone)
-    elif kind == 1:
-        mulch, leaf_dk, leaf_lt = (86, 60, 42), (44, 96, 40), (74, 134, 56)
-        b.box(-1.6, 0.0, 1.6, 0.20, mulch)
-        for dx, r, h in ((-0.95, 0.62, 0.66), (0.0, 0.74, 0.78), (0.95, 0.58, 0.62)):
-            b.disc(dx, 0.16 + h * 0.5, r, h * 0.52, leaf_dk)
-            b.disc(dx - 0.12, 0.22 + h * 0.55, r * 0.72, h * 0.36, leaf_lt)
-        bloom = (206, 224, 118) if (seed >> 2) % 3 == 0 else (232, 92, 144) if (seed >> 2) % 3 == 1 else (238, 178, 42)
-        for dx, dy in ((-1.05, 0.64), (-0.45, 0.78), (0.12, 0.84), (0.72, 0.68), (1.12, 0.56)):
-            b.disc(dx, dy, 0.15, 0.13, bloom)
     else:
         # Black hooded campus trash receptacle beside a compact clipped boxwood.
         bin_c, bin_hi, trim = (30, 34, 40), (54, 58, 66), (48, 96, 56)
@@ -1140,32 +1139,13 @@ def _planter(b, seed, side):
 
 @painter("pier", depth=0.8, height=4.2, half=1.6)
 def _pier(b, seed, side):
-    """Indiana limestone campus gateway piers: '97 pillar (0), Purdue Mall acorn pier (1), Gateway arch pier (2)."""
-    stone, cap, dark = (208, 200, 182), (228, 222, 206), (156, 148, 134)
-    if seed == 1:
-        b.boxes(((-0.62, 0.0, 0.62, 0.24, dark), (-0.52, 0.24, 0.52, 1.38, stone),
-                 (-0.58, 1.32, 0.58, 1.50, cap), (-0.18, 0.70, 0.18, 0.96, (238, 232, 206))))
-        b.disc(0.0, 1.72, 0.34, 0.30, cap)
-        return
-    if seed == 2:
-        # Tall stepped buff Indiana limestone pier topped with bronze lantern (Gateway to the Future).
-        b.boxes(((-0.96, 0.0, 0.96, 0.65, dark), (-0.82, 0.65, 0.82, 5.4, stone),
-                 (0.42, 0.65, 0.82, 5.4, dark), (-0.92, 5.25, 0.92, 5.65, cap),
-                 (-0.52, 5.65, 0.52, 6.75, (250, 236, 182)),
-                 (-0.56, 5.65, -0.44, 6.75, (38, 40, 44)), (0.44, 5.65, 0.56, 6.75, (38, 40, 44)),
-                 (-0.62, 6.70, 0.62, 6.92, (38, 40, 44)), (-0.32, 6.92, 0.32, 7.18, (38, 40, 44))))
-        return
-    # Class of 1897 limestone entry pier + adjacent low limestone wall & wrought-iron fence wing.
-    b.boxes(((-0.78, 0.0, 0.78, 0.32, dark), (-0.64, 0.32, 0.64, 2.75, stone),
-             (0.32, 0.32, 0.64, 2.75, dark), (-0.78, 2.70, 0.78, 3.18, cap),
-             (-0.32, 2.15, 0.32, 2.48, (112, 82, 46))))
-    wx0, wx1 = (0.72, 2.5) if side > 0 else (-2.5, -0.72)
-    b.box(wx0, 0.0, wx1, 0.95, stone)
-    b.box(wx0, 0.88, wx1, 1.02, cap)
-    b.box(wx0, 1.72, wx1, 1.80, (30, 34, 38))
-    for k in range(5):
-        px = wx0 + 0.18 + k * 0.36
-        b.box(px - 0.04, 1.02, px + 0.04, 1.88, (30, 34, 38))
+    """Tall stepped buff Indiana limestone pier topped with a bronze lantern (Gateway to the Future)."""
+    stone, cap, dark, iron = (208, 200, 182), (228, 222, 206), (156, 148, 134), (38, 40, 44)
+    b.boxes(((-0.96, 0.0, 0.96, 0.65, dark), (-0.82, 0.65, 0.82, 5.4, stone),
+             (0.42, 0.65, 0.82, 5.4, dark), (-0.92, 5.25, 0.92, 5.65, cap),
+             (-0.52, 5.65, 0.52, 6.75, (250, 236, 182)),
+             (-0.56, 5.65, -0.44, 6.75, iron), (0.44, 5.65, 0.56, 6.75, iron),
+             (-0.62, 6.70, 0.62, 6.92, iron), (-0.32, 6.92, 0.32, 7.18, iron)))
 
 
 @painter("lamp")
@@ -1179,14 +1159,14 @@ def _lamp(b, seed, side):
                  (-0.32, 5.24, 0.32, 5.42, cap), (-0.16, 5.42, 0.16, 5.62, cap),
                  (-0.06, 5.62, 0.06, 5.80, cap)))
         if seed == 2:
-            # Iconic Purdue twin overflowing magenta-pink petunia hanging baskets on dual iron brackets.
-            b.boxes(((-0.74, 3.62, 0.74, 3.74, cap), (-0.66, 3.35, -0.56, 3.66, cap),
-                     (0.56, 3.35, 0.66, 3.66, cap)))
-            for bx in (-0.60, 0.60):
-                b.disc(bx, 3.08, 0.44, 0.34, (48, 96, 42))
-                b.disc(bx, 3.16, 0.52, 0.40, (206, 52, 128))
-                b.disc(bx - 0.12, 3.24, 0.32, 0.24, (238, 108, 174))
-                b.disc(bx + 0.14, 3.04, 0.26, 0.22, (164, 34, 96))
+            # Iconic Purdue twin hanging lavender-pink petunia baskets on dual iron brackets (Centennial Mall).
+            b.boxes(((-0.56, 3.66, 0.56, 3.76, cap), (-0.50, 3.44, -0.42, 3.68, cap),
+                     (0.42, 3.44, 0.50, 3.68, cap)))
+            for bx in (-0.46, 0.46):
+                b.disc(bx, 3.16, 0.34, 0.26, (48, 96, 42))
+                b.disc(bx, 3.24, 0.36, 0.28, (196, 94, 148))
+                b.disc(bx - 0.08, 3.30, 0.22, 0.16, (226, 146, 188))
+                b.disc(bx + 0.10, 3.14, 0.18, 0.14, (152, 62, 114))
         return
     # Arm reaches towards the carriageway (-side) where the luminaire hangs.
     pole = (48, 50, 56)

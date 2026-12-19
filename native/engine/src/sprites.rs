@@ -601,6 +601,7 @@ painters! {
     Stone = "stone" (0.0, 4.0, 1.0),
     Ballfield = "ballfield" (8, 10, 13),
     Playground = "playground" (4, 3, 6),
+    Statue = "statue" (0.5, 3.4, 0.9),
     Bench = "bench" (0.5, 1.0, 1.2),
     BikeRack = "bike_rack" (0.5, 1.2, 2.2),
     Planter = "planter" (0.6, 1.7, 1.8),
@@ -1169,20 +1170,17 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
             b.disc(0.0, 3.35, 0.45, 0.45, rgb(176, 212, 232));
         }
         EngFountain => {
-            b.r#box(-7.8, 0.0, 7.8, 1.25, rgb(218, 212, 198));
-            b.r#box(-7.8, 1.15, 7.8, 1.38, rgb(234, 228, 214));
-            for x in [-6.6, -5.0, -3.4, -1.8, 1.8, 3.4, 5.0, 6.6] {
-                b.r#box(x - 0.25, 0.45, x + 0.25, 0.82, rgb(124, 120, 112));
-            }
-            b.roof_taper(-7.2, -2.0, 1.25, 4.4, rgb(212, 206, 192), Some(4.2), Some(0.0));
-            b.roof_taper(2.0, 7.2, 1.25, 4.4, rgb(200, 194, 180), Some(0.0), Some(4.2));
-            b.roof_taper(-3.6, -1.5, 1.25, 11.4, rgb(226, 220, 206), Some(0.65), Some(0.15));
-            b.roof_taper(-1.8, -0.5, 1.25, 10.6, rgb(210, 204, 190), Some(0.3), Some(0.25));
-            b.roof_taper(0.5, 1.8, 1.25, 10.6, rgb(206, 200, 186), Some(0.25), Some(0.3));
-            b.roof_taper(1.5, 3.6, 1.25, 11.4, rgb(218, 212, 198), Some(0.15), Some(0.65));
-            b.r#box(-0.65, 1.25, 0.65, 3.8, rgb(172, 174, 176));
-            b.roof_shape(-0.9, 0.9, 3.6, 10.2, rgb(238, 244, 248), Some(0.72));
-            b.roof_shape(-0.55, 0.55, 3.8, 9.6, rgb(192, 222, 238), Some(0.42));
+            b.r#box(-7.8, 0.0, 7.8, 0.4, rgb(218, 212, 198));
+            b.r#box(-7.8, 0.32, 7.8, 0.5, rgb(234, 228, 214));
+            b.roof_taper(-7.2, -2.0, 0.4, 4.4, rgb(212, 206, 192), Some(4.2), Some(0.0));
+            b.roof_taper(2.0, 7.2, 0.4, 4.4, rgb(200, 194, 180), Some(0.0), Some(4.2));
+            b.roof_taper(-3.6, -1.5, 0.4, 11.4, rgb(226, 220, 206), Some(0.65), Some(0.15));
+            b.roof_taper(-1.8, -0.5, 0.4, 10.6, rgb(210, 204, 190), Some(0.3), Some(0.25));
+            b.roof_taper(0.5, 1.8, 0.4, 10.6, rgb(206, 200, 186), Some(0.25), Some(0.3));
+            b.roof_taper(1.5, 3.6, 0.4, 11.4, rgb(218, 212, 198), Some(0.15), Some(0.65));
+            b.r#box(-0.65, 0.4, 0.65, 2.2, rgb(172, 174, 176));
+            b.roof_shape(-0.9, 0.9, 2.0, 10.2, rgb(238, 244, 248), Some(0.72));
+            b.roof_shape(-0.55, 0.55, 2.2, 9.6, rgb(192, 222, 238), Some(0.42));
         }
         Tower => {
             let walls = b.walls.unwrap_or(p("brick"));
@@ -1325,29 +1323,41 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
             b.r#box(-3.0, 2.4, 3.0, 2.7, rgb(60, 120, 200));
             b.line(3.0, 2.4, 5.5, 0.0, rgb(236, 196, 60));
         }
-        Bench => {
+        Statue => {
+            // A bronze figure on a stone plinth, or the Unfinished Block P (1).
             if seed == 1 {
-                let (iron, mesh, hi) = (rgb(28, 32, 38), rgb(52, 58, 66), rgb(76, 82, 90));
-                b.r#box(-1.05, 0.0, -0.90, 0.48, iron);
-                b.r#box(0.90, 0.0, 1.05, 0.48, iron);
-                b.r#box(-1.12, 0.38, 1.12, 0.54, iron);
-                b.r#box(-1.06, 0.42, 1.06, 0.50, mesh);
-                b.r#box(-1.10, 0.54, 1.10, 0.92, iron);
-                b.r#box(-1.04, 0.58, 1.04, 0.86, mesh);
-                b.r#box(-1.14, 0.46, -1.00, 0.70, hi);
-                b.r#box(1.00, 0.46, 1.14, 0.70, hi);
-                b.r#box(-0.08, 0.48, 0.08, 0.90, iron);
+                let (rock, face) = (rgb(170, 164, 150), rgb(206, 198, 180));
+                b.r#box(-0.85, 0.0, 0.85, 0.4, rock);
+                b.r#box(-0.7, 0.4, 0.05, 0.75, face);
+                b.r#box(-0.55, 0.4, -0.1, 3.0, face);
+                b.r#box(-0.7, 2.6, 0.6, 3.0, face);
+                b.r#box(0.35, 1.7, 0.75, 2.9, face);
+                b.r#box(-0.1, 1.5, 0.6, 1.85, face);
                 return;
             }
-            let (wood, wood_dk, iron) = (rgb(146, 98, 62), rgb(112, 72, 44), rgb(38, 40, 46));
-            b.r#box(-1.05, 0.0, -0.88, 0.48, iron);
-            b.r#box(0.88, 0.0, 1.05, 0.48, iron);
-            b.r#box(-1.12, 0.42, 1.12, 0.56, wood);
-            b.r#box(-1.12, 0.36, 1.12, 0.43, wood_dk);
-            b.r#box(-1.10, 0.62, 1.10, 0.88, wood);
-            b.r#box(-1.10, 0.84, 1.10, 0.90, wood_dk);
-            b.r#box(-1.08, 0.48, -0.96, 0.92, iron);
-            b.r#box(0.96, 0.48, 1.08, 0.92, iron);
+            let (stone, cap, bronze, lit) = (rgb(198, 192, 176), rgb(220, 214, 198), rgb(92, 78, 56), rgb(132, 112, 78));
+            b.r#box(-0.8, 0.0, 0.8, 0.25, rgb(170, 164, 150));
+            b.r#box(-0.6, 0.25, 0.6, 1.3, stone);
+            b.r#box(-0.7, 1.2, 0.7, 1.4, cap);
+            b.r#box(-0.28, 1.4, -0.04, 2.3, bronze);
+            b.r#box(0.04, 1.4, 0.28, 2.3, bronze);
+            b.r#box(-0.36, 2.2, 0.36, 3.0, bronze);
+            b.r#box(-0.36, 2.3, -0.2, 3.0, lit);
+            b.r#box(-0.52, 2.3, -0.36, 2.95, bronze);
+            b.r#box(0.36, 2.3, 0.52, 2.95, bronze);
+            b.disc(0.0, 3.2, 0.22, 0.22, bronze);
+        }
+        Bench => {
+            let (iron, mesh, hi) = (rgb(28, 32, 38), rgb(52, 58, 66), rgb(76, 82, 90));
+            b.r#box(-1.05, 0.0, -0.90, 0.48, iron);
+            b.r#box(0.90, 0.0, 1.05, 0.48, iron);
+            b.r#box(-1.12, 0.38, 1.12, 0.54, iron);
+            b.r#box(-1.06, 0.42, 1.06, 0.50, mesh);
+            b.r#box(-1.10, 0.54, 1.10, 0.92, iron);
+            b.r#box(-1.04, 0.58, 1.04, 0.86, mesh);
+            b.r#box(-1.14, 0.46, -1.00, 0.70, hi);
+            b.r#box(1.00, 0.46, 1.14, 0.70, hi);
+            b.r#box(-0.08, 0.48, 0.08, 0.90, iron);
         }
         BikeRack => {
             let (pad, iron, tire) = (rgb(176, 172, 164), rgb(32, 36, 42), rgb(26, 28, 32));
@@ -1369,8 +1379,7 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
             }
         }
         Planter => {
-            let kind = imod(seed, 3);
-            if kind == 0 {
+            if imod(seed, 3) == 0 {
                 let (stone, stone_lt, stone_dk) = (rgb(212, 206, 190), rgb(232, 226, 210), rgb(174, 168, 152));
                 b.r#box(-0.78, 0.0, 0.78, 0.18, stone_dk);
                 b.r#box(-0.66, 0.18, 0.66, 0.96, stone);
@@ -1386,21 +1395,6 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
                 ] {
                     b.disc(dx, dy, 0.22, 0.18, tone);
                 }
-            } else if kind == 1 {
-                let (mulch, leaf_dk, leaf_lt) = (rgb(86, 60, 42), rgb(44, 96, 40), rgb(74, 134, 56));
-                b.r#box(-1.6, 0.0, 1.6, 0.20, mulch);
-                for (dx, r, h) in [(-0.95, 0.62, 0.66), (0.0, 0.74, 0.78), (0.95, 0.58, 0.62)] {
-                    b.disc(dx, 0.16 + h * 0.5, r, h * 0.52, leaf_dk);
-                    b.disc(dx - 0.12, 0.22 + h * 0.55, r * 0.72, h * 0.36, leaf_lt);
-                }
-                let bloom = match imod(seed >> 2, 3) {
-                    0 => rgb(206, 224, 118),
-                    1 => rgb(232, 92, 144),
-                    _ => rgb(238, 178, 42),
-                };
-                for (dx, dy) in [(-1.05, 0.64), (-0.45, 0.78), (0.12, 0.84), (0.72, 0.68), (1.12, 0.56)] {
-                    b.disc(dx, dy, 0.15, 0.13, bloom);
-                }
             } else {
                 let (bin_c, bin_hi, trim) = (rgb(30, 34, 40), rgb(54, 58, 66), rgb(48, 96, 56));
                 b.r#box(-0.34, 0.0, 0.34, 0.92, bin_c);
@@ -1414,39 +1408,15 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
         }
         Pier => {
             let (stone, cap, dark) = (rgb(208, 200, 182), rgb(228, 222, 206), rgb(156, 148, 134));
-            if seed == 1 {
-                b.r#box(-0.62, 0.0, 0.62, 0.24, dark);
-                b.r#box(-0.52, 0.24, 0.52, 1.38, stone);
-                b.r#box(-0.58, 1.32, 0.58, 1.50, cap);
-                b.r#box(-0.18, 0.70, 0.18, 0.96, rgb(238, 232, 206));
-                b.disc(0.0, 1.72, 0.34, 0.30, cap);
-                return;
-            }
-            if seed == 2 {
-                b.r#box(-0.96, 0.0, 0.96, 0.65, dark);
-                b.r#box(-0.82, 0.65, 0.82, 5.4, stone);
-                b.r#box(0.42, 0.65, 0.82, 5.4, dark);
-                b.r#box(-0.92, 5.25, 0.92, 5.65, cap);
-                b.r#box(-0.52, 5.65, 0.52, 6.75, rgb(250, 236, 182));
-                b.r#box(-0.56, 5.65, -0.44, 6.75, rgb(38, 40, 44));
-                b.r#box(0.44, 5.65, 0.56, 6.75, rgb(38, 40, 44));
-                b.r#box(-0.62, 6.70, 0.62, 6.92, rgb(38, 40, 44));
-                b.r#box(-0.32, 6.92, 0.32, 7.18, rgb(38, 40, 44));
-                return;
-            }
-            b.r#box(-0.78, 0.0, 0.78, 0.32, dark);
-            b.r#box(-0.64, 0.32, 0.64, 2.75, stone);
-            b.r#box(0.32, 0.32, 0.64, 2.75, dark);
-            b.r#box(-0.78, 2.70, 0.78, 3.18, cap);
-            b.r#box(-0.32, 2.15, 0.32, 2.48, rgb(112, 82, 46));
-            let (wx0, wx1) = if side > 0 { (0.72, 2.5) } else { (-2.5, -0.72) };
-            b.r#box(wx0, 0.0, wx1, 0.95, stone);
-            b.r#box(wx0, 0.88, wx1, 1.02, cap);
-            b.r#box(wx0, 1.72, wx1, 1.80, rgb(30, 34, 38));
-            for k in 0..5i64 {
-                let px = wx0 + 0.18 + k as f64 * 0.36;
-                b.r#box(px - 0.04, 1.02, px + 0.04, 1.88, rgb(30, 34, 38));
-            }
+            b.r#box(-0.96, 0.0, 0.96, 0.65, dark);
+            b.r#box(-0.82, 0.65, 0.82, 5.4, stone);
+            b.r#box(0.42, 0.65, 0.82, 5.4, dark);
+            b.r#box(-0.92, 5.25, 0.92, 5.65, cap);
+            b.r#box(-0.52, 5.65, 0.52, 6.75, rgb(250, 236, 182));
+            b.r#box(-0.56, 5.65, -0.44, 6.75, rgb(38, 40, 44));
+            b.r#box(0.44, 5.65, 0.56, 6.75, rgb(38, 40, 44));
+            b.r#box(-0.62, 6.70, 0.62, 6.92, rgb(38, 40, 44));
+            b.r#box(-0.32, 6.92, 0.32, 7.18, rgb(38, 40, 44));
         }
         Lamp => {
             if seed == 1 || seed == 2 {
@@ -1461,14 +1431,14 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
                 b.r#box(-0.16, 5.42, 0.16, 5.62, cap);
                 b.r#box(-0.06, 5.62, 0.06, 5.80, cap);
                 if seed == 2 {
-                    b.r#box(-0.74, 3.62, 0.74, 3.74, cap);
-                    b.r#box(-0.66, 3.35, -0.56, 3.66, cap);
-                    b.r#box(0.56, 3.35, 0.66, 3.66, cap);
-                    for bx in [-0.60, 0.60] {
-                        b.disc(bx, 3.08, 0.44, 0.34, rgb(48, 96, 42));
-                        b.disc(bx, 3.16, 0.52, 0.40, rgb(206, 52, 128));
-                        b.disc(bx - 0.12, 3.24, 0.32, 0.24, rgb(238, 108, 174));
-                        b.disc(bx + 0.14, 3.04, 0.26, 0.22, rgb(164, 34, 96));
+                    b.r#box(-0.56, 3.66, 0.56, 3.76, cap);
+                    b.r#box(-0.50, 3.44, -0.42, 3.68, cap);
+                    b.r#box(0.42, 3.44, 0.50, 3.68, cap);
+                    for bx in [-0.46, 0.46] {
+                        b.disc(bx, 3.16, 0.34, 0.26, rgb(48, 96, 42));
+                        b.disc(bx, 3.24, 0.36, 0.28, rgb(196, 94, 148));
+                        b.disc(bx - 0.08, 3.30, 0.22, 0.16, rgb(226, 146, 188));
+                        b.disc(bx + 0.10, 3.14, 0.18, 0.14, rgb(152, 62, 114));
                     }
                 }
                 return;

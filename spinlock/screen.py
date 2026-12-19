@@ -349,9 +349,18 @@ class _RoadView:
         return min(self.height, self.height + 1 - bisect_left(self.depths, ahead))
 
 
+def _place(route, distance):
+    """Latitude and longitude of a point of the lap; inside a ground plan, of the plan's centre line."""
+    plan = route.scenery.plan if route.scenery else None
+    if plan and plan.start <= distance % route.length < plan.end:
+        return plan.place(distance % route.length)
+    point = route.at(distance)
+    return point.lat, point.lon
+
+
 def _heading(route, distance):
-    a, b = route.at(distance - 15), route.at(distance + 25)
-    return math.atan2((b.lon - a.lon) * math.cos(math.radians(a.lat)), b.lat - a.lat)
+    (a_lat, a_lon), (b_lat, b_lon) = _place(route, distance - 15), _place(route, distance + 25)
+    return math.atan2((b_lon - a_lon) * math.cos(math.radians(a_lat)), b_lat - a_lat)
 
 
 def _draw_pixel_cyclist(pb, cx, base_y, scale, jersey, phase, blink=False, sway=0):
@@ -704,7 +713,7 @@ def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ft
                 pb.set_px(px, base_y - dy, col)
         elif kind == "pacer":
             pname, pjersey, lane = data
-            rx = mid + lane * wide
+            rx = world.lane(ahead, t, lane) if world else mid + lane * wide
             _draw_pixel_cyclist(pb, rx, base_y, t * 0.95, pjersey, int(ride.elapsed * 5.2) % 4)
             if 7.0 < ahead < 52.0 and H >= 15 and base_y < pb.clip_bottom:
                 tag = f" {pname} +{round(ahead)}m "
@@ -713,7 +722,11 @@ def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ft
         elif kind == "arch":
             label, arch_col, laser = data
             tall = max(4, round(t * ph * 0.72))
-            info = _draw_hd_arch(pb, top, mid - wide - 1, mid + wide + 1, base_y, tall, label, arch_col, laser=laser)
+            if world and world.planned(d + ahead):  # the arch stands over the path the riders keep to
+                left, right = world.lane(ahead, t, -3.0), world.lane(ahead, t, 3.0)
+            else:
+                left, right = mid - wide - 1, mid + wide + 1
+            info = _draw_hd_arch(pb, top, left, right, base_y, tall, label, arch_col, laser=laser)
             if info and base_y - tall < pb.clip_bottom:
                 overlays.append(("arch", *info))
 
