@@ -427,6 +427,22 @@ pub(crate) fn render_scene(
     ftp: Option<f64>,
     landscape_only: bool,
 ) -> PixelBuffer {
+    render_scene_with_labels(c, top, h, route, ride, paused, step, workout, ftp, landscape_only).0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_scene_with_labels(
+    c: &mut Canvas,
+    top: i64,
+    h: i64,
+    route: &Route,
+    ride: &Ride,
+    paused: bool,
+    step: Option<&StepView>,
+    workout: Option<&Workout>,
+    ftp: Option<f64>,
+    landscape_only: bool,
+) -> (PixelBuffer, Vec<Label>) {
     let w = c.w;
     let wf = w as f64;
     let mut pb = PixelBuffer::new(w, h);
@@ -665,7 +681,10 @@ pub(crate) fn render_scene(
                 }
             }
             Sprite::Pacer { name, jersey, lane } => {
-                let rx = mid + lane * wide;
+                let rx = match world.as_ref() {
+                    Some(world) => world.lane(ahead, t, *lane),
+                    None => mid + lane * wide,
+                };
                 let p_phase = imod(trunc_i(ride.elapsed * 5.2), 4);
                 draw_pixel_cyclist(&mut pb, rx, base_y as f64, t * 0.95, *jersey, p_phase, false, 0);
                 if 7.0 < ahead && ahead < 52.0 && h >= 15 && base_y < pb.clip_bottom {
@@ -676,7 +695,12 @@ pub(crate) fn render_scene(
             }
             Sprite::Arch { label, col, laser } => {
                 let tall = 4i64.max(round_i(t * ph as f64 * 0.72));
-                let info = draw_hd_arch(&mut pb, top, mid - wide - 1.0, mid + wide + 1.0, base_y, tall, label, *col, *laser);
+                // Inside a ground plan the arch stands over the path the riders keep to.
+                let (left, right) = match world.as_ref().filter(|world| world.planned(d + ahead)) {
+                    Some(world) => (world.lane(ahead, t, -3.0), world.lane(ahead, t, 3.0)),
+                    None => (mid - wide - 1.0, mid + wide + 1.0),
+                };
+                let info = draw_hd_arch(&mut pb, top, left, right, base_y, tall, label, *col, *laser);
                 if let Some((lx, rx, row_y, label, accent)) = info {
                     if base_y - tall < pb.clip_bottom {
                         overlays.push(Overlay::Arch { lx, rx, row_y, label, accent });
@@ -703,7 +727,12 @@ pub(crate) fn render_scene(
     }
 
     if landscape_only {
-        return pb;
+        let mut labels = match world {
+            Some(world) => world.labels,
+            None => Vec::new(),
+        };
+        labels.sort_by(|a, b| a.cmp_py(b));
+        return (pb, labels);
     }
 
     // 7. The hero rear-view cyclist centred on the road.
@@ -777,7 +806,12 @@ pub(crate) fn render_scene(
         let note = pslice("  ┃┃  PAUSED  ─  press space to ride  ", w);
         c.put(idiv(w - clen(&note), 2), top + idiv(h, 2), &note, Some(PANEL), Some(GOLD), true);
     }
-    pb
+    let mut labels = match world {
+        Some(world) => world.labels,
+        None => Vec::new(),
+    };
+    labels.sort_by(|a, b| a.cmp_py(b));
+    (pb, labels)
 }
 
 /// A 2x2 sub-pixel quadrant-block GPS loop.

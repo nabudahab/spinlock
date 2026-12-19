@@ -9,7 +9,7 @@ mod gui_impl {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
     use spinlock_engine::pymath::clock;
     use spinlock_engine::ride::DemoSensors;
-    use spinlock_engine::{render_world_landscape, Ride, Route, Workout};
+    use spinlock_engine::{render_world_landscape_with_labels, Label, Ride, Route, Workout};
     use winit::application::ApplicationHandler;
     use winit::dpi::LogicalSize;
     use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -77,7 +77,7 @@ mod gui_impl {
             self.fill_rect(x + w - 1, y, 1, h, color);
         }
 
-        fn draw_text(&mut self, text: &str, x: i32, y: i32, size: f32, color: u32, right_align: bool) {
+        fn measure_text(&self, text: &str, size: f32) -> f32 {
             let scale = PxScale::from(size);
             let scaled = self.font.as_scaled(scale);
             let mut width = 0.0f32;
@@ -90,9 +90,57 @@ mod gui_impl {
                 width += scaled.h_advance(g);
                 prev = Some(g);
             }
+            width
+        }
+
+        fn draw_world_labels(&mut self, labels: &[Label], w: i64, rows: i64, has_banner: bool) {
+            let sx = W as f64 / w as f64;
+            let sy = ROAD_H as f64 / (rows * 2) as f64;
+            let top_min = ROAD_Y as i32 + if has_banner { 48 } else { 10 };
+            let bottom_max = (ROAD_Y + ROAD_H) as i32 - 12;
+            let mut taken: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut said: Vec<&str> = Vec::new();
+            for label in labels {
+                if taken.len() == 3 {
+                    break;
+                }
+                if said.contains(&label.text.as_str()) {
+                    continue;
+                }
+                let tw = self.measure_text(&label.text, 16.0).ceil() as i32;
+                let bw = tw + 14;
+                let bh = 24;
+                let bx = (label.x as f64 * sx - bw as f64 / 2.0)
+                    .round()
+                    .clamp(8.0, (W as i32 - bw - 8) as f64) as i32;
+                let by = (ROAD_Y as f64 + label.y as f64 * sy - bh as f64 / 2.0)
+                    .round()
+                    .clamp(top_min as f64, (bottom_max - bh) as f64) as i32;
+                if taken.iter().any(|&(ox, oy, ow, oh)| {
+                    bx - 5 < ox + ow + 5 && bx + bw + 5 > ox - 5 && by - 4 < oy + oh + 4 && by + bh + 4 > oy - 4
+                }) {
+                    continue;
+                }
+                said.push(&label.text);
+                taken.push((bx, by, bw, bh));
+                let plate = ((label.plate.0 as u32) << 16) | ((label.plate.1 as u32) << 8) | (label.plate.2 as u32);
+                let border = (((label.plate.0.saturating_add(44)) as u32) << 16)
+                    | (((label.plate.1.saturating_add(44)) as u32) << 8)
+                    | ((label.plate.2.saturating_add(44)) as u32);
+                let ink = ((label.ink.0 as u32) << 16) | ((label.ink.1 as u32) << 8) | (label.ink.2 as u32);
+                self.fill_rect(bx, by, bw, bh, plate);
+                self.stroke_rect(bx, by, bw, bh, border);
+                self.draw_text(&label.text, bx + 7, by + 3, 16.0, ink, false);
+            }
+        }
+
+        fn draw_text(&mut self, text: &str, x: i32, y: i32, size: f32, color: u32, right_align: bool) {
+            let scale = PxScale::from(size);
+            let scaled = self.font.as_scaled(scale);
+            let width = self.measure_text(text, size);
             let mut pen_x = if right_align { x as f32 - width } else { x as f32 };
             let baseline = y as f32 + scaled.ascent();
-            prev = None;
+            let mut prev = None;
             for ch in text.chars() {
                 let g = scaled.glyph_id(ch);
                 if let Some(p) = prev {
@@ -217,8 +265,11 @@ mod gui_impl {
 
             // 3D world
             let rows = ((ROAD_H as f64 * 320.0) / (2.0 * W as f64)).round() as i64;
-            let pb = render_world_landscape(route, ride, workout, paused, 320, rows, ftp);
+            let (pb, labels) = render_world_landscape_with_labels(route, ride, workout, paused, 320, rows, ftp);
             self.blit_world(&pb);
+            if route.scenery.is_some() {
+                self.draw_world_labels(&labels, 320, rows, paused || workout.is_some());
+            }
 
             let phase = if paused { 0 } else { (crank as usize) % 4 };
             let sway = if !paused && route.at(ride.distance).grade >= 0.06 && ride.watts.unwrap_or(0.0) >= 170.0 {
@@ -227,7 +278,14 @@ mod gui_impl {
                 0
             };
             let blink = !paused && ((ride.elapsed * 3.5) as i64) % 2 == 0;
-            self.draw_rider((W / 2 + W / 10) as i32 + sway, (ROAD_Y + ROAD_H) as i32 - 13, phase, blink);
+            // On a road the rider sits in the right-hand lane; inside a ground plan the view follows the rider's own line.
+            let mut lane = (W / 10) as f64;
+            if let Some(plan) = route.scenery.as_ref().and_then(|s| s.plan.as_ref()) {
+                let at = ride.distance.rem_euclid(route.length);
+                let dist_outside = (plan.start - at).max(at - plan.end).max(0.0);
+                lane *= (dist_outside / 40.0).min(1.0);
+            }
+            self.draw_rider((W / 2) as i32 + lane.round() as i32 + sway, (ROAD_Y + ROAD_H) as i32 - 13, phase, blink);
 
             // Bottom HUD bar (y=540..600)
             self.fill_rect(0, 540, W as i32, 60, DECK);

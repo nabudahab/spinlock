@@ -1,6 +1,6 @@
-//! Projecting the measured road profile onto screen rows (`screen._RoadView`, `screen._heading`).
+//! Projecting the measured road profile onto screen rows (`screen._RoadView`, `screen._place`, `screen._heading`).
 
-use crate::pymath::{bisect_left, fmax, fmin, radians};
+use crate::pymath::{bisect_left, fmax, fmin, fmod_py, radians};
 use crate::terrain::Route;
 
 pub const NEAR: f64 = 10.0;
@@ -73,7 +73,19 @@ impl<'a> RoadView<'a> {
     }
 }
 
+/// Latitude and longitude of a point of the lap; inside a ground plan, of the plan's centre line (`screen._place`).
+fn place(route: &Route, distance: f64) -> (f64, f64) {
+    if let Some(plan) = route.scenery.as_ref().and_then(|scenery| scenery.plan.as_ref()) {
+        let station = fmod_py(distance, route.length);
+        if plan.start <= station && station < plan.end {
+            return plan.place(station);
+        }
+    }
+    let point = route.at(distance);
+    (point.lat, point.lon)
+}
+
 pub fn heading(route: &Route, distance: f64) -> f64 {
-    let (a, b) = (route.at(distance - 15.0), route.at(distance + 25.0));
-    ((b.lon - a.lon) * radians(a.lat).cos()).atan2(b.lat - a.lat)
+    let ((a_lat, a_lon), (b_lat, b_lon)) = (place(route, distance - 15.0), place(route, distance + 25.0));
+    ((b_lon - a_lon) * radians(a_lat).cos()).atan2(b_lat - a_lat)
 }

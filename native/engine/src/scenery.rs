@@ -1,9 +1,12 @@
-//! Roadside scenery indexed by distance (`scenery.py`), read from the same two CSV tables.
+//! Roadside scenery indexed by distance (`scenery.py`), read from the same CSV tables.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::color::{colour, rgb, Rgb};
 use crate::gzip::read_table;
-use crate::pymath::{bisect_right, fmod_py};
+use crate::pymath::{bisect_right, fmax, fmin, fmod_py, trunc_i};
+use crate::sprites::{Painter, TreeKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cover {
@@ -196,6 +199,139 @@ pub struct Landmark {
     pub floors: i64,
 }
 
+/// `SURFACES`: the letters a plan's ground rows are written in (see docs/scenery.md).
+pub const SURFACES: &str = "cagpkbdmfwxhyje";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum HallRoof {
+    Tile,
+    Slate,
+    Flat,
+}
+
+/// What a plan's wall is made of: a hedge, or a hall of *storeys* in the colour *body* under a roof.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PlanStyle {
+    pub hedge: bool,
+    pub body: Rgb,
+    pub roof: HallRoof,
+    pub storeys: i64,
+}
+
+/// One copy of a plan's ground: (right edges in metres, surfaces) for every *step* metres of ride.
+pub struct PlanLevel {
+    pub step: f64,
+    pub cell: f64,
+    pub half: f64,
+    pub rows: Vec<(Vec<f64>, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlanWall {
+    pub s0: f64,
+    pub d0: f64,
+    pub s1: f64,
+    pub d1: f64,
+    pub u0: f64,
+    pub u1: f64,
+    pub style: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlanKind {
+    Tree(TreeKind),
+    Thing(Painter),
+    Gateway,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanThing {
+    pub station: f64,
+    pub right: f64,
+    pub kind: PlanKind,
+    pub variant: i64,
+    pub size: i64,
+    pub caption: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanName {
+    pub station: f64,
+    pub right: f64,
+    pub height: f64,
+    pub label: String,
+}
+
+/// A stretch of a course drawn from a ground plan, in metres along the ride and to its right (`Plan`).
+pub struct Plan {
+    pub start: f64,
+    pub end: f64,
+    pub step: f64,
+    /// (lat, lon, metres the rider keeps right of the plan's centre line) every *step*
+    pub axis: Vec<(f64, f64, f64)>,
+    /// finest first
+    pub levels: Vec<PlanLevel>,
+    /// ordered by where each ends
+    pub walls: Vec<PlanWall>,
+    pub wall_ends: Vec<f64>,
+    pub reach: f64,
+    pub styles: Vec<PlanStyle>,
+    /// ordered by station
+    pub things: Vec<PlanThing>,
+    pub thing_stations: Vec<f64>,
+    pub names: Vec<PlanName>,
+}
+
+impl Plan {
+    fn row(&self, station: f64) -> ((f64, f64, f64), (f64, f64, f64), f64) {
+        let count = self.axis.len() as i64;
+        let f = fmin(count as f64 - 1.0, fmax(0.0, (station - self.start) / self.step));
+        let n = (count - 2).min(trunc_i(f));
+        (self.axis[n as usize], self.axis[n as usize + 1], f - n as f64)
+    }
+
+    /// How far right of the plan's centre line the rider is at *station*.
+    pub fn offset(&self, station: f64) -> f64 {
+        let (a, b, f) = self.row(station);
+        a.2 + (b.2 - a.2) * f
+    }
+
+    /// Latitude and longitude of the plan's centre line at *station*.
+    pub fn place(&self, station: f64) -> (f64, f64) {
+        let (a, b, f) = self.row(station);
+        (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+    }
+
+    /// The (right edges in metres, surfaces) of the ground row of *level* under *station*.
+    pub fn ground(&self, level: usize, station: f64) -> &(Vec<f64>, Vec<u8>) {
+        let l = &self.levels[level];
+        &l.rows[(l.rows.len() as i64 - 1).min(0i64.max(trunc_i((station - self.start) / l.step))) as usize]
+    }
+
+    /// The ground under *station* as `ground` gives it, with slanted sides kept straight.
+    ///
+    /// Where the rows either side of *station* hold the same surfaces in the same order, each edge
+    /// slides from its place in one row to its place in the next rather than jumping there. The
+    /// slid edges are written to *slid*.
+    pub fn edges<'a>(&'a self, level: usize, station: f64, slid: &'a mut Vec<f64>) -> (&'a [f64], &'a [u8]) {
+        let l = &self.levels[level];
+        let f = (station - self.start) / l.step - 0.5;
+        let n = trunc_i(f);
+        if f > 0.0 && n + 1 < l.rows.len() as i64 {
+            let (ends, codes) = &l.rows[n as usize];
+            let (after, others) = &l.rows[n as usize + 1];
+            if codes == others {
+                let k = f - n as f64;
+                slid.clear();
+                slid.extend(ends.iter().zip(after).map(|(a, b)| a + (b - a) * k));
+                return (&slid[..], &codes[..]);
+            }
+        }
+        let (ends, codes) = self.ground(level, station);
+        (&ends[..], &codes[..])
+    }
+}
+
 pub struct Scenery {
     pub length: f64,
     starts: Vec<f64>,
@@ -203,6 +339,7 @@ pub struct Scenery {
     landmarks: Vec<Landmark>,
     stations: Vec<f64>,
     pub city: bool,
+    pub plan: Option<Plan>,
 }
 
 /// `scenery._wrap`: *distance* into `[0, length)`, even when a tiny negative distance makes
@@ -255,7 +392,7 @@ impl Scenery {
             };
             longest = longest.max(run);
         }
-        Ok(Scenery { length, starts, sections, landmarks, stations, city: longest >= 400.0 })
+        Ok(Scenery { length, starts, sections, landmarks, stations, city: longest >= 400.0, plan: None })
     }
 
     pub fn at(&self, distance: f64) -> &Section {
@@ -379,7 +516,7 @@ fn col(header: &[String], name: &str) -> Result<usize, String> {
     header.iter().position(|h| h == name).ok_or(format!("missing column {name}"))
 }
 
-fn int(text: &str) -> Result<i64, String> {
+pub(crate) fn int(text: &str) -> Result<i64, String> {
     text.trim().parse::<i64>().map_err(|e| format!("{text:?}: {e}"))
 }
 
@@ -444,5 +581,129 @@ pub fn load_scenery(data: &Path, slug: &str, length: f64) -> Result<Scenery, Str
             floors,
         });
     }
-    Scenery::new(length, sections, marks)
+    let mut scenery = Scenery::new(length, sections, marks)?;
+    scenery.plan = load_plan(data, slug)?;
+    Ok(scenery)
+}
+
+/// The ground plan of course *slug*, or None where it has none (`load_plan`).
+pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
+    if !(data.join("plans.csv.gz").exists()
+        || data.join("plans.csv").exists()
+        || crate::gzip::embedded_table("plans").is_some())
+    {
+        return Ok(None);
+    }
+    let text = read_table(data, "plans")?;
+    // Columns: route, kind, a, b, c, d, e, style, label
+    let (_, rows) = dict_rows(&text);
+    let tenth = |text: &str| -> Result<f64, String> { Ok(int(text)? as f64 / 10.0) };
+    let mut head = None;
+    let mut steps: BTreeMap<i64, (f64, f64, f64)> = BTreeMap::new();
+    let mut ground: BTreeMap<i64, Vec<(Vec<f64>, Vec<u8>)>> = BTreeMap::new();
+    let (mut axis, mut walls, mut things, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut keys: Vec<(String, String, i64)> = Vec::new();
+    let mut styles: Vec<PlanStyle> = Vec::new();
+    for r in rows.iter().filter(|r| r.len() >= 9 && r[0] == slug) {
+        let kind = r[1].as_str();
+        match kind {
+            "plan" => head = Some((tenth(&r[2])?, tenth(&r[3])?, tenth(&r[4])?)),
+            "level" => {
+                steps.insert(int(&r[2])?, (tenth(&r[3])?, tenth(&r[4])?, tenth(&r[5])?));
+            }
+            "a" => axis.push((int(&r[3])? as f64 / 1e7, int(&r[4])? as f64 / 1e7, int(&r[5])? as f64 / 100.0)),
+            "w" => {
+                let (s0, d0, s1, d1, u0) = (tenth(&r[2])?, tenth(&r[3])?, tenth(&r[4])?, tenth(&r[5])?, tenth(&r[6])?);
+                let parts: Vec<&str> = r[7].split('/').collect();
+                if parts.len() != 3 {
+                    return Err(format!("plan wall style {:?}", r[7]));
+                }
+                let key = (parts[0].to_string(), parts[1].to_string(), int(parts[2])?);
+                let style = match keys.iter().position(|k| *k == key) {
+                    Some(found) => found,
+                    None => {
+                        let roof = match parts[1] {
+                            "tile" => HallRoof::Tile,
+                            "slate" => HallRoof::Slate,
+                            "flat" => HallRoof::Flat,
+                            other => return Err(format!("unknown plan roof {other:?}")),
+                        };
+                        // HALL_WALLS.get(wall) or colour(wall) or HALL_WALLS["brick"]
+                        let body = match parts[0] {
+                            "brick" => rgb(158, 84, 64),
+                            "limestone" => rgb(206, 198, 178),
+                            other => colour(other).unwrap_or(rgb(158, 84, 64)),
+                        };
+                        styles.push(PlanStyle { hedge: parts[0] == "hedge", body, roof, storeys: key.2 });
+                        keys.push(key);
+                        keys.len() - 1
+                    }
+                };
+                let u1 = u0 + ((s1 - s0) * (s1 - s0) + (d1 - d0) * (d1 - d0)).sqrt();
+                walls.push(PlanWall { s0, d0, s1, d1, u0, u1, style });
+            }
+            "t" | "p" => {
+                let name = r[7].as_str();
+                let what = if kind == "t" {
+                    PlanKind::Tree(match name {
+                        "oak" => TreeKind::Oak,
+                        "maple" => TreeKind::Maple,
+                        "pine" => TreeKind::Pine,
+                        "bush" => TreeKind::Bush,
+                        "street" => TreeKind::Street,
+                        other => return Err(format!("unknown plan tree {other:?}")),
+                    })
+                } else if name == "gateway" {
+                    PlanKind::Gateway
+                } else {
+                    PlanKind::Thing(Painter::get(name).ok_or(format!("unknown plan painter {name:?}"))?)
+                };
+                things.push(PlanThing {
+                    station: tenth(&r[2])?,
+                    right: tenth(&r[3])?,
+                    kind: what,
+                    variant: int(&r[4])?,
+                    size: int(&r[5])?,
+                    caption: r[8].clone(),
+                });
+            }
+            "n" => names.push(PlanName { station: tenth(&r[2])?, right: tenth(&r[3])?, height: tenth(&r[4])?, label: r[8].clone() }),
+            _ if kind.starts_with('g') => {
+                let level = int(&kind[1..])?;
+                let (_, cell, half) = *steps.get(&level).ok_or(format!("plan ground before its level {level}"))?;
+                let (mut ends, mut codes, mut cells, mut count) = (Vec::new(), Vec::new(), 0i64, 0i64);
+                for ch in r[7].chars() {
+                    if let Some(digit) = ch.to_digit(10) {
+                        count = count * 10 + digit as i64;
+                    } else {
+                        if !codes.is_empty() {
+                            cells += count;
+                            ends.push(cells as f64 * cell - half);
+                        }
+                        codes.push(SURFACES.find(ch).ok_or(format!("unknown plan surface {ch:?}"))? as u8);
+                        count = 0;
+                    }
+                }
+                cells += count;
+                ends.push(cells as f64 * cell - half);
+                ground.entry(level).or_default().push((ends, codes));
+            }
+            _ => {}
+        }
+    }
+    let Some((start, end, step)) = head else {
+        return Ok(None);
+    };
+    let mut levels = Vec::new();
+    for (level, &(row_step, cell, half)) in &steps {
+        let rows = ground.remove(level).ok_or(format!("plan level {level} has no ground"))?;
+        levels.push(PlanLevel { step: row_step, cell, half, rows });
+    }
+    // Stable sorts, like list.sort(key=...).
+    walls.sort_by(|a, b| fmax(a.s0, a.s1).partial_cmp(&fmax(b.s0, b.s1)).unwrap_or(std::cmp::Ordering::Equal));
+    things.sort_by(|a, b| a.station.partial_cmp(&b.station).unwrap_or(std::cmp::Ordering::Equal));
+    let wall_ends = walls.iter().map(|w| fmax(w.s0, w.s1)).collect();
+    let reach = walls.iter().fold(0.0f64, |reach, w| fmax(reach, (w.s1 - w.s0).abs()));
+    let thing_stations = things.iter().map(|t| t.station).collect();
+    Ok(Some(Plan { start, end, step, axis, levels, walls, wall_ends, reach, styles, things, thing_stations, names }))
 }

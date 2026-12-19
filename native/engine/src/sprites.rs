@@ -290,26 +290,49 @@ const MID_T: u8 = 1;
 const LIT_T: u8 = 2;
 const BARK_T: u8 = 3;
 const BARK_SHADE_T: u8 = 4;
+const DEEP_T: u8 = 5;
+const BARK_DEEP_T: u8 = 6;
 
 fn tree_stamp(kind: TreeKind, variant: i64, h: i64, level: i64, sun_left: bool) -> Stamp {
     let lit_side: i64 = if sun_left { -1 } else { 1 };
     let leaves = if kind == TreeKind::Pine { NEEDLES } else { LEAVES[imod(variant, 3) as usize] };
     let (mut dark, mut mid, lit) = (tint(leaves[0], level), tint(leaves[1], level), tint(leaves[2], level));
+    let mut deep = tint(shade(leaves[0], 0.30), level);
     if kind == TreeKind::Bush {
-        let l = LEAVES[imod(variant, 3) as usize];
+        deep = dark;
         dark = mid;
-        mid = tint(shade_to(l[1], 0.5, l[2]), level);
+        mid = tint(shade_to(leaves[1], 0.5, leaves[2]), level);
     }
-    let palette = [dark, mid, lit, tint(BARK, level), tint(BARK_SHADE, level)];
+    let palette = [
+        dark,
+        mid,
+        lit,
+        tint(BARK, level),
+        tint(BARK_SHADE, level),
+        deep,
+        tint(shade(BARK_SHADE, 0.25), level),
+    ];
     if kind == TreeKind::Pine {
         let half = fmax(1.0, h as f64 * 0.21);
         let mut s = Sketch::new(trunc_i(half * 2.0) + 5, h);
         let trunk = trunc_i(h as f64 * 0.10).max(1);
+        let thick = trunc_i(h as f64 * 0.04).max(1);
         for y in h - trunk..h {
-            s.dot(s.cx, y, BARK_SHADE_T);
+            for dx in 0..thick {
+                let tone = if thick > 1 && (dx == 0) == sun_left { BARK_T } else { BARK_SHADE_T };
+                s.dot(s.cx - idiv(thick, 2) + dx, y, tone);
+            }
         }
         let crown = h - trunk;
-        let tiers: f64 = if h < 14 { 3.0 } else if h < 30 { 4.0 } else { 5.0 };
+        let tiers: f64 = if h < 14 {
+            3.0
+        } else if h < 30 {
+            4.0
+        } else if h < 90 {
+            5.0
+        } else {
+            6.0
+        };
         for dy in 0..crown {
             let f = (dy + 1) as f64 / crown as f64;
             let saw = fmod_py(f * tiers, 1.0);
@@ -324,7 +347,16 @@ fn tree_stamp(kind: TreeKind, variant: i64, h: i64, level: i64, sun_left: bool) 
                     DARK_T
                 };
                 if saw < 0.16 && reach > 1 && dy > 2 {
-                    tone = DARK_T;
+                    tone = if h >= 36 && !sunny { DEEP_T } else { DARK_T };
+                } else if h >= 36 {
+                    let k = hash2(idiv(dx + 64, 2) * 7 + variant, idiv(dy, 2) * 11);
+                    if tone == LIT_T && imod(k, 4) == 0 {
+                        tone = MID_T;
+                    } else if tone == MID_T && imod(k, 6) == 0 {
+                        tone = DARK_T;
+                    } else if tone == DARK_T && imod(k, 5) == 0 {
+                        tone = if !sunny { DEEP_T } else { MID_T };
+                    }
                 }
                 s.dot(s.cx + dx, dy, tone);
             }
@@ -341,7 +373,21 @@ fn tree_stamp(kind: TreeKind, variant: i64, h: i64, level: i64, sun_left: bool) 
     let thick = trunc_i(h as f64 * 0.06).max(1);
     for y in h - trunk..h {
         for dx in 0..thick {
-            let tone = if thick > 1 && (dx == 0) == sun_left { BARK_T } else { BARK_SHADE_T };
+            let tone = if thick <= 2 {
+                if thick > 1 && (dx == 0) == sun_left { BARK_T } else { BARK_SHADE_T }
+            } else {
+                let band = idiv(thick, 3).max(1);
+                let lit_edge = if sun_left { dx < band } else { dx >= thick - band };
+                let far_edge = if sun_left { dx == thick - 1 } else { dx == 0 };
+                let grain = imod(hash2(dx * 5 + variant, idiv(y, 2) * 7), 5) == 0;
+                if lit_edge && !grain {
+                    BARK_T
+                } else if far_edge || grain {
+                    BARK_DEEP_T
+                } else {
+                    BARK_SHADE_T
+                }
+            };
             s.dot(cx - idiv(thick, 2) + dx, y, tone);
         }
     }
@@ -366,21 +412,42 @@ fn tree_stamp(kind: TreeKind, variant: i64, h: i64, level: i64, sun_left: bool) 
         s.disc(cxf + dx * rx, cy + dy * ry, r * rx, r * ry, tone as u8);
     }
     if h >= 14 {
-        // leaf clumps break up the big flat discs
-        for y in 0..s.h.min(trunc_i(crown) + 1) {
+        let leaf = if h < 52 { 1 } else { 2 };
+        for y in 0..s.h.min(trunc_i(crown) + 2) {
+            let gy = idiv(y, leaf);
+            let yf = y as f64;
             for x in 0..s.w - 1 {
                 let i = (y * s.w + x) as usize;
-                match s.px[i] {
-                    Some(MID_T) => {
-                        let k = hash2(idiv(x, 2) * 7 + variant, y * 5);
-                        if imod(k, 9) == 0 {
-                            s.px[i] = Some(DARK_T);
-                        } else if imod(k, 11) == 1 && (y as f64) < cy {
-                            s.px[i] = Some(LIT_T);
+                let Some(tone) = s.px[i] else {
+                    continue;
+                };
+                let k = hash2(idiv(x, leaf) * 7 + variant * 19, gy * 11 + variant * 5);
+                let fine = hash2(x * 3 + variant, y * 5);
+                match tone {
+                    LIT_T => {
+                        if imod(k, 4) == 0 || (imod(k, 3) == 0 && imod(fine, 2) == 0 && yf > cy - ry * 0.30) {
+                            s.px[i] = Some(MID_T);
                         }
                     }
-                    Some(DARK_T) => {
-                        if imod(hash2(idiv(x, 2) * 3 + variant, y * 7), 8) == 0 && (y as f64) < cy + ry * 0.5 {
+                    MID_T => {
+                        if imod(k, 6) == 0 {
+                            s.px[i] = Some(DARK_T);
+                        } else if imod(k, 9) == 1 && yf < cy + ry * 0.10 {
+                            s.px[i] = Some(LIT_T);
+                        } else if leaf > 1 && imod(k, 11) == 3 && imod(fine, 2) == 0 {
+                            s.px[i] = Some(DARK_T);
+                        }
+                    }
+                    DARK_T => {
+                        if yf < cy + ry * 0.42 {
+                            if imod(k, 7) == 0 {
+                                s.px[i] = Some(MID_T);
+                            } else if imod(k, 5) == 0 {
+                                s.px[i] = Some(DEEP_T);
+                            }
+                        } else if imod(k, 3) == 0 || (leaf > 1 && imod(k, 5) == 1 && imod(fine, 2) == 0) {
+                            s.px[i] = Some(DEEP_T);
+                        } else if imod(k, 11) == 0 && yf < cy + ry * 0.72 {
                             s.px[i] = Some(MID_T);
                         }
                     }
@@ -417,14 +484,22 @@ pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind
         TreeKind::Bush => 1.8 + imod(seed, 3) as f64 * 0.5,
         TreeKind::Street => 6.0,
     };
-    let h = trunc_i(tall * m + 0.5).min(150);
+    let h = trunc_i(tall * m + 0.5).min(240);
     let (cx, base) = (round_i(x), round_i(base));
     if h < 2 {
         pb.set_px(cx, base, tint(LEAVES[imod(seed, 3) as usize][0], level));
         return;
     }
-    // Tall stamps are quantised (to 2 px up to 64, then 4 px), as in Python, to keep fewer of them.
-    let qh = if h <= 24 { h } else if h <= 64 { (h + 1) & !1 } else { (h + 2) & !3 };
+    // Tall stamps are quantised, as in Python, to keep fewer of them.
+    let qh = if h <= 24 {
+        h
+    } else if h <= 64 {
+        (h + 1) & !1
+    } else if h <= 140 {
+        (h + 2) & !3
+    } else {
+        (h + 4) & !7
+    };
     let key = (kind, imod(seed, 3), qh, level, sun_left);
     let stamp = TREES.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -513,7 +588,8 @@ painters! {
     Obelisk = "obelisk" (4, 27, 4),
     Gazebo = "gazebo" (4, 6, 4),
     Firehouse = "firehouse" (8, 8, 9),
-    Fountain = "fountain" (3, 11, 5),
+    Fountain = "fountain" (3, 4.5, 4),
+    EngFountain = "eng_fountain" (4, 12.5, 8.5),
     Tower = "tower" (4, 30, 3),
     WaterTower = "water_tower" (6, 38, 8),
     CellTower = "cell_tower" (4, 62, 9),
@@ -525,6 +601,11 @@ painters! {
     Stone = "stone" (0.0, 4.0, 1.0),
     Ballfield = "ballfield" (8, 10, 13),
     Playground = "playground" (4, 3, 6),
+    Statue = "statue" (0.5, 3.4, 0.9),
+    Bench = "bench" (0.5, 1.0, 1.2),
+    BikeRack = "bike_rack" (0.5, 1.2, 2.2),
+    Planter = "planter" (0.6, 1.7, 1.8),
+    Pier = "pier" (0.8, 4.2, 1.6),
     Lamp = "lamp" (0.0, 4.0, 1.0),
     Mailbox = "mailbox" (0.0, 4.0, 1.0),
     Bale = "bale" (0.0, 4.0, 1.0),
@@ -1080,10 +1161,26 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
             }
         }
         Fountain => {
-            for x in [-3.0f64, -1.0, 1.0, 3.0] {
-                b.r#box(x - 0.5, 0.0, x + 0.5, 10.5 - x.abs() * 0.6, rgb(206, 200, 186));
-            }
-            b.r#box(-4.5, 0.0, 4.5, 0.7, rgb(176, 190, 198));
+            b.r#box(-3.4, 0.0, 3.4, 0.7, rgb(194, 186, 170));
+            b.r#box(-3.2, 0.65, 3.2, 0.85, rgb(112, 166, 198));
+            b.r#box(-0.55, 0.7, 0.55, 2.8, rgb(186, 174, 152));
+            b.r#box(-1.4, 1.7, 1.4, 2.05, rgb(176, 160, 132));
+            b.r#box(-0.9, 2.7, 0.9, 2.95, rgb(186, 174, 152));
+            b.disc(0.0, 3.55, 0.7, 0.65, rgb(230, 240, 246));
+            b.disc(0.0, 3.35, 0.45, 0.45, rgb(176, 212, 232));
+        }
+        EngFountain => {
+            b.r#box(-7.8, 0.0, 7.8, 0.4, rgb(218, 212, 198));
+            b.r#box(-7.8, 0.32, 7.8, 0.5, rgb(234, 228, 214));
+            b.roof_taper(-7.2, -2.0, 0.4, 4.4, rgb(212, 206, 192), Some(4.2), Some(0.0));
+            b.roof_taper(2.0, 7.2, 0.4, 4.4, rgb(200, 194, 180), Some(0.0), Some(4.2));
+            b.roof_taper(-3.6, -1.5, 0.4, 11.4, rgb(226, 220, 206), Some(0.65), Some(0.15));
+            b.roof_taper(-1.8, -0.5, 0.4, 10.6, rgb(210, 204, 190), Some(0.3), Some(0.25));
+            b.roof_taper(0.5, 1.8, 0.4, 10.6, rgb(206, 200, 186), Some(0.25), Some(0.3));
+            b.roof_taper(1.5, 3.6, 0.4, 11.4, rgb(218, 212, 198), Some(0.15), Some(0.65));
+            b.r#box(-0.65, 0.4, 0.65, 2.2, rgb(172, 174, 176));
+            b.roof_shape(-0.9, 0.9, 2.0, 10.2, rgb(238, 244, 248), Some(0.72));
+            b.roof_shape(-0.55, 0.55, 2.2, 9.6, rgb(192, 222, 238), Some(0.42));
         }
         Tower => {
             let walls = b.walls.unwrap_or(p("brick"));
@@ -1226,7 +1323,126 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
             b.r#box(-3.0, 2.4, 3.0, 2.7, rgb(60, 120, 200));
             b.line(3.0, 2.4, 5.5, 0.0, rgb(236, 196, 60));
         }
+        Statue => {
+            // A bronze figure on a stone plinth, or the Unfinished Block P (1).
+            if seed == 1 {
+                let (rock, face) = (rgb(170, 164, 150), rgb(206, 198, 180));
+                b.r#box(-0.85, 0.0, 0.85, 0.4, rock);
+                b.r#box(-0.7, 0.4, 0.05, 0.75, face);
+                b.r#box(-0.55, 0.4, -0.1, 3.0, face);
+                b.r#box(-0.7, 2.6, 0.6, 3.0, face);
+                b.r#box(0.35, 1.7, 0.75, 2.9, face);
+                b.r#box(-0.1, 1.5, 0.6, 1.85, face);
+                return;
+            }
+            let (stone, cap, bronze, lit) = (rgb(198, 192, 176), rgb(220, 214, 198), rgb(92, 78, 56), rgb(132, 112, 78));
+            b.r#box(-0.8, 0.0, 0.8, 0.25, rgb(170, 164, 150));
+            b.r#box(-0.6, 0.25, 0.6, 1.3, stone);
+            b.r#box(-0.7, 1.2, 0.7, 1.4, cap);
+            b.r#box(-0.28, 1.4, -0.04, 2.3, bronze);
+            b.r#box(0.04, 1.4, 0.28, 2.3, bronze);
+            b.r#box(-0.36, 2.2, 0.36, 3.0, bronze);
+            b.r#box(-0.36, 2.3, -0.2, 3.0, lit);
+            b.r#box(-0.52, 2.3, -0.36, 2.95, bronze);
+            b.r#box(0.36, 2.3, 0.52, 2.95, bronze);
+            b.disc(0.0, 3.2, 0.22, 0.22, bronze);
+        }
+        Bench => {
+            let (iron, mesh, hi) = (rgb(28, 32, 38), rgb(52, 58, 66), rgb(76, 82, 90));
+            b.r#box(-1.05, 0.0, -0.90, 0.48, iron);
+            b.r#box(0.90, 0.0, 1.05, 0.48, iron);
+            b.r#box(-1.12, 0.38, 1.12, 0.54, iron);
+            b.r#box(-1.06, 0.42, 1.06, 0.50, mesh);
+            b.r#box(-1.10, 0.54, 1.10, 0.92, iron);
+            b.r#box(-1.04, 0.58, 1.04, 0.86, mesh);
+            b.r#box(-1.14, 0.46, -1.00, 0.70, hi);
+            b.r#box(1.00, 0.46, 1.14, 0.70, hi);
+            b.r#box(-0.08, 0.48, 0.08, 0.90, iron);
+        }
+        BikeRack => {
+            let (pad, iron, tire) = (rgb(176, 172, 164), rgb(32, 36, 42), rgb(26, 28, 32));
+            let frames = [rgb(190, 48, 44), rgb(44, 102, 176), rgb(222, 178, 46), rgb(48, 134, 82), rgb(218, 220, 222)];
+            b.r#box(-2.1, 0.0, 2.1, 0.10, pad);
+            for k in 0..5i64 {
+                let rx = -1.6 + k as f64 * 0.8;
+                b.r#box(rx - 0.22, 0.08, rx - 0.14, 0.82, iron);
+                b.r#box(rx + 0.14, 0.08, rx + 0.22, 0.82, iron);
+                b.r#box(rx - 0.22, 0.74, rx + 0.22, 0.84, iron);
+                if imod(seed + k, 2) == 0 {
+                    let col = frames[imod(seed + k * 3, frames.len() as i64) as usize];
+                    b.disc(rx - 0.12, 0.34, 0.28, 0.28, tire);
+                    b.disc(rx + 0.18, 0.34, 0.26, 0.26, tire);
+                    b.line(rx - 0.12, 0.36, rx + 0.18, 0.78, col);
+                    b.line(rx - 0.12, 0.72, rx + 0.18, 0.74, col);
+                    b.r#box(rx - 0.22, 0.78, rx - 0.04, 0.88, tire);
+                }
+            }
+        }
+        Planter => {
+            if imod(seed, 3) == 0 {
+                let (stone, stone_lt, stone_dk) = (rgb(212, 206, 190), rgb(232, 226, 210), rgb(174, 168, 152));
+                b.r#box(-0.78, 0.0, 0.78, 0.18, stone_dk);
+                b.r#box(-0.66, 0.18, 0.66, 0.96, stone);
+                b.r#box(-0.72, 0.88, 0.72, 1.02, stone_lt);
+                b.r#box(-0.42, 1.02, 0.42, 1.18, stone_dk);
+                b.roof_shape(-0.74, 0.74, 1.18, 1.44, stone_lt, Some(-0.12));
+                b.disc(0.0, 1.50, 0.74, 0.30, rgb(54, 108, 46));
+                for (dx, dy, tone) in [
+                    (-0.38, 1.56, rgb(224, 72, 134)),
+                    (0.0, 1.62, rgb(242, 114, 164)),
+                    (0.36, 1.54, rgb(214, 58, 118)),
+                    (-0.18, 1.50, rgb(240, 184, 58)),
+                ] {
+                    b.disc(dx, dy, 0.22, 0.18, tone);
+                }
+            } else {
+                let (bin_c, bin_hi, trim) = (rgb(30, 34, 40), rgb(54, 58, 66), rgb(48, 96, 56));
+                b.r#box(-0.34, 0.0, 0.34, 0.92, bin_c);
+                b.r#box(-0.28, 0.10, -0.14, 0.86, bin_hi);
+                b.r#box(-0.38, 0.88, 0.38, 1.12, bin_hi);
+                b.r#box(-0.22, 0.92, 0.22, 1.04, rgb(16, 18, 22));
+                b.r#box(-0.32, 0.52, 0.32, 0.62, trim);
+                b.disc(sd * 0.88, 0.38, 0.56, 0.42, rgb(46, 98, 42));
+                b.disc(sd * 0.82, 0.48, 0.38, 0.26, rgb(76, 134, 58));
+            }
+        }
+        Pier => {
+            let (stone, cap, dark) = (rgb(208, 200, 182), rgb(228, 222, 206), rgb(156, 148, 134));
+            b.r#box(-0.96, 0.0, 0.96, 0.65, dark);
+            b.r#box(-0.82, 0.65, 0.82, 5.4, stone);
+            b.r#box(0.42, 0.65, 0.82, 5.4, dark);
+            b.r#box(-0.92, 5.25, 0.92, 5.65, cap);
+            b.r#box(-0.52, 5.65, 0.52, 6.75, rgb(250, 236, 182));
+            b.r#box(-0.56, 5.65, -0.44, 6.75, rgb(38, 40, 44));
+            b.r#box(0.44, 5.65, 0.56, 6.75, rgb(38, 40, 44));
+            b.r#box(-0.62, 6.70, 0.62, 6.92, rgb(38, 40, 44));
+            b.r#box(-0.32, 6.92, 0.32, 7.18, rgb(38, 40, 44));
+        }
         Lamp => {
+            if seed == 1 || seed == 2 {
+                let (iron, glow, cap) = (rgb(34, 38, 44), rgb(252, 238, 184), rgb(26, 30, 36));
+                b.r#box(-0.22, 0.0, 0.22, 0.65, iron);
+                b.r#box(-0.11, 0.65, 0.11, 4.45, iron);
+                b.r#box(-0.30, 4.40, 0.30, 4.58, cap);
+                b.r#box(-0.24, 4.58, 0.24, 5.26, glow);
+                b.r#box(-0.26, 4.58, -0.18, 5.26, cap);
+                b.r#box(0.18, 4.58, 0.26, 5.26, cap);
+                b.r#box(-0.32, 5.24, 0.32, 5.42, cap);
+                b.r#box(-0.16, 5.42, 0.16, 5.62, cap);
+                b.r#box(-0.06, 5.62, 0.06, 5.80, cap);
+                if seed == 2 {
+                    b.r#box(-0.56, 3.66, 0.56, 3.76, cap);
+                    b.r#box(-0.50, 3.44, -0.42, 3.68, cap);
+                    b.r#box(0.42, 3.44, 0.50, 3.68, cap);
+                    for bx in [-0.46, 0.46] {
+                        b.disc(bx, 3.16, 0.34, 0.26, rgb(48, 96, 42));
+                        b.disc(bx, 3.24, 0.36, 0.28, rgb(196, 94, 148));
+                        b.disc(bx - 0.08, 3.30, 0.22, 0.16, rgb(226, 146, 188));
+                        b.disc(bx + 0.10, 3.14, 0.18, 0.14, rgb(152, 62, 114));
+                    }
+                }
+                return;
+            }
             // The arm reaches towards the carriageway (-side), where the luminaire hangs.
             b.r#box(-0.12, 0.0, 0.12, 5.6, rgb(48, 50, 56));
             b.r#box(if side > 0 { -1.0 } else { -0.12 }, 5.4, if side > 0 { 0.12 } else { 1.0 }, 5.7, rgb(48, 50, 56));

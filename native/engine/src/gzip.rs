@@ -293,13 +293,14 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn embedded_table(stem: &str) -> Option<&'static [u8]> {
+pub(crate) fn embedded_table(stem: &str) -> Option<&'static [u8]> {
     match stem {
         "advanced" => Some(include_bytes!("../../../data/advanced.csv.gz")),
         "excommunicated" => Some(include_bytes!("../../../data/excommunicated.csv.gz")),
         "kerber" => Some(include_bytes!("../../../data/kerber.csv.gz")),
         "landmarks" => Some(include_bytes!("../../../data/landmarks.csv.gz")),
         "nicotine" => Some(include_bytes!("../../../data/nicotine.csv.gz")),
+        "plans" => Some(include_bytes!("../../../data/plans.csv.gz")),
         "roadsides" => Some(include_bytes!("../../../data/roadsides.csv.gz")),
         "sugar-crash" => Some(include_bytes!("../../../data/sugar-crash.csv.gz")),
         "urban-sprawl" => Some(include_bytes!("../../../data/urban-sprawl.csv.gz")),

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use spinlock_engine::terrain::COURSES;
-use spinlock_engine::{make_route, render, render_world, ColorMode, Ride, Workout};
+use spinlock_engine::{make_route, render, render_world, render_world_landscape_with_labels, ColorMode, Ride, Workout};
 
 fn data() -> PathBuf {
     spinlock_engine::default_data_dir()
@@ -52,4 +52,18 @@ fn rendering_is_deterministic() {
     let a = render(&route, &ride(2500.0), None, "LIVE / SIM", false, 120, 30, ColorMode::TrueColor, None, Some(250.0));
     let b = render(&route, &ride(2500.0), None, "LIVE / SIM", false, 120, 30, ColorMode::TrueColor, None, Some(250.0));
     assert_eq!(a, b);
+}
+
+#[test]
+fn urban_sprawl_embeds_purdue_ground_plan_and_labels() {
+    let missing = PathBuf::from("/nonexistent/spinlock-data");
+    let route = make_route(&missing, "urban-sprawl", 0).expect("embedded urban-sprawl");
+    let plan = route.scenery.as_ref().and_then(|s| s.plan.as_ref()).expect("embedded Purdue ground plan");
+    assert!(plan.end > plan.start);
+    assert!(!plan.walls.is_empty());
+    assert!(!plan.levels.is_empty());
+    let mid = (plan.start + plan.end) * 0.5;
+    let (pb, labels) = render_world_landscape_with_labels(&route, &ride(mid), None, false, 320, 84, Some(250.0));
+    assert_eq!((pb.w, pb.h), (320, 168));
+    assert!(!labels.is_empty(), "expected campus landmark/street labels inside Purdue ground plan");
 }
