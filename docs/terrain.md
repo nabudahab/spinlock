@@ -74,8 +74,10 @@ roads; the coordinates may cross buildings, rivers, or private land.
 
 The speed model balances drivetrain power (97% efficiency), rolling
 resistance (coefficient 0.004), gradient gravity and aerodynamic drag
-(CdA 0.32 m² and air density 1.225 kg/m³), with numerical steps of at most
-0.1 seconds. Use total rider-plus-bike mass. Power at near-zero speed is
-converted to finite wheel force; negative power is treated as zero and the
+(CdA 0.32 m² by default and air density 1.225 kg/m³), using implicit
+backward-Euler integration in numerical sub-steps of at most 0.1 seconds
+(with `Ride::tick` sampling route grade in steps of at most 0.25 seconds).
+Use total rider-plus-bike mass. Positive power always produces finite forward
+force even on steep climbs from a standstill; negative power is treated as zero and the
 bike cannot move backwards. It models no wind, braking, shifting or corner
 speed constraints; it is a simulation, not a calibrated performance model.

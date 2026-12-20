@@ -1,8 +1,9 @@
 # Spinlock
 
-A terminal cycling world for Bluetooth smart trainers: ride Indiana courses or a rolling circuit
-in a 3D view drawn in your terminal, with ERG workouts, heart rate and GPX export. The download is
-one program with everything inside. You don't need Python or Rust.
+A standalone cycling world for Bluetooth smart trainers: ride Indiana courses or a rolling circuit
+in either a 960×600 pixel-art window or a 3D terminal view, with ERG workouts, heart rate and
+VirtualRide GPX export. The download is one native executable with everything inside. You don't need
+Python or Rust.
 
 ## Which file
 
@@ -34,7 +35,7 @@ Allow Bluetooth access for Terminal when macOS asks (System Settings, Privacy & 
     ./spinlock-*/spinlock
 
 Started without options, Spinlock shows a start screen: pick your trainer (or the demo), a course
-and a workout. It takes a moment to start while it unpacks itself.
+and a workout.
 
 ## Ride
 
@@ -44,8 +45,8 @@ pacer names and, from 96 columns wide, a route map.
 
 You can also start directly:
 
-    spinlock --gui                                         # open the graphical ride setup
-    spinlock --gui --demo --gui-stats                      # ride and print FPS, CPU and RAM
+    spinlock --gui --demo --route urban-sprawl             # open the graphical ride window
+    spinlock --gui --demo --gui-stats                      # ride and print FPS every five seconds
     spinlock --demo --route kerber --workout intervals     # try it without a trainer
     spinlock --scan                                        # list nearby Bluetooth devices
     spinlock --trainer "Trainer name" --hr "Strap name" --route nicotine

@@ -4,9 +4,9 @@ Every mapped course is drawn from bundled tables. Nothing is fetched while ridin
 
 | File | One row per | Columns |
 | --- | --- | --- |
-| `spinlock/data/roadsides.csv.gz` | place where the view changes | `route, start_m, left, right, canopy, road, poles, bridge, name` |
-| `spinlock/data/landmarks.csv.gz` | thing beside the road | `route, distance_m, side, kind, setback_m, size, walls, roof, label` |
-| `spinlock/data/plans.csv.gz` | piece of a ground plan (see [Ground plans](#ground-plans)) | `route, kind, a, b, c, d, e, style, label` |
+| `data/roadsides.csv.gz` | place where the view changes | `route, start_m, left, right, canopy, road, poles, bridge, name` |
+| `data/landmarks.csv.gz` | thing beside the road | `route, distance_m, side, kind, setback_m, size, walls, roof, label` |
+| `data/plans.csv.gz` | piece of a ground plan (see [Ground plans](#ground-plans)) | `route, kind, a, b, c, d, e, style, label` |
 
 A roadside is written `cover/beyond/edge/trees`, for example `corn/open/5/line`:
 
@@ -23,8 +23,8 @@ A roadside is written `cover/beyond/edge/trees`, for example `corn/open/5/line`:
 name, shown in the profile bar.
 
 A landmark has a distance along the lap, a side, a setback from the road edge in metres, and a
-`kind` that picks its drawing in `spinlock/sprites.py`. `walls` and `roof` are plain colour words
-as a scout wrote them (`red brick`, `tan metal`, `grey shingle`); `spinlock.sprites.colour` turns
+`kind` that picks its drawing in `native/engine/src/sprites.rs`. `walls` and `roof` are plain colour words
+as a scout wrote them (`red brick`, `tan metal`, `grey shingle`); `colour` in `native/engine/src/color.rs` turns
 them into paint. Junctions, railway crossings and creeks are landmarks with an empty side, and so
 are interstates: `underpass` where the course bridges one (both carriageways and their traffic are
 drawn below the deck) and `overhead` where one bridges the course.
@@ -64,7 +64,7 @@ Each row of `plans.csv.gz` has a `kind`. Lengths are in decimetres unless noted.
 | `g0` to `g3` | `a` row, `style` runs | one row of ground at that level, from the far left to the far right |
 | `w` | `a`, `b` one end (station, right), `c`, `d` the other end, `e` distance along the wall, `style` | a flat piece of outside wall, at most 6 m long |
 | `t` | `a` station, `b` right, `c` seed, `d` size %, `style` kind | a tree: `oak`, `maple`, `street`, `pine` or `bush` |
-| `p` | `a` station, `b` right, `c` variant, `d` size %, `style` painter, `label` caption | a thing drawn by a painter from `spinlock/sprites.py`, or `gateway` |
+| `p` | `a` station, `b` right, `c` variant, `d` size %, `style` painter, `label` caption | a thing drawn by a painter from `native/engine/src/sprites.rs`, or `gateway` |
 | `n` | `a` station, `b` right, `c` height, `label` | where a building's name is shown |
 
 A ground row is written as runs of one letter and a count of cells, such as `g84c6g38`. The letters
@@ -86,7 +86,7 @@ the right, so the renderer can leave out the pieces that face away from the ride
 
 ```
 python tools/scenery/plan.py fetch urban-sprawl     # the map extract and the aerial, into the cache
-python tools/scenery/plan.py build urban-sprawl     # rewrite spinlock/data/plans.csv.gz
+python tools/scenery/plan.py build urban-sprawl     # rewrite data/plans.csv.gz
 python tools/scenery/plan.py preview urban-sprawl plan.png
 ```
 

@@ -2,59 +2,81 @@
 
 *a busy-waiting implementation for human beings*
 
-Ride six Indiana courses or a seeded rolling circuit from a behind-the-rider 3D terminal world rendered with 2×-resolution true-color half-blocks (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). Indiana courses follow local fields, woods, towns and river crossings in pixel art. Virtual pacers, lap banners and workout interval arches share the road. Glassmorphic Zwift-style HUD cards show chunky half-block power numerals, an ERG target compliance gauge, heart rate, cadence, speed, grade and a 2×2 sub-pixel route minimap. Below, 8×-vertical-resolution gradient elevation and power-zone interval charts track your ride.
+Ride six Indiana courses or a seeded rolling circuit as a standalone native Rust binary (`spinlock`), with your choice of a **960×600 pixel-art graphical window** or a **2×-resolution true-color terminal view** (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). Indiana courses follow local fields, woods, towns, river crossings, and the Purdue campus ground plan in pixel art, complete with virtual pacers, lap banners, workout interval arches, street blades, town boards, and landmark captions. The GUI displays a crisp nearest-neighbor 320-wide road view with live power, cadence, heart rate, speed, distance, grade, and an elevation profile bar; the terminal view adds glassmorphic HUD cards, an ERG compliance gauge, a sub-pixel route minimap, and 8×-resolution gradient elevation and interval charts.
 
 ![Kerber Hill climb in the terminal](docs/ride.png)
 
-## Pixel-art GUI on Raspberry Pi
-
-From a graphical session in this checkout, open the ride setup with:
-
-    .venv/bin/python -m spinlock --gui
+## Screenshots
 
 ![Kerber Hill in the graphical cycling display](docs/gui.png)
 
-Use the arrows to preview a course. Select **Sensors** to scan for a trainer or leave it on demo. Choose a workout and select **Start ride**. Select a separate heart-rate strap after the trainer if desired. The mouse and Tab/Enter operate the controls. F11 toggles fullscreen. During a ride, Space pauses or resumes, and S or the cog button pauses and opens **Settings**. **Save for later** (Q) keeps the ride resumable. **Finish** (F) finalizes the GPX and clears its ride cache. To go straight into a ride or supply a heart-rate strap, FTP or workout file, use the usual ride options:
+| Memorial Mall (Urban Sprawl) | Downtown Attica (Nicotine) |
+| :---: | :---: |
+| ![Memorial Mall on Urban Sprawl](docs/memorial-mall.png) | ![Downtown Attica on Nicotine](docs/attica.png) |
 
-    .venv/bin/python -m spinlock --gui --demo --route urban-sprawl --gui-stats
-    .venv/bin/python -m spinlock --gui --trainer "Trainer name" --hr "Strap name" --workout intervals --ftp 230
+| Wind turbines (Excommunicated) | Bean Blossom climb (Sugar Crash) |
+| :---: | :---: |
+| ![Benton and White County wind farms on Excommunicated](docs/windmills.png) | ![Steep climb on Bean Blossom Road on Sugar Crash](docs/bean-blossom.png) |
 
-The native renderer targets 30 FPS with a 320 × 168 road scene and nearest-neighbor scaling. The GUI also has a lower-resolution Python renderer. Add `--gui-stats` to print presented FPS, process CPU, total Pi CPU, resident memory and available system memory every five seconds. For an offscreen measurement, set `SDL_VIDEODRIVER=dummy` and supply `--demo --duration 30`.
+![Wooded road on Sugar Crash](docs/sugar-crash-woods.png)
 
-On a fresh 64-bit Raspberry Pi OS checkout, install the runtime wheels and build the native renderer on a standard Google Colab CPU:
+## Pixel-art GUI
 
-    python3 -m venv .venv
-    .venv/bin/pip install --only-binary=:all: pygame-ce 'bleak>=3,<4' 'garmin-fit-sdk>=21.200.0,<22'
-    native/tools/colab-pi.sh
+Pass `--gui` to open the 960×600 native graphical window (`winit` + `softbuffer` + `ab_glyph`):
 
-The script uses an authenticated Google Colab CLI (`colab` on PATH, or set `COLAB_CLI` to its executable). It sends the working source and tests to a dedicated standard-CPU session, runs the test suites, cross-compiles the ARM64 library, downloads it to `build/gui/` and stops the session. Account compute-unit rates and quotas apply. An installed Python package can use that library by setting `SPINLOCK_ENGINE` to its absolute path.
+    spinlock --gui --demo --route urban-sprawl
+    spinlock --gui --demo --route kerber --workout intervals --ftp 230 --gui-stats
+    spinlock --gui --trainer "Trainer name" --hr "Strap name" --workout intervals --ftp 230
+
+The GUI targets 30 FPS with a 320-pixel-wide road scene scaled nearest-neighbor, displays up to three non-overlapping world labels (street blades, town boards and landmark captions), and centers the rider's view on the path inside ground-plan stretches such as the Purdue campus. The bottom bar shows power, cadence, heart rate, speed, ride time, distance, grade, an elevation profile, and **Pause**/**Resume**, **Finish** and **Save** buttons.
+
+Keyboard controls in the GUI: **Space**, **P** or **Esc** pauses or resumes, **F** finishes and exports the GPX, **Q** saves for later, and **F11** toggles fullscreen. `--gui-stats` prints frame rate every five seconds. For an offscreen smoke test, set `SDL_VIDEODRIVER=dummy` and supply `--demo --duration 1`.
+
+Course setup, settings, saved-ride browsing, and Strava linking currently run from the terminal or CLI flags; the graphical window opens directly into the ride view.
+
+## Download a release
+
+Prebuilt single-file binaries are published on [GitHub Releases](https://github.com/nabudahab/spinlock/releases)—no Python or Rust installation required:
+
+| Computer | Download |
+| --- | --- |
+| Windows 10 or 11 | `spinlock-windows-x86_64.zip` |
+| macOS (Apple silicon, M1+) | `spinlock-macos-arm64.tar.gz` |
+| macOS (Intel) | `spinlock-macos-x86_64.tar.gz` |
+| Linux PC | `spinlock-linux-x86_64.tar.gz` |
+| Raspberry Pi / 64-bit ARM Linux | `spinlock-linux-arm64.tar.gz` |
+
+Unpack the archive and run `spinlock` (`spinlock.exe` on Windows). On macOS, clear the quarantine flag with `xattr -d com.apple.quarantine spinlock` if needed and grant Bluetooth permission to your terminal. See [native/release/README.md](native/release/README.md) for platform notes.
+
+## Build and start
+
+Spinlock is a single standalone Rust executable with all course tables (`data/*.csv.gz`, including `data/plans.csv.gz`) embedded inside—no Python or separate runtime is needed to run it. Prebuilt release binaries are published for Linux (`x86_64`, `arm64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`).
+
+To build from source, install Rust and, on Ubuntu/Debian, the Bluetooth and TLS development libraries:
+
+    sudo apt install pkg-config libdbus-1-dev libssl-dev bluez
+    cargo build --release --manifest-path native/Cargo.toml --bin spinlock
+
+The compiled binary is `native/target/release/spinlock` (about 3.6 MB with LTO and stripping). Run it directly:
+
+    ./native/target/release/spinlock
+    ./native/target/release/spinlock --demo --route kerber --workout intervals
+
+You can also disable optional features when building (`--no-default-features` with `--features ble` or `--features gui` in `native/app/Cargo.toml`).
+
+The terminal start screen lets you choose a trainer, demo, or resume a saved ride, then pick a course and a workout. In a ride, **Space** or **P** pauses or resumes, **Q** saves for later, and **F** finishes and exports the ride. The view adapts to terminal size. An 80-column, 24-row terminal shows the 3D road, profile and interval chart, and a larger window adds virtual pacer tags and, from 96 columns, the sub-pixel route minimap. Colour terminals use 24-bit half-block pixel graphics when `COLORTERM=truecolor` or `24bit` is set (and 256-colour shading otherwise); set `NO_COLOR=1` for plain-ASCII monochrome.
+
+Bluetooth uses `btleplug` with the operating system's native backend (BlueZ on Linux, CoreBluetooth on macOS, WinRT on Windows). On macOS, grant Bluetooth permission to your terminal. Tanner Kalisher's original Odin/Raylib Windows build lives upstream at [kalishert25/simple-power](https://github.com/kalishert25/simple-power).
 
 ### Settings
 
-Select **Settings** on the setup screen, or the cog during a ride, to set your rider weight, bike weight, FTP and CdA. Changes are saved at once to `config.json` in your user config folder: `~/.config/spinlock/` on Linux, `~/Library/Application Support/Spinlock/` on macOS and `%APPDATA%\Spinlock\` on Windows. The settings screen shows the exact path. `SPINLOCK_CONFIG_DIR` moves the folder. The file is plain JSON and safe to edit by hand.
+Rider weight, bike weight, FTP and CdA are stored in `config.json` in your user config folder: `~/.config/spinlock/` on Linux, `~/Library/Application Support/Spinlock/` on macOS and `%APPDATA%\Spinlock\` on Windows. `SPINLOCK_CONFIG_DIR` moves the folder. The file is plain JSON and safe to edit by hand.
 
-Rider plus bike weight is the mass in the speed model. CdA (drag area) is estimated from rider weight unless you enter your own: a hoods-position 0.32 m² at 75 kg, scaled with frontal area from Bassett et al. (1999) at an average height. Clear the CdA field to return to the estimate. The FTP you enter before a trainer workout is remembered. Weight and CdA changes made during a ride apply immediately. Workout targets keep the FTP the ride started with, though power-zone colours follow the new value. `--ftp`, `--mass` and `--cda` override the settings for one ride.
-
-## Start on Ubuntu
-
-From this checkout, you can try the simulator immediately with Python 3.10 or newer.
-
-    python3 -m spinlock --demo --route kerber --workout intervals
-
-For a Bluetooth trainer, install the app in a virtual environment. Ubuntu's system packages are available with the first command if needed.
-
-    sudo apt install python3-venv bluez
-    python3 -m venv .venv
-    .venv/bin/python -m pip install -e .
-    .venv/bin/spinlock
-
-The start screen lets you choose a trainer or demo, a course, and a workout. In a ride, **Space** pauses or resumes and **Q** saves for later, and **F** finishes and exports the ride. The view adapts to terminal size. An 80-column, 24-row terminal shows the 3D road, profile and interval chart, and a larger window adds virtual pacer tags and, from 96 columns, the sub-pixel route minimap. Colour terminals use 24-bit half-block pixel graphics when `COLORTERM=truecolor` is set (and 256-colour shading otherwise); set `NO_COLOR=1` for pure plain-ASCII monochrome.
-
-The Python edition uses Bleak's native Bluetooth backend on each OS (BlueZ on Linux, CoreBluetooth on macOS, WinRT on Windows). On macOS use the same virtual-environment commands after the Ubuntu package step and grant Bluetooth permission to your terminal. On Windows use Windows Terminal, run `py -m venv .venv`, then `.venv\Scripts\python -m pip install -e .` and `.venv\Scripts\spinlock`. Ubuntu is the tested platform; Tanner Kalisher's original Odin/Raylib Windows build lives upstream at [kalishert25/simple-power](https://github.com/kalishert25/simple-power).
+Rider plus bike weight is the mass in the speed model. CdA (drag area) is estimated from rider weight unless you set your own: a hoods-position 0.32 m² at 75 kg, scaled with frontal area from Bassett et al. (1999) at an average height. `--ftp`, `--mass` and `--cda` override the settings for one ride.
 
 ## Connect and ride
 
-Spinlock connects directly to Bluetooth Low Energy (BLE) smart trainers that expose the Fitness Machine Service (FTMS), over the Generic Attribute Profile (GATT), using the operating system's Bluetooth backend via Bleak. FTMS specifies which GATT characteristics carry trainer telemetry and control; the standard Heart Rate Service supplies heart-rate measurements. No ANT+ dongle or intermediary training app is required.
+Spinlock connects directly to Bluetooth Low Energy (BLE) smart trainers that expose the Fitness Machine Service (FTMS), over the Generic Attribute Profile (GATT), using `btleplug`. FTMS specifies which GATT characteristics carry trainer telemetry and control; the standard Heart Rate Service supplies heart-rate measurements. No ANT+ dongle or intermediary training app is required.
 
 Only one Spinlock runs at a time for each user, in the GUI or the terminal. A second one stops with "Spinlock is already running", so two windows never fight over a trainer, a ride or the settings. The lock is `spinlock.lock` in the config folder; the operating system releases it when Spinlock exits or crashes.
 
@@ -65,7 +87,7 @@ Only one Spinlock runs at a time for each user, in the GUI or the terminal. A se
 3. Launch `spinlock` and choose **Pair a Bluetooth trainer**, then select a course and workout.
 4. Enter the number beside your trainer at the `Trainer number >` prompt, then enter the number beside your HR monitor at `HR strap number [Enter for trainer HR] >`. Press Enter to use the trainer's heart-rate data instead, if available.
 
-After activating the virtual environment with `source .venv/bin/activate`, you can also scan and connect directly from the command line.
+You can also scan and connect directly from the command line:
 
     spinlock --scan
     spinlock --trainer "Trainer name" --hr "Strap name" --route kerber
@@ -74,9 +96,9 @@ After activating the virtual environment with `source .venv/bin/activate`, you c
 
 Use the exact advertised name or the address shown by the scan. Rider and bike weight come from [Settings](#settings); `--mass` overrides their combined total in kilograms for one ride. Every new rolling ride draws a fresh seed. The route title includes the seed for riding it again.
 
-The app reads FTMS Indoor Bike Data for power and cadence and records heart rate from the trainer or a separate Bluetooth Heart Rate Service monitor. Virtual speed is computed from measured power, grade, mass, drag and rolling resistance. Old sensor readings expire after five seconds and appear as dashes.
+The app reads FTMS Indoor Bike Data for power and cadence and records heart rate from the trainer or a separate Bluetooth Heart Rate Service monitor. Virtual speed is computed from measured power, grade, mass, drag and rolling resistance using implicit backward-Euler integration (route grade updated in steps of at most 0.25 s, physics integrated in sub-steps of at most 0.1 s, with real-time `dt` capped at 1.0 s), so positive power continues advancing uphill even on steep climbs such as Bean Blossom. Old sensor readings expire after five seconds and appear as dashes.
 
-On a free ride, an FTMS trainer with simulation support changes resistance with the grade. A telemetry-only trainer can ride the virtual course and displays **METERS ONLY**. ERG intervals require FTMS target-power support. The app checks all targets against the trainer's power range before the workout, uses its advertised watt increments, waits for command acknowledgements and stops the session on control loss. The watt target takes priority over grade during a power block, while terrain continues to affect virtual speed and climbing.
+On a free ride, an FTMS trainer with simulation support changes resistance with the grade, clamped to the trainer's optional Supported Inclination Range (`0x2AD5`) when advertised. A telemetry-only trainer can ride the virtual course and displays **METERS ONLY**. ERG intervals require FTMS target-power support. The app checks all targets against the trainer's power range before the workout, uses its advertised watt increments, waits for command acknowledgements and stops the session on control loss. The watt target takes priority over grade during a power block, while terrain continues to affect virtual speed and climbing.
 
 ## Courses
 
@@ -84,16 +106,16 @@ Choose a course in the start screen or pass its key to `--route`. Distances and 
 
 | Course | Key | Distance | Climbing | On the ride |
 | --- | --- | ---: | ---: | --- |
-| Urban Sprawl | `urban-sprawl` | 5.92 km | 46 m | Purdue Bell Tower, two Wabash crossings and the downtown courthouse |
+| Urban Sprawl | `urban-sprawl` | 5.92 km | 46 m | Purdue campus ground plan (Memorial, Centennial, Purdue & Stadium Malls, Bell Tower, Engineering Fountain, Gateway to the Future), two Wabash crossings and the downtown courthouse |
 | Kerber Hill | `kerber` | 6.52 km | 69 m | Wooded Division Road climb, crest turn and open farm roads |
-| Sugar Crash | `sugar-crash` | 22.63 km | 282 m | Wooded ridges near Hindustan and the Anderson Road valley |
-| Nicotine | `nicotine` | 58.00 km | 386 m | Attica loop from Division Road and South 700 West |
+| Sugar Crash | `sugar-crash` | 22.63 km | 282 m | Wooded ridges near Hindustan, Anderson Road valley and steep Bean Blossom climb |
+| Nicotine | `nicotine` | 58.00 km | 386 m | Attica loop from Division Road and South 700 West, including detailed Downtown Attica storefronts |
 | Advanced | `advanced` | 67.68 km | 321 m | Farm roads between Advance, Jamestown and Ladoga |
 | Excommunicated | `excommunicated` | 168.00 km | 703 m | West Lafayette and the Benton and White County wind farms |
 
-    python3 -m spinlock --demo --route nicotine
+    spinlock --demo --route nicotine
 
-For a generated countryside circuit, choose `rolling` and optionally supply a seed. Every course supports continuous laps. [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
+For a generated countryside circuit, choose `rolling` and optionally supply a seed. Every course supports continuous laps. Recent scenery updates include a deeper forest backdrop behind foreground trees (`WOODS_BACKSET = 14 m`), higher-detail close-up tree stamps, 24-column historic storefronts with gap clipping and end walls in Downtown Attica, and the OpenStreetMap/NAIP-derived Purdue campus ground plan on Urban Sprawl (`data/plans.csv.gz`). [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
 
 ## Workouts
 
@@ -120,13 +142,13 @@ The built-in **intervals** workout is 30 minutes, including a five-minute warmup
 
 ## Ride files
 
-The recorder saves timestamped GPX files in `exports/` with the virtual coordinates and elevation, sensor power, cadence and heart rate. A pause creates a separate track segment. Missing measurements are omitted. Use `--output path/to/new.gpx` to pick a destination. An existing file is protected from overwrite.
+The recorder saves timestamped GPX files in `exports/` with `<type>VirtualRide</type>`, virtual coordinates and elevation, sensor power, cadence and heart rate. A pause creates a separate track segment. Missing measurements are omitted. Use `--output path/to/new.gpx` to pick a destination. An existing file is protected from overwrite.
 
 ### Resume a stopped ride
 
-Beside each GPX file the recorder keeps a ride journal with the same name and a `.spin` suffix. It is a compact binary log, far smaller than the GPX, holding the course and seed, the workout steps in watts, FTP, mass, sensors and one 24-byte record per second. It is written as you ride and synced to disk every 30 seconds, so a crash, a closed window or a power cut loses at most the last few samples.
+Beside each GPX file the recorder keeps a ride journal with the same name and a `.spin` suffix. It is a compact binary log, far smaller than the GPX, holding the course and seed, the workout steps in watts, FTP, mass, sensors and one 24-byte record per second with monotonic high-water marks. It is written as you ride and synced to disk every 30 records, so a crash, a closed window or a power cut loses at most the last few samples.
 
-To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The terminal garage offers **[3] Resume**. In the GUI, open **Saved rides** to browse the journals in `exports/`, newest first. Select a ride to resume it, finish it and export its GPX, or remove its cached journal. Removing a journal asks for confirmation and keeps any existing GPX. Add `--gui` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass, CdA and demo mode, including changes made in Settings during the ride. `--trainer` and `--hr` each replace their saved sensor on a live ride, and `--duration` counts the additional active seconds. Finishing a ride or reaching the end of its workout removes the `.spin` file after the GPX is saved. Looking up saved rides also finalizes completed workouts left by older versions. An interrupted ride, a ride saved for later, or one stopped early by `--duration` keeps its journal. `--resume` without a file skips a ride that another window is riding. A ride started more than about six weeks ago can no longer continue: **Saved rides** finishes and exports it, and `spinlock --resume FILE.spin` exports one kept outside `exports/`. A resume never replaces a GPX that belongs to a different ride.
+To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The terminal garage offers **[3] Resume**. Add `--gui` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass, CdA and demo mode. `--trainer` and `--hr` each replace their saved sensor on a live ride, and `--duration` counts the additional active seconds. Finishing a ride or reaching the end of its workout removes the `.spin` file after the GPX is saved. An interrupted ride, a ride saved for later, or one stopped early by `--duration` keeps its journal. `--resume` without a file skips a ride that another window is riding. A ride started too long ago can no longer continue, and `spinlock --resume FILE.spin` finishes and exports its GPX. A resume never replaces a GPX that belongs to a different ride.
 
 Simulator recordings have a **Demo** title and simulated sensor readings. They are never sent to Strava.
 
@@ -136,18 +158,46 @@ Spinlock can upload each finished trainer ride to your Strava account. It has no
 
 1. Sign in at [strava.com/settings/api](https://www.strava.com/settings/api) and create an application. Strava requires a subscription to create one. Any name works; pick a category such as Training and enter `http://localhost` as the website.
 2. Set **Authorization Callback Domain** to `localhost`.
-3. In Spinlock, open **Settings › Strava** (or run `spinlock --strava-link` in a terminal), select **Enter keys** and paste the **Client ID** and **Client Secret** from that page.
-4. Select **Connect**, sign in to Strava in the browser and choose **Authorize**. Leave the box for uploading activities ticked; Spinlock needs it.
+3. Run `spinlock --strava-link` in a terminal, paste the **Client ID** and **Client Secret** from that page, then sign in to Strava in the browser and choose **Authorize**. Leave the box for uploading activities ticked; Spinlock needs it.
 
 Spinlock catches Strava's answer on a one-off `localhost` address. If no browser opens on this computer, such as on a headless Pi over SSH, open the shown address on any other device and approve there. Its last page will not load, which is expected: copy that page's address, which contains `code=`, and paste it into Spinlock.
 
-Once linked, each trainer ride uploads when you select **Finish** (a ride saved for later uploads once it is finished), as a Virtual Ride marked as a trainer activity, and the GUI shows a link to the activity. Finishing a ride from **Saved rides** uploads it too. Turn **Auto-upload** off on the Strava screen to keep rides local. The GPX always stays in `exports/`. If an upload fails, retry it with `spinlock --strava-upload exports/ride-….gpx`. It refuses demo rides and a ride still saved for later beside its `.spin` journal; a GPX you copy elsewhere is uploaded as given. A ride already on Strava is reported as such rather than uploaded twice. **Disconnect** (or `spinlock --strava-unlink`) revokes Spinlock's access and deletes the tokens but keeps the app keys for reconnecting; **Remove keys** deletes those too.
+Once linked, each trainer ride uploads when you select **Finish** (a ride saved for later uploads once it is finished), sending `activity_type=VirtualRide` and `sport_type=VirtualRide` followed by a `PUT` setting `sport_type=VirtualRide` and `trainer=true` so Strava never falls back to an outdoor Ride. The GPX always stays in `exports/`. If an upload fails, retry it with `spinlock --strava-upload exports/ride-….gpx`. It refuses demo rides and a ride still saved for later beside its `.spin` journal; a GPX you copy elsewhere is uploaded as given. A ride already on Strava is reported as such rather than uploaded twice. Run `spinlock --strava-unlink` to revoke Spinlock's access and delete the tokens while keeping the app keys for reconnecting.
 
 The keys and tokens are kept in `strava.json` beside `config.json`, as plain text readable only by your user account (mode 0600 on Linux and macOS). They are not encrypted: the key to decrypt them would have to be stored on the same disk, so encryption would only hide them. This is the same approach as the GitHub and AWS command-line tools. Anyone who can read your files can use the tokens to upload to your Strava account until you disconnect, or until you revoke Spinlock under [strava.com/settings/apps](https://www.strava.com/settings/apps). [Strava's upload format](https://developers.strava.com/docs/uploads/) · [Strava's virtual trainer guidance](https://support.strava.com/en-us/articles/15401857-virtual-trainer-activities-on-strava)
 
+## CLI options
+
+Run `spinlock --help` to see the same list from the binary.
+
+| Option | Purpose |
+| --- | --- |
+| `--demo` | Ride with simulated trainer and heart-rate data |
+| `--trainer NAME_OR_ADDRESS` | Connect to an FTMS smart trainer by name or address |
+| `--scan` | List nearby Bluetooth devices and exit |
+| `--gui` | Open the 960×600 pixel-art graphical window |
+| `--gui-stats` | Print GUI frame rate every five seconds (requires `--gui`) |
+| `--hr NAME_OR_ADDRESS` | Pair a separate Bluetooth heart-rate monitor |
+| `--route COURSE` | Course key (`kerber` default, or `urban-sprawl`, `sugar-crash`, `nicotine`, `advanced`, `excommunicated`, `rolling`) |
+| `--seed INT` | Reproduce a generated `rolling` route |
+| `--workout INTERVALS_OR_FILE` | Built-in `intervals`, a JOIN `.fit` file, or a `.zwo` file |
+| `--ftp WATTS` | Functional threshold power in watts |
+| `--mass KG` | Override combined rider-plus-bike mass in kg |
+| `--cda M2` | Override aerodynamic drag area in m² |
+| `--output PATH` | Write GPX to a new path (default: timestamped file in `exports/`) |
+| `--duration SECONDS` | Finish after this many active seconds |
+| `--fast` | Replay a finite `--demo` ride without waiting in real time |
+| `--resume [RIDE.spin]` | Resume a stopped or crashed ride (default: latest in `exports/`) |
+| `--strava-link` | Link your own Strava API app and exit |
+| `--strava-unlink` | Disconnect Strava (keeping app keys) and exit |
+| `--strava-upload RIDE.gpx` | Upload a saved trainer ride GPX to Strava and exit |
+| `--engine-version` | Print version and exit |
+| `-h`, `--help` | Show help and exit |
+
 ## Verify locally
 
-    .venv/bin/python -m unittest discover -s tests -v
-    .venv/bin/spinlock --demo --route rolling --seed 425 --duration 120 --fast
+    cargo test --manifest-path native/Cargo.toml
+    cargo run --release --manifest-path native/Cargo.toml --bin spinlock -- --demo --route rolling --seed 425 --duration 120 --fast
+    ./native/target/release/spinlock --engine-version
 
-Protocol tests use a mock FTMS trainer and HR strap. FIT tests decode binary workout files encoded with Garmin's SDK.
+Unit and integration tests cover the pure-Rust engine, embedded Purdue campus ground plan, physics verification, workouts, journal, GPX, Strava uploads and Bluetooth parsing.
