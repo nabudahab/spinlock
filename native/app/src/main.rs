@@ -14,7 +14,68 @@ mod workouts;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+extern "C" fn on_signal(_sig: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+struct SignalGuard {
+    prev: [(libc::c_int, libc::sigaction); 3],
+}
+
+#[cfg(unix)]
+impl SignalGuard {
+    fn install() -> Self {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        let sigs = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+        let mut prev: [(libc::c_int, libc::sigaction); 3] = unsafe { std::mem::zeroed() };
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_signal as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            // SA_RESETHAND ensures a second signal force-exits; SA_RESTART avoids spurious EINTR.
+            sa.sa_flags = libc::SA_RESETHAND | libc::SA_RESTART;
+            for (i, &sig) in sigs.iter().enumerate() {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, &sa, &mut old);
+                prev[i] = (sig, old);
+            }
+        }
+        Self { prev }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            for &(sig, ref old) in &self.prev {
+                libc::sigaction(sig, old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SignalGuard;
+
+#[cfg(not(unix))]
+impl SignalGuard {
+    fn install() -> Self {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        Self
+    }
+}
 
 use spinlock_engine::pymath::clock;
 use spinlock_engine::ride::DemoSensors;
@@ -475,11 +536,12 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         None
     };
 
+    let _sig_guard = SignalGuard::install();
     let trainer = if args.demo {
         None
     } else {
         let sel = args.trainer.clone().unwrap();
-        println!("Connecting to {sel}...");
+        let _ = writeln!(std::io::stdout(), "Connecting to {sel}...");
         Some(Trainer::connect(sel, args.hr.clone())?)
     };
     preflight(workout.as_ref(), trainer.as_ref())?;
@@ -536,7 +598,8 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         (Ride::default(), gpx_log, rec, now)
     };
 
-    println!(
+    let _ = writeln!(
+        std::io::stdout(),
         "{} {}  |  {}  |  {}",
         if saved.is_some() { "Resuming" } else { "Recording" },
         ride_name,
@@ -581,6 +644,9 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
     let out_path = log.path().to_path_buf();
     drop(log);
     drop(recorder);
+    // Stop and disconnect BLE before printing so a closed terminal (SIGHUP/EIO) cannot abort cleanup.
+    drop(trainer);
+    drop(_sig_guard);
     if finished && count > 0 {
         if let Some(parent) = out_path.parent() {
             journal::sync_dir(parent);
@@ -588,7 +654,8 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         let _ = std::fs::remove_file(&journal_path);
     }
     if count > 0 {
-        println!(
+        let _ = writeln!(
+            std::io::stdout(),
             "Saved {}  |  {} active  |  {:.2} km  |  {:.0} m climbed",
             out_path.display(),
             clock(ride.elapsed),
@@ -655,6 +722,9 @@ fn run_terminal_loop(
     };
 
     let result = loop {
+        if interrupted() {
+            break Ok(false);
+        }
         if let Some(reason) = trainer.and_then(Trainer::stop_reason) {
             break Err(reason);
         }

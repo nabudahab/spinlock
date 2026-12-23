@@ -537,6 +537,11 @@ mod gui_impl {
                 if event_loop.exiting() {
                     return;
                 }
+                if crate::interrupted() {
+                    self.finished = false;
+                    event_loop.exit();
+                    return;
+                }
                 if self.error.is_some() {
                     event_loop.exit();
                     return;
@@ -681,6 +686,10 @@ mod gui_impl {
         };
 
         loop {
+            if crate::interrupted() {
+                flush_partial(&mut state, prev, last_time, last_sample);
+                return Ok(false);
+            }
             if let Some(reason) = state.trainer.and_then(Trainer::stop_reason) {
                 flush_partial(&mut state, prev, last_time, last_sample);
                 return Err(reason);

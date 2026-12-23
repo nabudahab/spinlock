@@ -297,6 +297,9 @@ mod ble_impl {
                     let setup: Result<(Adapter, Peripheral, Option<Peripheral>, Option<Characteristic>, bool, Option<(i16, i16, u16)>, Option<(f64, f64)>), String> = async {
                         let adapter = get_adapter().await?;
                         let devices = discover_all(&adapter).await?;
+                        if crate::interrupted() {
+                            return Err("Interrupted while connecting to trainer.".into());
+                        }
                         let trainer = select_device(&devices, &selector)?.clone();
                         let strap = match &hr_selector {
                             Some(sel) => Some(select_device(&devices, sel)?.clone()),
@@ -307,10 +310,16 @@ mod ble_impl {
                             .await
                             .map_err(|_| "Trainer connection timed out.".to_string())?
                             .map_err(|e| format!("Trainer connection failed: {e}"))?;
+                        if crate::interrupted() {
+                            return Err("Interrupted while connecting to trainer.".into());
+                        }
                         tokio::time::timeout(IO_TIMEOUT, trainer.discover_services())
                             .await
                             .map_err(|_| "Service discovery timed out.".to_string())?
                             .map_err(|e| format!("Service discovery failed: {e}"))?;
+                        if crate::interrupted() {
+                            return Err("Interrupted while connecting to trainer.".into());
+                        }
 
                         let bike_char = find_char(&trainer, BIKE_DATA)
                             .ok_or_else(|| "Selected trainer does not expose FTMS Indoor Bike Data.".to_string())?;
@@ -377,6 +386,10 @@ mod ble_impl {
                             }
                         }
 
+                        if crate::interrupted() {
+                            return Err("Interrupted while connecting to trainer.".into());
+                        }
+
                         let mut hr_peripheral = None;
                         if let Some(s) = strap {
                             if s.id() != trainer.id() {
@@ -396,6 +409,9 @@ mod ble_impl {
                                 .await
                                 .map_err(|_| "Heart-rate subscription timed out.".to_string())?
                                 .map_err(|e| format!("Heart-rate subscription failed: {e}"))?;
+                            if crate::interrupted() {
+                                return Err("Interrupted while connecting to trainer.".into());
+                            }
                             hr_peripheral = Some(s);
                         } else if let Some(hr_char) = find_char(&trainer, HR_DATA) {
                             let _ = tokio::time::timeout(IO_TIMEOUT, trainer.subscribe(&hr_char)).await;
