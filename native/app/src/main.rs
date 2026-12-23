@@ -187,7 +187,7 @@ impl<'a> RideControl<'a> {
             ("ERG", Some(watts))
         } else if self.trainer.is_none_or(|t| t.can_simulate) {
             let g = if step.is_some_and(|s| s.flat_road) { 0.0 } else { (grade * 1000.0).round() / 1000.0 };
-            ("SLOPE", Some((g * 1000.0) as i64))
+            ("SLOPE", Some((g * 1000.0).round() as i64))
         } else {
             ("METERS ONLY", None)
         };
@@ -655,10 +655,8 @@ fn run_terminal_loop(
     };
 
     let result = loop {
-        if let Some(t) = trainer {
-            if !t.connected() || t.control_lost() {
-                break Err("Trainer disconnected or control was lost. Ride stopped.".into());
-            }
+        if let Some(reason) = trainer.and_then(Trainer::stop_reason) {
+            break Err(reason);
         }
         if let Some(key) = screen.key() {
             if key == 'f' || key == 'q' || key == '\x03' {
