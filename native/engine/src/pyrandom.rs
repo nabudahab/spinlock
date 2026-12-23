@@ -1,4 +1,4 @@
-//! CPython's `random.Random` (MT19937, `init_by_array` seeding) for the seeded rolling course.
+//! CPython's `random.Random` (MT19937, `init_by_array` seeding) for the seeded random course.
 
 pub struct PyRandom {
     mt: [u32; 624],

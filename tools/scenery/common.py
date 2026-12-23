@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA = ROOT / "spinlock" / "data"
+DATA = ROOT / "data"
 CACHE = Path(os.environ.get("SPINLOCK_SCENERY_CACHE", "/var/tmp/spinlock-route-sources"))
-ROUTES = ("kerber", "nicotine", "urban-sprawl", "sugar-crash", "advanced", "excommunicated")
+ROUTES = ("kerber", "nicotine", "late-for-class", "sugar-crash", "advanced", "excommunicated")
 USER_AGENT = "spinlock-scenery-research/0.1"
 EARTH = 111195.0  # metres per degree of latitude
 

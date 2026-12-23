@@ -6,6 +6,7 @@
 //! `random.Random`), so a frame rendered here matches the Python frame pixel for pixel.
 
 pub mod color;
+mod facades;
 pub mod ffi;
 pub mod gzip;
 pub mod pixels;

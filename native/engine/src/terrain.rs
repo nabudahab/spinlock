@@ -1,4 +1,4 @@
-//! Courses: the bundled tracks, the seeded rolling circuit and the speed model (`terrain.py`).
+//! Courses: the bundled tracks, the seeded random circuit and the speed model (`terrain.py`).
 
 use std::path::Path;
 
@@ -9,9 +9,9 @@ use crate::scenery::{load_scenery, wrap, Scenery};
 
 pub const COURSES: &[(&str, &str)] = &[
     ("kerber", "Kerber Hill (West Lafayette)"),
-    ("rolling", "Random rolling roads"),
+    ("random", "Random route"),
     ("nicotine", "Nicotine"),
-    ("urban-sprawl", "Urban Sprawl"),
+    ("late-for-class", "Late for Class"),
     ("sugar-crash", "Sugar Crash"),
     ("excommunicated", "Excommunicated"),
     ("advanced", "Advanced"),
@@ -92,9 +92,9 @@ impl Route {
     }
 }
 
-/// `terrain.make_route`: a bundled course with its scenery, or the seeded rolling circuit.
+/// `terrain.make_route`: a bundled course with its scenery, or the seeded random circuit.
 pub fn make_route(data: &Path, kind: &str, seed: i64) -> Result<Route, String> {
-    if kind != "rolling" {
+    if kind != "random" {
         let name = COURSES.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n).ok_or(format!("Unknown route: {kind}"))?;
         let text = read_table(data, kind)?;
         let mut points = Vec::new();
@@ -113,7 +113,7 @@ pub fn make_route(data: &Path, kind: &str, seed: i64) -> Result<Route, String> {
         route.scenery = Some(load_scenery(data, kind, route.length)?);
         return Ok(route);
     }
-    rolling(seed)
+    random(seed)
 }
 
 fn lerp2(a: (f64, f64), b: (f64, f64), f: f64) -> (f64, f64) {
@@ -124,10 +124,11 @@ fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     crate::pymath_hypot::hypot(a.0 - b.0, a.1 - b.1)
 }
 
-/// The generated countryside circuit, from Python's Mersenne Twister so a seed rides the same.
-pub fn rolling(seed: i64) -> Result<Route, String> {
+/// The generated countryside circuit, from Python's Mersenne Twister so a seed rides the same. It is no real
+/// place, so it circles 0°N 0°E, in the open sea.
+pub fn random(seed: i64) -> Result<Route, String> {
     let mut rng = PyRandom::new(seed);
-    let (center_lat, center_lon) = (40.38, -87.03);
+    let (center_lat, center_lon) = (0.0f64, 0.0f64);
     let radius = rng.uniform(1400.0, 2200.0);
     let aspect = rng.uniform(0.75, 1.2);
     let count = rng.randint(7, 11) as usize;
@@ -191,7 +192,7 @@ pub fn rolling(seed: i64) -> Result<Route, String> {
     }
     let first = points[0];
     points.push([length, first[1], first[2], first[3]]);
-    Route::new(&format!("Rolling countryside (seed {seed})"), points)
+    Route::new(&format!("Random route (seed {seed})"), points)
 }
 
 /// Integrate forward speed / distance; mass is rider + bike, grade a fraction (`terrain.advance`).

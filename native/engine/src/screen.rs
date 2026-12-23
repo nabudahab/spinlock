@@ -774,7 +774,7 @@ pub(crate) fn render_scene_with_labels(
         }
     }
 
-    // Names a rider would read from the saddle: street blades, town boards, landmarks.
+    // Names a rider would read from the saddle: town boards, creeks, landmarks.
     if let Some(world) = world.as_ref() {
         let mut labels: Vec<&Label> = world.labels.iter().collect();
         labels.sort_by(|a, b| a.cmp_py(b));

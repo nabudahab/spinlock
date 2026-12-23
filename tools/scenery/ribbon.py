@@ -29,7 +29,7 @@ SOURCES = {
     "esri": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
             "?bbox={box}&bboxSR=3857&imageSR=3857&size={w},{h}&format=jpg&f=image",
 }
-URBAN = {"urban-sprawl"}
+URBAN = {"late-for-class"}
 MERCATOR = 6378137.0
 
 

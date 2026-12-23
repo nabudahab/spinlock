@@ -39,7 +39,7 @@ The five additional tracks use the ordered longitude, latitude and elevation tri
 | In Spinlock | Strava source | Course boundary |
 | --- | --- | --- |
 | Nicotine | [Attica](https://strava-embeds.com/route/3565193169081877366) | The two passes through Division Road and South 700 West meet at 40.41650, −87.03620. The lap follows the planner track from 9.71 to 67.71 km in its original direction. |
-| Urban Sprawl | [Downtown Loop](https://strava-embeds.com/route/3565191658576774006) | Full loop from East State Street through campus and downtown Lafayette. |
+| Late for Class | [Downtown Loop](https://strava-embeds.com/route/3565191658576774006) | Full loop from East State Street through campus and downtown Lafayette. |
 | Sugar Crash | [IU RR](https://strava-embeds.com/route/3565193169083629430) | Full circuit near Hindustan, north of Bloomington. |
 | Advanced | [Advanced](https://strava-embeds.com/route/3565191658576801654) | Full loop from Advance through Jamestown and Ladoga. |
 | Excommunicated | [Windmill Century](https://strava-embeds.com/route/3565231571977385498) | All 167.68 km of the sampled source track, plus a 315 m campus connection back to the start. |
@@ -50,11 +50,11 @@ Excommunicated’s published endpoint lies 221 m from its start. The game follow
 
 ### Roadside scenery
 
-What stands beside each course comes from bundled gzip-compressed tables: `roadsides.csv.gz` and `landmarks.csv.gz`, and `plans.csv.gz` for the Purdue campus on Urban Sprawl, which is drawn from a ground plan of its walks, lawns and buildings. They are built from land cover, crop maps, building footprints, OpenStreetMap, the U.S. Wind Turbine Database and notes from image-reading scouts who worked through straightened aerial sheets of every kilometre. [Scenery data, how it is built, and attribution](scenery.md)
+What stands beside each course comes from bundled gzip-compressed tables: `roadsides.csv.gz` and `landmarks.csv.gz`, and `plans.csv.gz` for the whole Late for Class lap, which is drawn from a ground plan of its walks, lawns and buildings. They are built from land cover, crop maps, building footprints, OpenStreetMap, the U.S. Wind Turbine Database and notes from image-reading scouts who worked through straightened aerial sheets of every kilometre. [Scenery data, how it is built, and attribution](scenery.md)
 
-The renderer draws them as pixel art: crop rows that converge on the horizon, standing corn, forest edges that close into a tunnel on the Kerber and Sugar Crash climbs, white board fences, farmsteads with bins and machine sheds in their scouted colours, pole lines, kerbed streets of storefronts, the Purdue Bell Tower, Hovde Hall, the Memorial Union, the Tippecanoe County Courthouse, Triple XXX, the black railroad truss beside the Columbia Street bridge, and the turbines of the Benton and White County wind farms. Street-name blades, town boards and creek markers name the places a local rider would know. Trees, crop rows, façades, cars and animals are original art placed by rule; colours and sightlines are approximations.
+The renderer draws them as pixel art: crop rows that converge on the horizon, standing corn, forest edges that close into a tunnel on the Kerber and Sugar Crash climbs, white board fences, farmsteads with bins and machine sheds in their scouted colours, pole lines, kerbed streets of storefronts, the Purdue Bell Tower, Hovde Hall, the Memorial Union, the Tippecanoe County Courthouse, Triple XXX, the black railroad truss beside the Columbia Street bridge, and the turbines of the Benton and White County wind farms. Town boards and creek markers name the places a local rider would know. Trees, crop rows, façades, cars and animals are original art placed by rule; colours and sightlines are approximations.
 
-## Rolling countryside
+## Random route
 
 Each seed generates a synthetic closed circuit, usually around 7–17 km.
 The plan view is inspired by the long straight farm-road links and occasional
@@ -63,11 +63,11 @@ straight links and rounded using quadratic curves with varying corner radii.
 Distances are accumulated from the resulting latitude/longitude geometry
 using a local equirectangular approximation instead of assigning an
 independent circuit length. Periodic sinusoidal elevation terms follow this
-physical distance, with a theoretical maximum grade of 9% to keep rolling
+physical distance, with a theoretical maximum grade of 9% to keep the
 routes plausible. A given seed always produces the same route.
 
 This is procedural geometry inspired by road layouts, not actual mapped
-roads; the coordinates may cross buildings, rivers, or private land.
+roads. The circuit is centred on 0°N 0°E, in the open sea.
 
 
 ## Physics

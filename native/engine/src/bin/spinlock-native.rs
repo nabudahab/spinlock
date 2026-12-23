@@ -4,7 +4,7 @@
 //!     spinlock-native bench [--sizes 120x30,80x16,180x45] [--every 400] [--courses a,b]
 //!     spinlock-native demo  [course] [--seconds N] [--workout]
 //!
-//! The course data is read from `$SPINLOCK_DATA`, or else the checkout's `spinlock/data`.
+//! The course data is read from `$SPINLOCK_DATA`, or else the checkout's `data`.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;

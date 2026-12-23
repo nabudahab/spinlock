@@ -1,10 +1,16 @@
 //! Projecting the measured road profile onto screen rows (`screen._RoadView`, `screen._place`, `screen._heading`).
 
-use crate::pymath::{bisect_left, fmax, fmin, fmod_py, radians};
+use crate::pymath::{bisect_left, fmax, fmin, radians};
 use crate::terrain::Route;
 
 pub const NEAR: f64 = 10.0;
 pub const FAR: f64 = 360.0;
+/// How much steeper than life a slope is drawn.
+const STEEPEN: f64 = 9.0;
+/// How far a building stands up against that slope: 1 keeps its floors dead level on screen, on a tall base.
+const LEVELLING: f64 = 0.6;
+/// The most metres of footing a building shows below its ground floor.
+const BASE: f64 = 1.6;
 
 /// Project the measured road profile onto terminal rows, nearest ground first.
 pub struct RoadView<'a> {
@@ -51,15 +57,42 @@ impl<'a> RoadView<'a> {
     }
 
     pub fn project(&self, ahead: f64) -> (f64, f64) {
+        let (t, y, _) = self.project_with_ground(ahead);
+        (t, y)
+    }
+
+    /// Project a point *ahead* metres along the road, returning `(t, screen_y, elevation)`.
+    pub fn project_with_ground(&self, ahead: f64) -> (f64, f64, f64) {
         let t = NEAR / (NEAR + ahead);
         let sample = fmin(ahead, FAR);
-        let rise = self.route.at(self.distance + sample).elevation - self.elevation;
+        let elev = self.route.at(self.distance + sample).elevation;
+        let rise = elev - self.elevation;
         // Exaggerate the viewing angle for a low-resolution screen. Taper the
         // shift at the camera and bound it on steep ramps to retain sky and road.
         let grade = if sample != 0.0 { rise / sample } else { 0.0 };
-        let lift = self.height as f64 * 0.36 * (9.0 * grade).tanh();
+        let lift = self.height as f64 * 0.36 * (STEEPEN * grade).tanh();
         let y = (self.level - lift) * (1.0 - t) + (self.height - 1) as f64 * t;
-        (t, y)
+        (t, y, elev)
+    }
+
+    /// The road's elevation this far ahead.
+    pub fn ground(&self, ahead: f64) -> f64 {
+        self.route.at(self.distance + ahead).elevation
+    }
+
+    /// Rows between the road at depth *t* and something level standing *metres* above it, on the
+    /// scale of the road's own slope, eased by LEVELLING. Straight lines stay straight.
+    pub fn above(&self, t: f64, metres: f64) -> f64 {
+        self.height as f64 * 0.36 * STEEPEN * LEVELLING * metres * t / NEAR
+    }
+
+    /// `above` for a building whose ground falls *drop* metres along it: on a steeper street it leans with the slope
+    /// as far as it must to show no more than BASE metres of footing. The lean is one for the whole building, so
+    /// its floors and roof stay straight.
+    /// Buildings are *scale* rows to the metre at depth *t*.
+    pub fn above_eased(&self, t: f64, metres: f64, drop: f64, scale: f64) -> f64 {
+        let most = BASE * scale;
+        self.above(t, metres) * fmin(1.0, most / fmax(most, self.above(t, drop)))
     }
 
     /// (row, t, metres ahead) from the horizon row down to the rider.
@@ -76,9 +109,8 @@ impl<'a> RoadView<'a> {
 /// Latitude and longitude of a point of the lap; inside a ground plan, of the plan's centre line (`screen._place`).
 fn place(route: &Route, distance: f64) -> (f64, f64) {
     if let Some(plan) = route.scenery.as_ref().and_then(|scenery| scenery.plan.as_ref()) {
-        let station = fmod_py(distance, route.length);
-        if plan.start <= station && station < plan.end {
-            return plan.place(station);
+        if plan.covers(distance, route.length) {
+            return plan.place(plan.station(distance, route.length));
         }
     }
     let point = route.at(distance);

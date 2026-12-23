@@ -1,5 +1,4 @@
 //! Smoke tests: every course loads and draws at ordinary and awkward terminal sizes.
-//! Pixel-for-pixel agreement with the Python renderer is checked by `native/tools/parity.py`.
 
 use std::path::PathBuf;
 
@@ -15,16 +14,26 @@ fn ride(distance: f64) -> Ride {
 }
 
 #[test]
+fn random_routes_circle_the_map_origin() {
+    for seed in [0, 7, 425, 999_999] {
+        let route = make_route(&data(), "random", seed).unwrap();
+        let mean = |i: usize| route.points.iter().map(|p| p[i]).sum::<f64>() / route.points.len() as f64;
+        assert!(mean(1).abs() < 0.01 && mean(2).abs() < 0.01, "seed {seed}: {}, {}", mean(1), mean(2));
+        assert!(route.points.iter().all(|p| p[1].abs() < 0.04 && p[2].abs() < 0.04));
+    }
+}
+
+#[test]
 fn every_course_draws_at_every_size() {
     let workout = Workout::intervals(240.0);
     for &(kind, name) in COURSES {
         let route = make_route(&data(), kind, 3).expect(kind);
-        if kind == "rolling" {
-            assert_eq!(route.name, "Rolling countryside (seed 3)"); // as terrain.make_route names it
+        if kind == "random" {
+            assert_eq!(route.name, "Random route (seed 3)"); // as terrain.make_route names it
         } else {
             assert_eq!(route.name, name);
         }
-        assert_eq!(route.scenery.is_some(), kind != "rolling");
+        assert_eq!(route.scenery.is_some(), kind != "random");
         for &(w, h) in &[(1, 1), (20, 8), (56, 40), (57, 17), (80, 24), (120, 30), (181, 45), (300, 90)] {
             for color in [ColorMode::Plain, ColorMode::Ansi256, ColorMode::TrueColor] {
                 for plan in [None, Some(&workout)] {
@@ -48,16 +57,16 @@ fn the_world_fills_its_buffer() {
 
 #[test]
 fn rendering_is_deterministic() {
-    let route = make_route(&data(), "urban-sprawl", 0).unwrap();
+    let route = make_route(&data(), "late-for-class", 0).unwrap();
     let a = render(&route, &ride(2500.0), None, "LIVE / SIM", false, 120, 30, ColorMode::TrueColor, None, Some(250.0));
     let b = render(&route, &ride(2500.0), None, "LIVE / SIM", false, 120, 30, ColorMode::TrueColor, None, Some(250.0));
     assert_eq!(a, b);
 }
 
 #[test]
-fn urban_sprawl_embeds_purdue_ground_plan_and_labels() {
+fn late_for_class_embeds_purdue_ground_plan_and_labels() {
     let missing = PathBuf::from("/nonexistent/spinlock-data");
-    let route = make_route(&missing, "urban-sprawl", 0).expect("embedded urban-sprawl");
+    let route = make_route(&missing, "late-for-class", 0).expect("embedded late-for-class");
     let plan = route.scenery.as_ref().and_then(|s| s.plan.as_ref()).expect("embedded Purdue ground plan");
     assert!(plan.end > plan.start);
     assert!(!plan.walls.is_empty());
@@ -65,5 +74,37 @@ fn urban_sprawl_embeds_purdue_ground_plan_and_labels() {
     let mid = (plan.start + plan.end) * 0.5;
     let (pb, labels) = render_world_landscape_with_labels(&route, &ride(mid), None, false, 320, 84, Some(250.0));
     assert_eq!((pb.w, pb.h), (320, 168));
-    assert!(!labels.is_empty(), "expected campus landmark/street labels inside Purdue ground plan");
+    assert!(!labels.is_empty(), "expected campus landmark labels inside Purdue ground plan");
+}
+
+#[test]
+fn late_for_class_plan_covers_the_whole_lap() {
+    let route = make_route(&PathBuf::from("/nonexistent/spinlock-data"), "late-for-class", 0).expect("embedded late-for-class");
+    let plan = route.scenery.as_ref().and_then(|s| s.plan.as_ref()).expect("embedded Purdue ground plan");
+    // The plan starts before the lap's start line, so the end of one lap lies at a negative station.
+    assert!(plan.start < 0.0);
+    assert!((0..60).all(|n| plan.covers(n as f64 * 100.0, route.length)));
+    assert!((plan.station(route.length - 100.0, route.length) + 100.0).abs() < 1e-6);
+    // Lines are painted on State Street between its junctions, and its buildings stand on level floors.
+    assert!(plan.marks_at(80.0).next().is_some());
+    assert!(plan.walls.iter().any(|wall| wall.floor.is_some()));
+    // A rider about to reach the end of the plan sees on into its start.
+    assert!(plan.walls.iter().any(|wall| wall.s0 > plan.end));
+}
+
+#[test]
+fn walls_meet_the_ground_in_one_line() {
+    // A long wall runs beside the rider on the right of Third Street: from one column of pixels to the next, its
+    // foot moves by a few rows at most, never by a whole piece of wall.
+    let route = make_route(&data(), "late-for-class", 0).unwrap();
+    let pb = render_world(&route, &ride(4695.0), None, false, 240, 75, None);
+    let pale = |x: i64, y: i64| {
+        let c = pb.px[(y * pb.w + x) as usize];
+        c.0.min(c.1).min(c.2) > 150 && c.0.max(c.1).max(c.2) - c.0.min(c.1).min(c.2) < 40
+    };
+    // The pavement beside the wall is pale: the first pale pixel above the bottom edge of each column.
+    let foot = |x: i64| (0..pb.h).rev().take_while(|&y| pale(x, y)).last();
+    let feet: Vec<i64> = (pb.w * 7 / 10..pb.w).filter_map(foot).collect();
+    assert!(feet.len() > 15, "expected pavement in front of the wall");
+    assert!(feet.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 4), "{feet:?}");
 }

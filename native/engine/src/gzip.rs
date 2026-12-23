@@ -303,7 +303,7 @@ pub(crate) fn embedded_table(stem: &str) -> Option<&'static [u8]> {
         "plans" => Some(include_bytes!("../../../data/plans.csv.gz")),
         "roadsides" => Some(include_bytes!("../../../data/roadsides.csv.gz")),
         "sugar-crash" => Some(include_bytes!("../../../data/sugar-crash.csv.gz")),
-        "urban-sprawl" => Some(include_bytes!("../../../data/urban-sprawl.csv.gz")),
+        "late-for-class" => Some(include_bytes!("../../../data/late-for-class.csv.gz")),
         _ => None,
     }
 }

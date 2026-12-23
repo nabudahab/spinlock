@@ -101,7 +101,7 @@ pub extern "C" fn sl_last_error() -> *const c_char {
 }
 
 /// Load a course the way `terrain.make_route(kind, seed)` does, reading `<data_dir>/<kind>.csv`
-/// and the scenery tables; `kind` "rolling" generates the seeded circuit instead.
+/// and the scenery tables; `kind` "random" generates the seeded circuit instead.
 ///
 /// # Safety
 /// `data_dir` and `kind` must be valid NUL-terminated strings.

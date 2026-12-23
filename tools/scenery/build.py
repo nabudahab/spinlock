@@ -3,7 +3,7 @@
     python tools/scenery/build.py [route ...]
 
 Reads <cache>/cover, /buildings, /osm, /turbines and /scouts (see docs/scenery.md) and
-rewrites spinlock/data/roadsides.csv.gz and landmarks.csv.gz for the named courses.
+rewrites data/roadsides.csv.gz and landmarks.csv.gz for the named courses.
 """
 import csv
 import gzip
@@ -26,7 +26,7 @@ CROPS = ("corn", "soy", "wheat", "hay")  # a tuple: max() over it must break tie
 # Art direction that no data source can supply: campus and downtown stretches of the city loop.
 HILLY = {"sugar-crash"}
 OVERRIDES = {
-    "urban-sprawl": [(0, 870, "shops"), (870, 2050, "campus"), (3850, 4900, "shops"), (5730, 5918, "shops")],
+    "late-for-class": [(0, 870, "shops"), (870, 2050, "campus"), (3850, 4900, "shops"), (5730, 5918, "shops")],
 }
 ABBREVIATIONS = (("North ", "N "), ("South ", "S "), ("East ", "E "), ("West ", "W "), (" Road", " Rd"),
                  (" Street", " St"), (" Avenue", " Ave"), (" Boulevard", " Blvd"), (" Drive", " Dr"),

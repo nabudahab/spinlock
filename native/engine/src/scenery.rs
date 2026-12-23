@@ -169,6 +169,8 @@ pub struct Section {
     pub poles: Poles,
     pub bridge: bool,
     pub name: String,
+    /// Near a city centre: its shops are taller.
+    pub city: bool,
 }
 
 impl Section {
@@ -200,7 +202,7 @@ pub struct Landmark {
 }
 
 /// `SURFACES`: the letters a plan's ground rows are written in (see docs/scenery.md).
-pub const SURFACES: &str = "cagpkbdmfwxhyje";
+pub const SURFACES: &str = "cagpkbdmfwxhyjeru";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum HallRoof {
@@ -209,13 +211,114 @@ pub enum HallRoof {
     Flat,
 }
 
-/// What a plan's wall is made of: a hedge, or a hall of *storeys* in the colour *body* under a roof.
+/// What kind of building a plan's wall belongs to, which decides its windows and ground floor.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Front {
+    Hall,
+    Shop,
+    Awning,
+    Flats,
+    House,
+    Garage,
+    Glass,
+    Slits,
+    Stripes,
+    Bank,
+    Church,
+    /// One storey of brick and shop glass between piers, under a sloping metal canopy and a plain parapet.
+    Canopy,
+    /// Windows over a ground floor of arches in the accent colour.
+    Arcade,
+    /// Tall bands of body and accent colour side by side, as on new apartment blocks and hotels.
+    Panels,
+    /// Storeys of the body colour, one below a low building and three below a tall one, and the accent colour above.
+    Split,
+    /// A brick storey, and above it shop windows behind a railing under a deep pale fascia.
+    Veranda,
+    /// Tall windows between pale columns over a stone base.
+    Columns,
+}
+
+impl Front {
+    fn parse(text: &str) -> Result<Front, String> {
+        Ok(match text {
+            "hall" => Front::Hall,
+            "shop" => Front::Shop,
+            "awning" => Front::Awning,
+            "flats" => Front::Flats,
+            "house" => Front::House,
+            "garage" => Front::Garage,
+            "glass" => Front::Glass,
+            "slits" => Front::Slits,
+            "stripes" => Front::Stripes,
+            "bank" => Front::Bank,
+            "church" => Front::Church,
+            "canopy" => Front::Canopy,
+            "arcade" => Front::Arcade,
+            "panels" => Front::Panels,
+            "split" => Front::Split,
+            "veranda" => Front::Veranda,
+            "columns" => Front::Columns,
+            other => return Err(format!("unknown plan front {other:?}")),
+        })
+    }
+}
+
+/// A colour name, or six hexadecimal digits.
+fn wall_colour(text: &str) -> Option<Rgb> {
+    if text.len() == 6 {
+        if let Ok(v) = u32::from_str_radix(text, 16) {
+            return Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
+        }
+    }
+    colour(text)
+}
+
+/// A plan's low walls.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Low {
+    Hedge,
+    /// The edge of a bridge.
+    Parapet,
+    /// The steel side of a truss bridge.
+    Truss,
+    /// A black railing.
+    Railing,
+    /// A black railing with coloured glass along its top.
+    Mosaic,
+}
+
+impl Low {
+    pub fn height(self) -> f64 {
+        match self {
+            Low::Hedge | Low::Parapet => 0.9,
+            Low::Truss => 6.5,
+            Low::Railing | Low::Mosaic => 1.1,
+        }
+    }
+
+    fn parse(text: &str) -> Option<Low> {
+        match text {
+            "hedge" => Some(Low::Hedge),
+            "parapet" => Some(Low::Parapet),
+            "truss" => Some(Low::Truss),
+            "railing" => Some(Low::Railing),
+            "mosaic" => Some(Low::Mosaic),
+            _ => None,
+        }
+    }
+}
+
+/// What a plan's wall is made of: a hedge, or a building of *storeys* in the colour *body* under a roof.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PlanStyle {
-    pub hedge: bool,
+    /// A hedge or parapet, drawn as a low wall that follows the ground.
+    pub low: Option<Low>,
     pub body: Rgb,
     pub roof: HallRoof,
     pub storeys: i64,
+    pub front: Front,
+    pub accent: Rgb,
 }
 
 /// One copy of a plan's ground: (right edges in metres, surfaces) for every *step* metres of ride.
@@ -235,7 +338,37 @@ pub struct PlanWall {
     pub u0: f64,
     pub u1: f64,
     pub style: usize,
+    /// Elevation of the ground floor and metres the ground falls below it along the building, or None for a wall
+    /// that follows the ground.
+    pub floor: Option<(f64, f64)>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Paint {
+    Solid,
+    /// Two lines side by side.
+    Double,
+    Dash,
+    /// Bars that point along the ride, for a crossing the rider rides over.
+    Zebra,
+    /// Bars that point across it, for a crossing beside the rider.
+    Ladder,
+}
+
+/// A line of paint on the road, from (s0, d0) to (s1, d1), or a crossing that fills that box.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanMark {
+    pub s0: f64,
+    pub d0: f64,
+    pub s1: f64,
+    pub d1: f64,
+    pub width: f64,
+    pub paint: Paint,
+    pub yellow: bool,
+}
+
+/// Metres of ride per bucket of `Plan::mark_rows`.
+const MARK_ROW: f64 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlanKind {
@@ -280,9 +413,60 @@ pub struct Plan {
     pub things: Vec<PlanThing>,
     pub thing_stations: Vec<f64>,
     pub names: Vec<PlanName>,
+    pub marks: Vec<PlanMark>,
+    /// The marks that touch each stretch of MARK_ROW metres.
+    mark_rows: Vec<Vec<u32>>,
 }
 
+/// Metres sideways an edge of the ground may slide from one row of a plan to the next.
+const PLAN_SLIDE: f64 = 8.0;
+
+/// Metres of its start that a plan covering the whole lap repeats after its end: as far as a rider sees.
+const PLAN_REPEAT: f64 = 380.0;
+
 impl Plan {
+    /// In a plan that covers the whole lap, stand a copy of what is at its start after its end, for a rider
+    /// looking on from one lap into the next. The ground needs no copy: `station` wraps.
+    fn close(&mut self, length: f64) {
+        if self.end - self.start < length - 1.0 {
+            return;
+        }
+        let last = self.start + PLAN_REPEAT;
+        let walls: Vec<PlanWall> = self.walls.iter().filter(|w| fmax(w.s0, w.s1) < last).cloned().collect();
+        self.walls.extend(walls.into_iter().map(|w| PlanWall { s0: w.s0 + length, s1: w.s1 + length, ..w }));
+        self.wall_ends = self.walls.iter().map(|w| fmax(w.s0, w.s1)).collect();
+        let things: Vec<PlanThing> = self.things.iter().filter(|t| t.station < last).cloned().collect();
+        self.things.extend(things.into_iter().map(|t| PlanThing { station: t.station + length, ..t }));
+        self.thing_stations = self.things.iter().map(|t| t.station).collect();
+        let names: Vec<PlanName> = self.names.iter().filter(|n| n.station < last).cloned().collect();
+        self.names.extend(names.into_iter().map(|n| PlanName { station: n.station + length, ..n }));
+        self.end = self.start + length;
+    }
+
+    /// Where a point of a lap *length* metres long falls along the plan, which may start before the lap does.
+    /// Outside the plan this is the station closest before its start.
+    #[inline]
+    pub fn station(&self, distance: f64, length: f64) -> f64 {
+        let station = fmod_py(distance, length);
+        if station >= self.end { station - length } else { station }
+    }
+
+    #[inline]
+    pub fn covers(&self, distance: f64, length: f64) -> bool {
+        let station = self.station(distance, length);
+        self.start <= station && station < self.end
+    }
+
+    pub fn marks_at(&self, station: f64) -> impl Iterator<Item = &PlanMark> {
+        let row = ((station - self.start) / MARK_ROW).max(0.0) as usize;
+        self.mark_rows
+            .get(row)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.marks[i as usize])
+            .filter(move |mark| mark.s0 <= station && station < mark.s1)
+    }
+
     fn row(&self, station: f64) -> ((f64, f64, f64), (f64, f64, f64), f64) {
         let count = self.axis.len() as i64;
         let f = fmin(count as f64 - 1.0, fmax(0.0, (station - self.start) / self.step));
@@ -310,9 +494,10 @@ impl Plan {
 
     /// The ground under *station* as `ground` gives it, with slanted sides kept straight.
     ///
-    /// Where the rows either side of *station* hold the same surfaces in the same order, each edge
-    /// slides from its place in one row to its place in the next rather than jumping there. The
-    /// slid edges are written to *slid*.
+    /// An edge between two surfaces that the next row also has, close by, slides from its place in one
+    /// row to its place in the next rather than jumping there: within two rows' length of ride, and never
+    /// less than `PLAN_SLIDE`, so that an edge crossing the ride at a slant near the rider is one straight
+    /// line rather than a staircase. The slid edges are written to *slid*.
     pub fn edges<'a>(&'a self, level: usize, station: f64, slid: &'a mut Vec<f64>) -> (&'a [f64], &'a [u8]) {
         let l = &self.levels[level];
         let f = (station - self.start) / l.step - 0.5;
@@ -320,12 +505,32 @@ impl Plan {
         if f > 0.0 && n + 1 < l.rows.len() as i64 {
             let (ends, codes) = &l.rows[n as usize];
             let (after, others) = &l.rows[n as usize + 1];
+            let k = f - n as f64;
+            slid.clear();
             if codes == others {
-                let k = f - n as f64;
-                slid.clear();
                 slid.extend(ends.iter().zip(after).map(|(a, b)| a + (b - a) * k));
                 return (&slid[..], &codes[..]);
             }
+            let (ends, codes, after, others, k) = if k < 0.5 { (ends, codes, after, others, k) } else { (after, others, ends, codes, 1.0 - k) };
+            let reach = fmax(2.0 * l.step, PLAN_SLIDE);
+            let mut from = 0;
+            for (i, &end) in ends.iter().enumerate() {
+                let mut to = end;
+                if i + 1 < codes.len() {
+                    while from < after.len() && after[from] < end - reach {
+                        from += 1;
+                    }
+                    let twin = (from..after.len().min(others.len().saturating_sub(1)))
+                        .take_while(|&j| after[j] <= end + reach)
+                        .filter(|&j| others[j] == codes[i] && others[j + 1] == codes[i + 1])
+                        .min_by(|&a, &b| (after[a] - end).abs().total_cmp(&(after[b] - end).abs()));
+                    if let Some(j) = twin {
+                        to = end + (after[j] - end) * k;
+                    }
+                }
+                slid.push(to);
+            }
+            return (&slid[..], &codes[..]);
         }
         let (ends, codes) = self.ground(level, station);
         (&ends[..], &codes[..])
@@ -338,7 +543,7 @@ pub struct Scenery {
     sections: Vec<Section>,
     landmarks: Vec<Landmark>,
     stations: Vec<f64>,
-    pub city: bool,
+    city_centres: Vec<(f64, f64)>,
     pub plan: Option<Plan>,
 }
 
@@ -362,6 +567,7 @@ impl Default for Side {
 impl Default for Section {
     fn default() -> Section {
         Section {
+            city: false,
             left: Side::default(),
             right: Side::default(),
             canopy: Canopy::Open,
@@ -382,17 +588,46 @@ impl Scenery {
         let sections: Vec<Section> = sections.into_iter().map(|(_, s)| s).collect();
         landmarks.sort_by_key(|m| m.distance); // stable, like sorted()
         let stations = landmarks.iter().map(|m| m.distance as f64).collect();
-        let (mut longest, mut run) = (0.0f64, 0.0f64);
+        let (mut run, mut run_start) = (0.0f64, 0.0f64);
+        let mut city_centres = Vec::new();
         for (index, section) in sections.iter().enumerate() {
             let end = if index + 1 < starts.len() { starts[index + 1] } else { length };
-            run = if section.left.cover == section.right.cover && section.right.cover == Cover::Shops {
-                run + end - starts[index]
+            if section.left.cover == section.right.cover && section.right.cover == Cover::Shops {
+                if run == 0.0 {
+                    run_start = starts[index];
+                }
+                run += end - starts[index];
             } else {
-                0.0
-            };
-            longest = longest.max(run);
+                if run >= 400.0 {
+                    city_centres.push((run_start, starts[index]));
+                }
+                run = 0.0;
+            }
         }
-        Ok(Scenery { length, starts, sections, landmarks, stations, city: longest >= 400.0, plan: None })
+        if run >= 400.0 {
+            city_centres.push((run_start, length));
+        }
+        let mut scenery = Scenery { length, starts, sections, landmarks, stations, city_centres, plan: None };
+        for index in 0..scenery.sections.len() {
+            scenery.sections[index].city = scenery.city_near(scenery.starts[index]);
+        }
+        Ok(scenery)
+    }
+
+    /// Whether *distance* is near a city centre (400 m or more of shops on both sides).
+    pub fn city_near(&self, distance: f64) -> bool {
+        if self.city_centres.is_empty() {
+            return false;
+        }
+        let d = wrap(distance, self.length);
+        for &(lo, hi) in &self.city_centres {
+            for shift in [-self.length, 0.0, self.length] {
+                if lo + shift - 1500.0 <= d && d <= hi + shift + 1500.0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn at(&self, distance: f64) -> &Section {
@@ -544,6 +779,7 @@ pub fn load_scenery(data: &Path, slug: &str, length: f64) -> Result<Scenery, Str
         sections.push((
             int(&r[start])?,
             Section {
+                city: false,
                 left: Side::parse(&r[left])?,
                 right: Side::parse(&r[right])?,
                 canopy,
@@ -583,6 +819,9 @@ pub fn load_scenery(data: &Path, slug: &str, length: f64) -> Result<Scenery, Str
     }
     let mut scenery = Scenery::new(length, sections, marks)?;
     scenery.plan = load_plan(data, slug)?;
+    if let Some(plan) = &mut scenery.plan {
+        plan.close(length);
+    }
     Ok(scenery)
 }
 
@@ -602,7 +841,8 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
     let mut steps: BTreeMap<i64, (f64, f64, f64)> = BTreeMap::new();
     let mut ground: BTreeMap<i64, Vec<(Vec<f64>, Vec<u8>)>> = BTreeMap::new();
     let (mut axis, mut walls, mut things, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut keys: Vec<(String, String, i64)> = Vec::new();
+    let mut marks: Vec<PlanMark> = Vec::new();
+    let mut keys: Vec<&str> = Vec::new();
     let mut styles: Vec<PlanStyle> = Vec::new();
     for r in rows.iter().filter(|r| r.len() >= 9 && r[0] == slug) {
         let kind = r[1].as_str();
@@ -615,11 +855,10 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
             "w" => {
                 let (s0, d0, s1, d1, u0) = (tenth(&r[2])?, tenth(&r[3])?, tenth(&r[4])?, tenth(&r[5])?, tenth(&r[6])?);
                 let parts: Vec<&str> = r[7].split('/').collect();
-                if parts.len() != 3 {
+                if parts.len() != 3 && parts.len() != 5 {
                     return Err(format!("plan wall style {:?}", r[7]));
                 }
-                let key = (parts[0].to_string(), parts[1].to_string(), int(parts[2])?);
-                let style = match keys.iter().position(|k| *k == key) {
+                let style = match keys.iter().position(|k| *k == r[7]) {
                     Some(found) => found,
                     None => {
                         let roof = match parts[1] {
@@ -630,17 +869,25 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
                         };
                         // HALL_WALLS.get(wall) or colour(wall) or HALL_WALLS["brick"]
                         let body = match parts[0] {
-                            "brick" => rgb(158, 84, 64),
+                            "brick" => rgb(152, 90, 66),
                             "limestone" => rgb(206, 198, 178),
-                            other => colour(other).unwrap_or(rgb(158, 84, 64)),
+                            other => wall_colour(other).unwrap_or(rgb(152, 90, 66)),
                         };
-                        styles.push(PlanStyle { hedge: parts[0] == "hedge", body, roof, storeys: key.2 });
-                        keys.push(key);
+                        let (front, accent) = match parts[..] {
+                            [_, _, _, front, accent] => (Front::parse(front)?, wall_colour(accent).unwrap_or(body)),
+                            _ => (Front::Hall, body),
+                        };
+                        styles.push(PlanStyle { low: Low::parse(parts[0]), body, roof, storeys: int(parts[2])?, front, accent });
+                        keys.push(&r[7]);
                         keys.len() - 1
                     }
                 };
                 let u1 = u0 + ((s1 - s0) * (s1 - s0) + (d1 - d0) * (d1 - d0)).sqrt();
-                walls.push(PlanWall { s0, d0, s1, d1, u0, u1, style });
+                let floor = match r[8].split_once('/') {
+                    Some((level, drop)) => Some((tenth(level)?, tenth(drop)?)),
+                    None => None,
+                };
+                walls.push(PlanWall { s0, d0, s1, d1, u0, u1, style, floor });
             }
             "t" | "p" => {
                 let name = r[7].as_str();
@@ -665,6 +912,26 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
                     variant: int(&r[4])?,
                     size: int(&r[5])?,
                     caption: r[8].clone(),
+                });
+            }
+            "m" => {
+                let cm = |text: &str| -> Result<f64, String> { Ok(int(text)? as f64 / 100.0) };
+                let (tone, paint) = r[7].split_once('/').ok_or(format!("plan mark style {:?}", r[7]))?;
+                marks.push(PlanMark {
+                    s0: cm(&r[2])?,
+                    d0: cm(&r[3])?,
+                    s1: cm(&r[4])?,
+                    d1: cm(&r[5])?,
+                    width: cm(&r[6])?,
+                    paint: match paint {
+                        "solid" => Paint::Solid,
+                        "double" => Paint::Double,
+                        "dash" => Paint::Dash,
+                        "zebra" => Paint::Zebra,
+                        "ladder" => Paint::Ladder,
+                        other => return Err(format!("unknown plan paint {other:?}")),
+                    },
+                    yellow: tone == "yellow",
                 });
             }
             "n" => names.push(PlanName { station: tenth(&r[2])?, right: tenth(&r[3])?, height: tenth(&r[4])?, label: r[8].clone() }),
@@ -699,11 +966,22 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
         let rows = ground.remove(level).ok_or(format!("plan level {level} has no ground"))?;
         levels.push(PlanLevel { step: row_step, cell, half, rows });
     }
+    // The renderer reads four levels of detail and at least two points of the centre line.
+    if axis.len() < 2 || levels.len() < 4 || end <= start || step <= 0.0 || levels.iter().any(|l| l.step <= 0.0) {
+        return Err(format!("the ground plan of {slug} is incomplete"));
+    }
     // Stable sorts, like list.sort(key=...).
     walls.sort_by(|a, b| fmax(a.s0, a.s1).partial_cmp(&fmax(b.s0, b.s1)).unwrap_or(std::cmp::Ordering::Equal));
     things.sort_by(|a, b| a.station.partial_cmp(&b.station).unwrap_or(std::cmp::Ordering::Equal));
     let wall_ends = walls.iter().map(|w| fmax(w.s0, w.s1)).collect();
     let reach = walls.iter().fold(0.0f64, |reach, w| fmax(reach, (w.s1 - w.s0).abs()));
     let thing_stations = things.iter().map(|t| t.station).collect();
-    Ok(Some(Plan { start, end, step, axis, levels, walls, wall_ends, reach, styles, things, thing_stations, names }))
+    let mut mark_rows = vec![Vec::new(); ((end - start) / MARK_ROW).ceil() as usize + 1];
+    for (i, mark) in marks.iter().enumerate() {
+        let row = |s: f64| (((s - start) / MARK_ROW).max(0.0) as usize).min(mark_rows.len() - 1);
+        for bucket in row(mark.s0)..=row(mark.s1) {
+            mark_rows[bucket].push(i as u32);
+        }
+    }
+    Ok(Some(Plan { start, end, step, axis, levels, walls, wall_ends, reach, styles, things, thing_stations, names, marks, mark_rows }))
 }
