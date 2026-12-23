@@ -62,8 +62,13 @@ impl Journal {
         self.settings.get("name").and_then(Value::as_str).unwrap_or("Ride")
     }
 
+    /// The course, by its present name: rides saved by version 0.1 use the older ones.
     pub fn route_slug(&self) -> &str {
-        self.settings.get("route").and_then(Value::as_str).unwrap_or("kerber")
+        match self.settings.get("route").and_then(Value::as_str).unwrap_or("kerber") {
+            "urban-sprawl" => "late-for-class",
+            "rolling" => "random",
+            slug => slug,
+        }
     }
 
     pub fn seed(&self) -> i64 {
@@ -628,5 +633,18 @@ mod tests {
         assert_eq!(j.samples[0].hr, Some(140));
         let _ = fs::remove_file(&spin);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn rides_saved_under_old_course_names_open_their_course() {
+        let ride_on = |slug: &str| Journal {
+            path: PathBuf::new(),
+            settings: settings_map(slug, slug, 7, None, None, None, 83.0, 0.32, true, None, None, Path::new("a.gpx"), Timestamp::now()),
+            samples: Vec::new(),
+            body: 0,
+        };
+        assert_eq!(ride_on("urban-sprawl").route_slug(), "late-for-class");
+        assert_eq!(ride_on("rolling").route_slug(), "random");
+        assert_eq!(ride_on("nicotine").route_slug(), "nicotine");
     }
 }
