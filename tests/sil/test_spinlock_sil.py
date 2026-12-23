@@ -717,20 +717,20 @@ def test_sim_grade_commands_and_clamping_both_bounds(ctx: SilContext) -> None:
         assert se["wind"] == 0 and se["crr"] == 40 and se["cw"] == 51, se
         assert -50 <= se["grade_001pct"] <= 100, f"Grade exceeded 0x2AD5 bounds: {se}"
 
-    # 2) Urban Sprawl starts at +3.26% -> MUST clamp to EXACTLY +100 (+1.00%)
+    # 2) Late for Class starts at +3.26% -> MUST clamp to EXACTLY +100 (+1.00%)
     ctx.emu.assert_disconnected()
     ctx.emu.ensure_idle_advertising()
     cur2 = ctx.emu.cursor()
     res2 = run_spinlock(
-        ["--trainer", "SL-StrictRange", "--route", "urban-sprawl", "--duration", "3", "--output", str(out / "pos_clamp.gpx")],
+        ["--trainer", "SL-StrictRange", "--route", "late-for-class", "--duration", "3", "--output", str(out / "pos_clamp.gpx")],
         cfg,
         logs,
         timeout=30,
     )
     assert res2.returncode == 0, res2.stderr
     sim_evs2 = [e for e in ctx.emu.events(after=cur2) if e.get("event") == "ftms_sim" and e.get("result") == 1]
-    assert sim_evs2, "Missing FTMS sim command on Urban Sprawl"
-    assert sim_evs2[0]["grade_001pct"] == 100, f"Expected exact positive clamp +100 on Urban Sprawl, got: {sim_evs2[0]}"
+    assert sim_evs2, "Missing FTMS sim command on Late for Class"
+    assert sim_evs2[0]["grade_001pct"] == 100, f"Expected exact positive clamp +100 on Late for Class, got: {sim_evs2[0]}"
 
 
 def test_sim_without_optional_inclination_range(ctx: SilContext) -> None:
@@ -742,7 +742,7 @@ def test_sim_without_optional_inclination_range(ctx: SilContext) -> None:
 
     gpx = out / "no_incl.gpx"
     res = run_spinlock(
-        ["--trainer", "SL-NoInclRng", "--route", "urban-sprawl", "--duration", "3", "--output", str(gpx)],
+        ["--trainer", "SL-NoInclRng", "--route", "late-for-class", "--duration", "3", "--output", str(gpx)],
         cfg,
         logs,
         timeout=30,
@@ -750,7 +750,7 @@ def test_sim_without_optional_inclination_range(ctx: SilContext) -> None:
     assert res.returncode == 0, res.stderr
     sim_evs = [e for e in ctx.emu.events(after=cur) if e.get("event") == "ftms_sim" and e.get("result") == 1]
     assert sim_evs, "Expected FTMS 0x11 even when optional 0x2AD5 is absent"
-    # Urban Sprawl starts at +3.26% -> rounded to 0.1% in RideControl => exact +330 (+3.30%)
+    # Late for Class starts at +3.26% -> rounded to 0.1% in RideControl => exact +330 (+3.30%)
     assert sim_evs[0]["grade_001pct"] == 330, f"Expected exact unclamped uphill grade 330, got: {sim_evs[0]}"
 
 
@@ -1279,7 +1279,7 @@ def test_sigint_stops_and_disconnects_trainer(ctx: SilContext) -> None:
         cfg, _, _ = ctx.workdir(f"prompt_{sig_name.lower()}")
         m_fd, s_fd = pty.openpty()
         proc = subprocess.Popen(
-            [str(SPINLOCK_BIN)],
+            [str(SPINLOCK_BIN), "--terminal"],
             cwd=str(REPO_ROOT),
             env=make_env(cfg),
             stdin=s_fd,

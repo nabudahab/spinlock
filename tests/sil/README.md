@@ -30,7 +30,7 @@ Tests the native Rust `spinlock` binary over real Bluetooth Low Energy (BlueZ + 
 ## Known Untested Surfaces
 
 - **Separate heart-rate strap (`--trainer A --hr B`)**: requires a second BLE peripheral; only same-device `--trainer A --hr A` and trainer-embedded HRS/IBD HR are exercised on a single Nano 33 BLE.
-- **Windowed GUI event loop (`winit` + `softbuffer`)**: `SDL_VIDEODRIVER=dummy` exercises `run_headless_gui`, not the live X11/Wayland `ApplicationHandler` window loop (`about_to_wait` / `toggle_pause`).
+- **Windowed GUI event loop (`winit` + `softbuffer`)**: `SDL_VIDEODRIVER=dummy` exercises `run_headless_gui`, not the live X11/Wayland window: the setup screens, connecting from them (`Ui::wait`) and the ride loop (`run_gui_ride`).
 - **Adapter power loss / `bluetoothd` restart**: the 3-error poll watchdog in `bluetooth.rs` is not triggered by unplugging the laptop's Bluetooth radio in automated tests.
 - **CPS telemetry parsing**: Spinlock requires FTMS (`0x1826`) and does not subscribe to CPS (`0x2A63`), so the emulator's CPS notification path is verified only for clean discovery and rejection.
 - **Other platforms and real trainers**: this suite runs on Linux/BlueZ against the nRF52840 emulator (not macOS CoreBluetooth, Windows WinRT, or physical smart trainers) and does not run in CI.

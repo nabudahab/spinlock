@@ -86,7 +86,7 @@ static const ProfileDef PROFILES[PROF_COUNT] = {
         IBD_FLAG_INST_CADENCE | IBD_FLAG_INST_POWER | IBD_FLAG_HEART_RATE
     },
     {
-        // Narrow inclination range (-0.5%..+1.0%) ensures both Kerber (-1.23%) and Urban Sprawl (+3.26%) clamp
+        // Narrow inclination range (-0.5%..+1.0%) ensures both Kerber (-1.23%) and Late for Class (+3.26%) clamp
         PROF_STRICT_RANGES, "strict_ranges", "SL-StrictRange",
         true, true, false,
         true, true, true, true, true, false, true,
