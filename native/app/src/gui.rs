@@ -30,7 +30,10 @@ mod gui_impl {
     use crate::time_util::Timestamp;
     use crate::RideControl;
 
+    /// Time from one frame to the next on menus and setup screens.
     const FRAME: Duration = Duration::from_millis(33);
+    /// The same during a ride, where the whole world moves.
+    const RIDE_FRAME: Duration = Duration::from_micros(16_667);
     /// How long names and buttons stay after the mouse last moved during a ride.
     const LINGER: Duration = Duration::from_secs(3);
 
@@ -310,12 +313,17 @@ mod gui_impl {
             if let Ok(mut buf) = surf.buffer_mut() {
                 let (dw, pitch) = (size.width as usize, self.pitch as usize);
                 let row_len = self.page.w as usize;
-                for (y, row) in buf.chunks_exact_mut(dw).enumerate() {
+                for (y, rows) in buf.chunks_mut(dw * pitch).enumerate() {
                     // Between a resize and the next frame the page can be too small for the window.
-                    let from = (y / pitch).min(self.page.h as usize - 1) * row_len;
+                    let from = y.min(self.page.h as usize - 1) * row_len;
                     let source = &self.page.pixels[from..from + row_len];
-                    for (x, to) in row.iter_mut().enumerate() {
-                        *to = source[(x / pitch).min(row_len - 1)];
+                    // Stretch the row once, then copy it down.
+                    let (first, copies) = rows.split_at_mut(dw);
+                    for (x, block) in first.chunks_mut(pitch).enumerate() {
+                        block.fill(source[x.min(row_len - 1)]);
+                    }
+                    for row in copies.chunks_exact_mut(dw) {
+                        row.copy_from_slice(first);
                     }
                 }
                 let _ = buf.present();
@@ -769,7 +777,7 @@ mod gui_impl {
                 }
             }
 
-            while let Some(input) = ui.next(now + FRAME) {
+            while let Some(input) = ui.next(now + RIDE_FRAME) {
                 match input {
                     Input::Press(Btn::Finish) | Input::Key(KeyCode::KeyF) => break 'ride Ok(true),
                     Input::Press(Btn::Save) | Input::Key(KeyCode::KeyQ) | Input::Close => break 'ride Ok(false),

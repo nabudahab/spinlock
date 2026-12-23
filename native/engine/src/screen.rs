@@ -11,7 +11,7 @@ use crate::sprites::{draw_tree, TreeKind};
 use crate::terrain::{Position, Route};
 use crate::view::{heading, RoadView};
 use crate::workout::{StepView, Workout};
-use crate::world::{haze_level, Geometry, Label, Scene, World};
+use crate::world::{haze, Geometry, Label, Scene, World};
 
 pub const SKY_ZENITH: Rgb = rgb(16, 46, 118);
 pub const SKY_HORIZON: Rgb = rgb(168, 212, 238);
@@ -664,7 +664,7 @@ pub(crate) fn render_scene_with_labels(
             Sprite::Tree { side, is_oak, offset, seed } => {
                 let tx = mid + *side as f64 * (wide + offset * t * 3.0 + 2.5);
                 let kind = if *is_oak { TreeKind::Oak } else { TreeKind::Pine };
-                draw_tree(&mut pb, tx, base_y as f64, t * tree_scale, kind, *seed, haze_level(t), sun_left);
+                draw_tree(&mut pb, tx, y, t * tree_scale, kind, *seed, haze(t), sun_left);
             }
             Sprite::Post(side) => {
                 let px = round_i(mid + *side as f64 * (wide + 2.0 + t * 2.0));

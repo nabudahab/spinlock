@@ -606,12 +606,11 @@ fn spot_far(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb 
     }
 }
 
-/// The colour of row *i* from the top of a wall *n* pixels tall, at cell *v* along it.
-pub fn pixel(n: i64, i: i64, v: i64, level: i64, style: PlanStyle, dim: i64, detail: u8) -> Rgb {
+/// The colour of a wall *y* metres above the ground floor, at cell *v* along it; `first` marks its topmost row.
+#[allow(clippy::too_many_arguments)]
+pub fn pixel(y: f64, px_per_m: f64, first: bool, v: i64, level: i64, style: PlanStyle, dim: i64, detail: u8) -> Rgb {
     let (rise, cover) = roof(style);
     let tall = height(style);
-    let px_per_m = n as f64 / tall;
-    let y = ((n - i) as f64 - 0.5) / n as f64 * tall;
     let tone = if y < tall - rise {
         if detail <= 1 {
             spot_near(style, v, y, px_per_m, detail)
@@ -620,7 +619,7 @@ pub fn pixel(n: i64, i: i64, v: i64, level: i64, style: PlanStyle, dim: i64, det
         }
     } else if style.roof == HallRoof::Flat {
         let band = style.front == Front::Canopy && ((y - (tall - rise)) / rise * 6.0) as i64 == 3; // a raised band in the plaster
-        if i == 0 && n >= 6 {
+        if first && tall * px_per_m >= 5.0 {
             lighten(cover, 0.14)
         } else if style.front == Front::Canopy && detail <= 1 && imod(v, 2 * BAY) <= 2 {
             lighten(cover, 0.1) // the piers run up through the parapet
@@ -642,11 +641,6 @@ pub fn pixel(n: i64, i: i64, v: i64, level: i64, style: PlanStyle, dim: i64, det
         }
     };
     face_tone(tone, dim, level)
-}
-
-/// One column of a wall, top first.
-pub fn column(n: i64, v: i64, level: i64, style: PlanStyle, dim: i64, detail: u8) -> Vec<Option<Rgb>> {
-    (0..n).map(|i| Some(pixel(n, i, v, level, style, dim, detail))).collect()
 }
 
 /// Draw the wall's own darker-course footing below *base* down to *ground*, keeping any ground-floor

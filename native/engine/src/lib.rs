@@ -1,9 +1,8 @@
-//! Spinlock's renderer and course model in Rust: a faithful port of the Python reference
-//! (`spinlock/screen.py`, `world.py`, `sprites.py`, `scenery.py`, `terrain.py`), built for speed.
+//! Spinlock's renderer and course model in Rust.
 //!
 //! The arithmetic follows CPython's semantics wherever they differ from Rust's (`round` ties to
 //! even, floored `//` and `%`, `max`/`min` keeping the first argument, Neumaier `sum`, MT19937
-//! `random.Random`), so a frame rendered here matches the Python frame pixel for pixel.
+//! `random.Random`), so random routes and frames are the same on every machine.
 
 pub mod color;
 mod facades;
@@ -18,6 +17,7 @@ pub mod scenery;
 pub mod screen;
 pub mod sprites;
 pub mod terrain;
+mod texture;
 pub mod view;
 pub mod workout;
 pub mod world;

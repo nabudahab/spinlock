@@ -96,7 +96,13 @@ Asphalt and paving are drawn in square blocks that keep their places on the grou
 surface's own tone and some a shade darker or paler: 1.2 m for asphalt (on every course), 1.5 m for
 concrete walks and bike paths. Where a block would be narrower than a few pixels, or a row of pixels
 covers more than half a block of ride, the surface is one flat tone, so nothing flickers as the rider
-moves.
+moves. The flecks of a flower bed, of mulch or of shrubs keep their places too, and grow longer with distance so
+that none falls between two rows of pixels.
+
+Each kind of tree, and each hedge, fence, railing, field of corn and edge of a wood, is one fixed picture in
+square cells (`native/engine/src/texture.rs`). A pixel takes the average of the part of the picture it covers, at the
+picture's exact size and place, so a tree grows and slides evenly as the rider comes closer: its leaves never change
+their pattern, and its edges move by less than a pixel at a time. Far off the cells blend into calm tones.
 
 A wall's `style` is `material/roof/storeys/front/accent`; the last two may be left out. The material
 is `brick`, `limestone` or six hex digits, the roof `tile`, `slate` or `flat`, and the accent the
@@ -114,7 +120,8 @@ floor across its width (a long building on a steep slope steps at a few delibera
 Hills are drawn steeper than life, so on a steep street a building leans with the slope just enough to show no more than 1.6 m of footing; below
 the ground floor, its own wall material runs down in darker whole courses to the pavement while
 doors meet the pavement directly. Facades snap to chunky world-space cells and courses up close,
-simplify with distance to flat tones and regular windows, and shade each face by orientation so
+simplify with distance to flat tones and regular windows, take each row from its true height so that windows never
+step back and forth, and shade each face by orientation so
 corners separate cleanly. Each column of a wall is cut off where the ground at its own distance hides it,
 so the foot of a wall follows the pavement in one line. The two ends of a piece are given in order with the outside of the wall on
 the right, so the renderer can leave out the pieces that face away from the rider.

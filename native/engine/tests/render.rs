@@ -108,3 +108,26 @@ fn walls_meet_the_ground_in_one_line() {
     assert!(feet.len() > 15, "expected pavement in front of the wall");
     assert!(feet.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 4), "{feet:?}");
 }
+
+#[test]
+fn trees_hold_still_as_the_rider_comes_closer() {
+    // Through the woods at 8 m/s and 60 frames a second: few pixels change in one frame and straight back in the next,
+    // as they would if a tree's leaves were laid out afresh at each size.
+    let route = make_route(&data(), "sugar-crash", 0).unwrap();
+    let frame = |n: i64| {
+        let ride = Ride { elapsed: 0.0, ..ride(6000.0 + n as f64 * 8.0 / 60.0) };
+        render_world_landscape_with_labels(&route, &ride, None, false, 240, 75, None).0.px
+    };
+    let frames: Vec<_> = (0..30).map(frame).collect();
+    let mut blinks = 0.0;
+    for three in frames.windows(3) {
+        for ((a, b), c) in three[0].iter().zip(&three[1]).zip(&three[2]) {
+            let (before, after) = (a.1 as f64 - b.1 as f64, c.1 as f64 - b.1 as f64);
+            if before * after > 0.0 {
+                blinks += before.abs().min(after.abs());
+            }
+        }
+    }
+    let blink = blinks / (28 * 240 * 150) as f64;
+    assert!(blink < 0.4, "{blink:.2} levels of flicker a pixel");
+}

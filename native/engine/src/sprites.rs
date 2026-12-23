@@ -4,13 +4,14 @@
 //! sprite is described once in real dimensions and shrinks correctly with distance.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::rc::Rc;
 
 use crate::color::{lighten, p, rgb, shade, shade_to, tint, Rgb};
 use crate::pixels::PixelBuffer;
 use crate::pymath::{fmax, fmin, fmod_py, hash2, imod, idiv, round_i, trunc_i};
+use crate::texture::{Place, Texture};
 
 pub const CAR_TONES: [Rgb; 4] = [rgb(176, 44, 44), rgb(220, 222, 226), rgb(52, 76, 128), rgb(40, 42, 48)];
 pub const GLASS: Rgb = rgb(62, 84, 104);
@@ -202,109 +203,6 @@ impl TreeKind {
     }
 }
 
-/// A small transparent bitmap that is drawn once and pasted many times. It is stored flat (three
-/// allocations however tall the tree), so building, pasting and dropping a cache of them stays cheap.
-pub struct Stamp {
-    h: i64,
-    /// For each row, the range of its runs in `runs`.
-    rows: Vec<(u32, u32)>,
-    /// Painted runs: (start relative to the centre column, offset into `colours`, length).
-    runs: Vec<(i64, u32, u32)>,
-    colours: Vec<Rgb>,
-}
-
-/// Cells hold an index into the stamp's palette, so `tone is mid` tests compare like Python's identity.
-struct Sketch {
-    w: i64,
-    h: i64,
-    cx: i64,
-    px: Vec<Option<u8>>,
-}
-
-impl Sketch {
-    fn new(w: i64, h: i64) -> Self {
-        Sketch { w, h, cx: idiv(w, 2), px: vec![None; (w * h) as usize] }
-    }
-
-    fn dot(&mut self, x: i64, y: i64, tone: u8) {
-        if 0 <= x && x < self.w && 0 <= y && y < self.h {
-            self.px[(y * self.w + x) as usize] = Some(tone);
-        }
-    }
-
-    fn disc(&mut self, cx: f64, cy: f64, rx: f64, ry: f64, tone: u8) {
-        let (rx, ry) = (fmax(0.6, rx), fmax(0.6, ry));
-        for y in trunc_i(cy - ry).max(0)..self.h.min(trunc_i(cy + ry) + 2) {
-            let dy = (y as f64 - cy) / ry;
-            if dy * dy <= 1.0 {
-                let reach = rx * (1.0 - dy * dy).sqrt();
-                let a = round_i(cx - reach).max(0);
-                let b = self.w.min(round_i(cx + reach) + 1);
-                for x in a..b {
-                    self.px[(y * self.w + x) as usize] = Some(tone);
-                }
-            }
-        }
-    }
-
-    fn rect(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, tone: u8) {
-        let (a, b) = (x0.max(0), self.w.min(x1));
-        for y in y0.max(0)..self.h.min(y1) {
-            for x in a..b {
-                self.px[(y * self.w + x) as usize] = Some(tone);
-            }
-        }
-    }
-
-    fn seal(self, palette: &[Rgb]) -> Stamp {
-        let mut stamp = Stamp { h: self.h, rows: Vec::with_capacity(self.h as usize), runs: Vec::new(), colours: Vec::new() };
-        for y in 0..self.h {
-            let row = &self.px[(y * self.w) as usize..((y + 1) * self.w) as usize];
-            let first = stamp.runs.len() as u32;
-            let mut x = 0usize;
-            while x < row.len() {
-                if row[x].is_none() {
-                    x += 1;
-                    continue;
-                }
-                let (start, offset) = (x, stamp.colours.len() as u32);
-                while x < row.len() {
-                    match row[x] {
-                        Some(t) => stamp.colours.push(palette[t as usize]),
-                        None => break,
-                    }
-                    x += 1;
-                }
-                stamp.runs.push((start as i64 - self.cx, offset, (x - start) as u32));
-            }
-            stamp.rows.push((first, stamp.runs.len() as u32));
-        }
-        stamp
-    }
-}
-
-impl Stamp {
-    /// Paste with the bottom row on *base* and the centre column on *x*.
-    pub fn paste(&self, pb: &mut PixelBuffer, x: i64, base: i64) {
-        let top = base - self.h + 1;
-        let width = pb.w;
-        for i in (-top).max(0)..self.h.min(pb.clip_bottom - top) {
-            let y = top + i;
-            let (r0, r1) = self.rows[i as usize];
-            for &(start, offset, len) in &self.runs[r0 as usize..r1 as usize] {
-                let a = x + start;
-                let b = a + len as i64;
-                if b > 0 && a < width {
-                    let (lo, hi) = (a.max(0), width.min(b));
-                    let row = pb.idx(0, y);
-                    let from = offset as usize + (lo - a) as usize;
-                    pb.px[row + lo as usize..row + hi as usize].copy_from_slice(&self.colours[from..from + (hi - lo) as usize]);
-                }
-            }
-        }
-    }
-}
-
 const DEEP_T: u8 = 0;
 const DARK_T: u8 = 1;
 const MID_DARK_T: u8 = 2;
@@ -330,215 +228,105 @@ fn leaf_cell_tone(base: u8, gx: i64, gy: i64, variant: i64) -> u8 {
     }
 }
 
-fn tree_stamp(kind: TreeKind, variant: i64, h: i64, level: i64, sun_left: bool) -> Stamp {
-    let lit_side: i64 = if sun_left { -1 } else { 1 };
-    let leaves = if kind == TreeKind::Pine { NEEDLES } else { LEAVES[imod(variant, 3) as usize] };
-    let (mut deep, mut dark, mut mid_dark, mut mid, lit) = (
-        tint(shade(leaves[0], 0.30), level),
-        tint(leaves[0], level),
-        tint(shade_to(leaves[0], 0.5, leaves[1]), level),
-        tint(leaves[1], level),
-        tint(leaves[2], level),
-    );
+/// Cells of a tree's picture to one leaf block, so that a trunk can be narrower than a block.
+const FINE: i64 = 2;
+
+/// A tree of leaf blocks, standing on the bottom edge of the picture with its trunk in the middle.
+fn tree_picture(kind: TreeKind, variant: i64, sun_left: bool) -> Texture {
+    let lit_side = if sun_left { -1.0 } else { 1.0 };
+    let leaves = if kind == TreeKind::Pine { NEEDLES } else { LEAVES[variant as usize] };
+    let (mut deep, mut dark, mut mid_dark, mut mid, lit) =
+        (shade(leaves[0], 0.30), leaves[0], shade_to(leaves[0], 0.5, leaves[1]), leaves[1], leaves[2]);
     if kind == TreeKind::Bush {
         deep = dark;
         dark = mid_dark;
         mid_dark = mid;
-        mid = tint(shade_to(leaves[1], 0.5, leaves[2]), level);
+        mid = shade_to(leaves[1], 0.5, leaves[2]);
     }
-    let palette = [
-        deep,
-        dark,
-        mid_dark,
-        mid,
-        lit,
-        tint(BARK, level),
-        tint(BARK_SHADE, level),
-        tint(shade(BARK_SHADE, 0.25), level),
-    ];
-    // Far off, a crown keeps its blocky outline in larger, plain cells; its leaves show once a cell is two pixels.
-    let leafy = h as f64 / kind.cells_high() >= 2.0;
-    let cell_px = fmax(2.0, h as f64 / kind.cells_high());
-    if kind == TreeKind::Pine {
-        let half = fmax(1.0, h as f64 * 0.21);
-        let mut s = Sketch::new(trunc_i(half * 2.0) + 5, h);
-        let trunk = trunc_i(h as f64 * 0.10).max(1);
-        let thick = trunc_i(h as f64 * 0.04).max(1);
-        for y in h - trunk..h {
-            for dx in 0..thick {
-                let tone = if thick > 1 && (dx == 0) == sun_left { BARK_T } else { BARK_SHADE_T };
-                s.dot(s.cx - idiv(thick, 2) + dx, y, tone);
-            }
-        }
-        let crown = h - trunk;
-        let tiers: f64 = if h < 10 { 3.0 } else { 4.0 };
-        if h >= LEAFY {
-            let max_gy = ((crown as f64) / cell_px).ceil() as i64;
-            let max_gx = ((half + cell_px) / cell_px).ceil() as i64;
-            for gy in 0..max_gy {
-                let y0 = round_i(gy as f64 * cell_px);
-                let y1 = round_i((gy + 1) as f64 * cell_px).min(crown);
-                if y1 <= y0 {
-                    continue;
-                }
-                let dy = (gy as f64 + 0.5) * cell_px;
-                let f = (dy / crown as f64).clamp(0.0, 1.0);
-                let saw = fmod_py(f * tiers, 1.0);
-                let step = (saw * 3.0).floor() / 2.0;
-                let reach = half * (0.24 + 0.76 * f) * (0.52 + 0.48 * step);
-                for gx in -max_gx..max_gx {
-                    let dx_f = (gx as f64 + 0.5) * cell_px;
-                    if dx_f.abs() > reach + 0.2 * cell_px {
-                        continue;
-                    }
-                    let sunny = dx_f * lit_side as f64 > 0.0;
-                    let base = if saw < 0.20 && dy > cell_px {
-                        if !sunny { DEEP_T } else { DARK_T }
-                    } else if sunny && dx_f.abs() >= reach * 0.52 {
-                        LIT_T
-                    } else if sunny || dx_f.abs() < cell_px * 0.6 {
-                        MID_T
-                    } else {
-                        DARK_T
-                    };
-                    let x0 = s.cx + round_i(gx as f64 * cell_px);
-                    let x1 = s.cx + round_i((gx + 1) as f64 * cell_px);
-                    s.rect(x0, y0, x1, y1, if leafy { leaf_cell_tone(base, gx, gy, variant) } else { base });
-                }
-            }
-            return s.seal(&palette);
-        }
-        for dy in 0..crown {
-            let f = (dy + 1) as f64 / crown as f64;
-            let saw = fmod_py(f * tiers, 1.0);
-            let step = (saw * 3.0).floor() / 2.0;
-            let reach = trunc_i(half * (0.24 + 0.76 * f) * (0.52 + 0.48 * step) + 0.5);
-            for dx in -reach..=reach {
-                let sunny = dx * lit_side > 0;
-                let tone = if saw < 0.18 && reach > 1 && dy > 2 {
-                    if !sunny { DEEP_T } else { DARK_T }
-                } else if sunny && dx.abs() as f64 >= reach as f64 * 0.55 {
-                    LIT_T
-                } else if sunny || dx == 0 {
-                    MID_T
-                } else {
-                    DARK_T
-                };
-                s.dot(s.cx + dx, dy, tone);
-            }
-        }
-        return s.seal(&palette);
-    }
+    let palette = [deep, dark, mid_dark, mid, lit, BARK, BARK_SHADE, shade(BARK_SHADE, 0.25)];
+    // Everything below is in leaf blocks, from the top of the tree down and from its middle to the right.
+    let tall = kind.cells_high();
     let (aspect, stem) = kind.shape();
-    let trunk = if stem != 0.0 { trunc_i(h as f64 * stem + 0.5) } else { 0 };
-    let crown = h as f64 - trunk as f64 * 0.72;
-    let ry = crown / 2.0;
-    let rx = ry * aspect;
-    let mut s = Sketch::new(trunc_i(rx * 2.2) + 6, h);
-    let (cx, cy) = (s.cx, ry - 0.5);
-    let thick = trunc_i(h as f64 * 0.06).max(1);
-    for y in h - trunk..h {
-        for dx in 0..thick {
-            let tone = if thick <= 2 {
-                if thick > 1 && (dx == 0) == sun_left { BARK_T } else { BARK_SHADE_T }
-            } else {
-                let band = idiv(thick, 3).max(1);
-                let lit_edge = if sun_left { dx < band } else { dx >= thick - band };
-                let far_edge = if sun_left { dx == thick - 1 } else { dx == 0 };
-                if lit_edge {
-                    BARK_T
-                } else if far_edge {
-                    BARK_DEEP_T
-                } else {
-                    BARK_SHADE_T
-                }
-            };
-            s.dot(cx - idiv(thick, 2) + dx, y, tone);
+    let pine = kind == TreeKind::Pine;
+    let trunk = if pine { tall * 0.10 } else { tall * stem };
+    let crown = if pine { tall - trunk } else { tall - trunk * 0.72 };
+    let half = if pine { tall * 0.21 } else { crown / 2.0 * aspect };
+    let reach = (half * 1.15).ceil() as i64 + 1;
+    let (w, h) = (2 * reach * FINE, round_i(tall * FINE as f64));
+    let mut columns = vec![vec![None; h as usize]; w as usize];
+
+    let thick = round_i(tall * if pine { 0.04 } else { 0.06 } * FINE as f64).max(2);
+    let left = idiv(w - thick, 2);
+    for n in 0..thick {
+        let from_sun = if sun_left { n } else { thick - 1 - n };
+        let tone = if from_sun == 0 { BARK_T } else if from_sun == thick - 1 && thick > 2 { BARK_DEEP_T } else { BARK_SHADE_T };
+        for y in h - round_i(trunk * FINE as f64)..h {
+            columns[(left + n) as usize][y as usize] = Some(palette[tone as usize]);
         }
     }
-    let cxf = cx as f64;
-    let lsf = lit_side as f64;
-    if h < 7 {
-        s.disc(cxf, cy, rx, ry, DARK_T);
-        s.disc(cxf + lsf * rx * 0.2, cy - ry * 0.2, rx * 0.62, ry * 0.6, MID_T);
-        if h >= 4 {
-            s.dot(trunc_i(cxf + lsf * rx * 0.4), trunc_i(cy - ry * 0.5), LIT_T);
-        }
-        return s.seal(&palette);
-    }
-    let mut blobs = [(0.0f64, 0.0f64, 0.0f64, 0u8); 15];
-    for (n, &(dx0, dy0, r0, tone)) in BLOBS.iter().enumerate() {
+
+    let mut blobs = BLOBS;
+    for (n, blob) in blobs.iter_mut().enumerate() {
         let jitter = hash2(variant * 31 + n as i64, 5);
-        let mut dx = dx0 + (imod(jitter, 7) - 3) as f64 * 0.03;
-        let dy = dy0 + (imod(jitter >> 3, 7) - 3) as f64 * 0.03;
-        let r = r0 * (0.92 + imod(jitter >> 6, 5) as f64 * 0.04);
-        if tone == MID_T || tone == LIT_T {
-            dx *= lsf;
+        blob.0 += (imod(jitter, 7) - 3) as f64 * 0.03;
+        blob.1 += (imod(jitter >> 3, 7) - 3) as f64 * 0.03;
+        blob.2 *= 0.92 + imod(jitter >> 6, 5) as f64 * 0.04;
+        if blob.3 == MID_T || blob.3 == LIT_T {
+            blob.0 *= lit_side;
         }
-        blobs[n] = (dx, dy, r, tone);
     }
-    if h >= LEAFY {
-        let max_gy = ((crown + cell_px) / cell_px).ceil() as i64;
-        let max_gx = ((rx * 1.15 + cell_px) / cell_px).ceil() as i64;
-        for gy in 0..max_gy {
-            let y0 = round_i(gy as f64 * cell_px);
-            let y1 = round_i((gy + 1) as f64 * cell_px).min(h);
-            if y1 <= y0 {
-                continue;
-            }
-            let ny = ((gy as f64 + 0.5) * cell_px - cy) / ry;
-            for gx in -max_gx..max_gx {
-                let nx = ((gx as f64 + 0.5) * cell_px) / rx;
-                let mut hit: Option<u8> = None;
-                let mut best_d2 = f64::INFINITY;
-                for &(bx, by, br, tone) in &blobs {
-                    let (ddx, ddy) = ((nx - bx) / br, (ny - by) / br);
-                    let d2 = ddx * ddx + ddy * ddy;
-                    if d2 <= 1.0 {
-                        hit = Some(tone);
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                        }
-                    }
-                }
-                let Some(base) = hit else { continue };
-                if best_d2 > 0.86 && imod(hash2(gx * 13 + variant * 7, gy * 17 + variant), 4) == 0 {
-                    continue;
-                }
-                let x0 = cx + round_i(gx as f64 * cell_px);
-                let x1 = cx + round_i((gx + 1) as f64 * cell_px);
-                s.rect(x0, y0, x1, y1, if leafy { leaf_cell_tone(base, gx, gy, variant) } else { base });
+    let leaf = |gx: i64, gy: i64| -> Option<u8> {
+        let (dx, dy) = (gx as f64 + 0.5, gy as f64 + 0.5);
+        if pine {
+            let f = dy / crown;
+            let saw = fmod_py(f * 4.0, 1.0);
+            let step = (saw * 3.0).floor() / 2.0;
+            let wide = half * (0.24 + 0.76 * f) * (0.52 + 0.48 * step);
+            let sunny = dx * lit_side > 0.0;
+            return if f > 1.0 || dx.abs() > wide + 0.2 {
+                None
+            } else if saw < 0.20 && dy > 1.0 {
+                Some(if sunny { DARK_T } else { DEEP_T })
+            } else if sunny && dx.abs() >= wide * 0.52 {
+                Some(LIT_T)
+            } else if sunny || dx.abs() < 0.6 {
+                Some(MID_T)
+            } else {
+                Some(DARK_T)
+            };
+        }
+        let (nx, ny) = (dx / half, dy / (crown / 2.0) - 1.0);
+        let (mut hit, mut nearest) = (None, f64::INFINITY);
+        for &(bx, by, br, tone) in &blobs {
+            let (ddx, ddy) = ((nx - bx) / br, (ny - by) / br);
+            let d2 = ddx * ddx + ddy * ddy;
+            if d2 <= 1.0 {
+                hit = Some(tone);
+                nearest = fmin(nearest, d2);
             }
         }
-        return s.seal(&palette);
+        // A few blocks are missing round the rim.
+        hit.filter(|_| nearest <= 0.86 || imod(hash2(gx * 13 + variant * 7, gy * 17 + variant), 4) != 0)
+    };
+    for (x, column) in columns.iter_mut().enumerate() {
+        let gx = idiv(x as i64, FINE) - reach;
+        for (y, cell) in column.iter_mut().enumerate() {
+            let gy = idiv(y as i64, FINE);
+            if let Some(base) = leaf(gx, gy) {
+                *cell = Some(palette[leaf_cell_tone(base, gx, gy, variant) as usize]);
+            }
+        }
     }
-    for &(dx, dy, r, tone) in &blobs {
-        s.disc(cxf + dx * rx, cy + dy * ry, r * rx, r * ry, tone);
-    }
-    s.seal(&palette)
-}
-
-type TreeKey = (TreeKind, i64, i64, i64, bool);
-
-/// Rows of page pixels from which a tree is built of square cells.
-const LEAFY: i64 = 12;
-
-/// Most tree stamps kept at once. Python keeps 128; the stamps are deterministic, so a larger
-/// cache changes only the speed, and first-in-first-out eviction avoids a rebuild spike.
-const MAX_TREES: usize = 512;
-
-#[derive(Default)]
-struct Trees {
-    stamps: HashMap<TreeKey, Rc<Stamp>>,
-    order: VecDeque<TreeKey>,
+    Texture::new(&columns)
 }
 
 thread_local! {
-    static TREES: RefCell<Trees> = RefCell::new(Trees::default());
+    static TREES: RefCell<HashMap<(TreeKind, i64, bool), Rc<Texture>>> = RefCell::new(HashMap::new());
 }
 
+/// A tree standing at (*x*, *base*), at *m* pixels to the metre. It takes any size and place, between pixels too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind, seed: i64, level: i64, sun_left: bool) {
+pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind, seed: i64, haze: f64, sun_left: bool) {
     let tall = match kind {
         TreeKind::Oak => 10.5 + imod(seed, 5) as f64,
         TreeKind::Maple => 7.5 + imod(seed, 4) as f64,
@@ -546,50 +334,18 @@ pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind
         TreeKind::Bush => 1.8 + imod(seed, 3) as f64 * 0.5,
         TreeKind::Street => 6.0,
     };
-    let h = trunc_i(tall * m + 0.5).min(240);
-    let (cx, base) = (round_i(x), round_i(base));
-    if h < 2 {
-        pb.set_px(cx, base, tint(LEAVES[imod(seed, 3) as usize][0], level));
-        return;
+    let h = tall * m;
+    let key = (kind, imod(seed, 3), sun_left);
+    let picture = TREES.with(|cache| cache.borrow_mut().entry(key).or_insert_with(|| Rc::new(tree_picture(key.0, key.1, key.2))).clone());
+    if kind != TreeKind::Bush {
+        // The shadow fades in as the tree comes near.
+        let dark = 0.38 * ((h - 8.0) / 6.0).clamp(0.0, 1.0);
+        let away = if sun_left { h * 0.14 } else { -h * 0.14 };
+        pb.fill_ellipse(x + away, base + 0.6, h * 0.30, fmax(1.0, h * 0.045), tint(rgb(26, 58, 34), round_i(haze)), dark);
     }
-    // Tall stamps are quantised, as in Python, to keep fewer of them.
-    let qh = if h <= 24 {
-        h
-    } else if h <= 64 {
-        (h + 1) & !1
-    } else if h <= 140 {
-        (h + 2) & !3
-    } else {
-        (h + 4) & !7
-    };
-    let key = (kind, imod(seed, 3), qh, level, sun_left);
-    let stamp = TREES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(s) = cache.stamps.get(&key) {
-            return s.clone();
-        }
-        if cache.stamps.len() >= MAX_TREES {
-            if let Some(old) = cache.order.pop_front() {
-                cache.stamps.remove(&old);
-            }
-        }
-        let s = Rc::new(tree_stamp(kind, key.1, qh, level, sun_left));
-        cache.stamps.insert(key, s.clone());
-        cache.order.push_back(key);
-        s
-    });
-    if h >= 10 && kind != TreeKind::Bush {
-        let hf = h as f64;
-        pb.fill_ellipse(
-            cx as f64 + if sun_left { hf * 0.14 } else { -hf * 0.14 },
-            base as f64 + 0.6,
-            hf * 0.30,
-            fmax(1.0, hf * 0.045),
-            tint(rgb(26, 58, 34), level),
-            0.38,
-        );
-    }
-    stamp.paste(pb, cx, base);
+    let cell = h / picture.h as f64;
+    let place = Place { top: base + 1.0 - h, bottom: base + 1.0, haze, cover: 1.0 };
+    picture.draw(pb, x + 0.5 - picture.w as f64 / 2.0 * cell, cell, place);
 }
 
 // --- painters -------------------------------------------------------------------------------
@@ -711,10 +467,10 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
     use Painter::*;
     let sd = side as f64;
     match painter {
-        LoneTree => draw_tree(b.pb, b.x, b.base, b.m, TreeKind::Oak, seed, b.level, b.sun_left),
+        LoneTree => draw_tree(b.pb, b.x, b.base, b.m, TreeKind::Oak, seed, b.level as f64, b.sun_left),
         Orchard => {
             for n in 0..4 {
-                draw_tree(b.pb, b.x + (n as f64 - 1.5) * 5.0 * b.m, b.base, b.m * 0.55, TreeKind::Maple, seed + n, b.level, b.sun_left);
+                draw_tree(b.pb, b.x + (n as f64 - 1.5) * 5.0 * b.m, b.base, b.m * 0.55, TreeKind::Maple, seed + n, b.level as f64, b.sun_left);
             }
         }
         House => {
@@ -1414,7 +1170,7 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
                 let back = imod(n * 13 + seed, 5) as f64 * 0.25;
                 b.r#box(x, back, x + 0.7, back + 1.0 + (n % 3) as f64 * 0.2, if n % 3 != 0 { rgb(206, 204, 196) } else { rgb(150, 150, 148) });
             }
-            draw_tree(b.pb, b.x + 7.0 * b.m, b.base, b.m, TreeKind::Pine, seed, b.level, b.sun_left);
+            draw_tree(b.pb, b.x + 7.0 * b.m, b.base, b.m, TreeKind::Pine, seed, b.level as f64, b.sun_left);
         }
         Stone => {
             b.r#box(-0.35, 0.0, 0.35, 0.9 + imod(seed, 3) as f64 * 0.25, if imod(seed, 3) != 0 { rgb(208, 206, 198) } else { rgb(152, 152, 150) });
@@ -1756,10 +1512,4 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
         }
         Bridge | Pool | Fence | Other | Pond => {}
     }
-}
-
-/// How many tree stamps are cached on this thread (for profiling).
-#[doc(hidden)]
-pub fn cached_trees() -> usize {
-    TREES.with(|cache| cache.borrow().stamps.len())
 }

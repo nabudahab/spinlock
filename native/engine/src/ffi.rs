@@ -449,7 +449,7 @@ pub unsafe extern "C" fn sl_tree(
             other => return Err(format!("no tree kind {other}")),
         };
         let mut pb = crate::pixels::PixelBuffer::new(width, rows);
-        crate::sprites::draw_tree(&mut pb, x, base, m, kind, seed, level, sun_left != 0);
+        crate::sprites::draw_tree(&mut pb, x, base, m, kind, seed, level as f64, sun_left != 0);
         copy_out(&pb, out, cap)
     })
 }

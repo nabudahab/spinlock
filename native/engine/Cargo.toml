@@ -2,7 +2,7 @@
 name = "spinlock-engine"
 version = "0.1.0"
 edition = "2021"
-description = "Native renderer for Spinlock: the half-block 3D world, HUD and charts, bit-for-bit with the Python edition"
+description = "Native renderer for Spinlock: the pixel-art 3D world, HUD and charts"
 license = "MIT"
 
 [lib]

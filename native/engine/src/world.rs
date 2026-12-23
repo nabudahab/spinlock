@@ -8,17 +8,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
-use std::sync::OnceLock;
+use std::rc::Rc;
 
 use crate::color::{colour, lighten, p, rgb, shade, shade_to, tint, Rgb};
 use crate::facades;
 use crate::pixels::PixelBuffer;
 use crate::pymath::*;
 use crate::scenery::{
-    Beyond, Canopy, Cover, Landmark, Low, Paint, Plan, PlanKind, PlanName, PlanStyle, PlanThing, Poles, Road, Scenery, Section, Side,
+    Beyond, Canopy, Cover, Landmark, Low, Paint, Plan, PlanKind, PlanName, PlanThing, Poles, Road, Scenery, Section, Side,
 };
 use crate::sprites::{draw_tree, paint, Brush, Painter, TreeKind, CAR_TONES};
 use crate::terrain::Route;
+use crate::texture::{Place, Texture};
 use crate::view::{RoadView, NEAR};
 
 pub const SLABS: [f64; 28] = [
@@ -278,8 +279,13 @@ fn classic(v: Rgb) -> bool {
     ["cream", "limestone", "stone", "white", "beige", "tan", "concrete"].iter().any(|n| p(n) == v)
 }
 
+/// How far something at depth *t* has faded into the haze, from 0 (near) to 8.
+pub fn haze(t: f64) -> f64 {
+    pw(fmax(0.0, 1.0 - t * 2.2), 1.6) * 8.0
+}
+
 pub fn haze_level(t: f64) -> i64 {
-    trunc_i(pw(fmax(0.0, 1.0 - t * 2.2), 1.6) * 8.0 + 0.5)
+    trunc_i(haze(t) + 0.5)
 }
 
 /// Pull distant buildings towards the road so a farm 100 m back still reads on screen.
@@ -339,18 +345,18 @@ impl Wall {
         }
     }
 
-    fn column(self, n: i64, v: i64, level: i64, dim: i64) -> Vec<Option<Rgb>> {
-        match self {
-            Wall::Woods => woods_column(n, v, level),
-            Wall::Corn => corn_column(n, v, level),
-            Wall::Facade => facade_column(n, v, level, false, None, 0, dim),
-            Wall::Shopfront => facade_column(n, v, level, true, None, 0, dim),
-            Wall::Fence => fence_column(n, v, level),
-            Wall::Parapet => parapet_column(n, v, level),
-            Wall::Guardrail => rail_column(n, v, level),
-            Wall::Truss => truss_column(n, v, level, rgb(40, 42, 48)),
-            Wall::Girder => girder_column(n, v, level),
-        }
+    /// The wall's repeating picture, with a column to each cell along it.
+    fn picture(self) -> Texture {
+        let column = |v| match self {
+            Wall::Corn => corn_column(v),
+            Wall::Fence => fence_column(v),
+            Wall::Parapet => parapet_column(v),
+            Wall::Guardrail => rail_column(v),
+            Wall::Truss => truss_column(v, rgb(40, 42, 48)),
+            Wall::Girder => girder_column(v),
+            Wall::Woods | Wall::Facade | Wall::Shopfront => unreachable!("drawn whole, or building by building"),
+        };
+        Texture::new(&if self == Wall::Woods { forest() } else { (0..self.grain().1).map(column).collect::<Vec<_>>() })
     }
 
     fn is_front(self) -> bool {
@@ -371,118 +377,95 @@ fn crowns(seed: i64, repeat: f64) -> Vec<(f64, f64, f64)> {
     out
 }
 
-/// A forest edge painted once in 0.40 m square leaf cells; cells index WOODS_TONES.
-fn forest() -> &'static Vec<Vec<u8>> {
-    static FOREST: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-    FOREST.get_or_init(|| {
-        let (deep, dark, mid_dark, mid, lit, trunk) = (0u8, 1u8, 2u8, 3u8, 4u8, 5u8);
-        let cell = 0.40;
-        let crowns = crowns(11, WOODS_SPAN);
-        let mut forest = Vec::new();
-        for v in 0..WOODS_REPEAT {
-            let at = (v as f64 + 0.5) * WOODS_GRAIN;
-            let gx = trunc_i(at / cell);
-            let at_cell = (gx as f64 + 0.5) * cell;
-            let (mut top, mut off, mut stem) = (5.0f64, 1.0f64, false);
-            for &(centre, r, height) in &crowns {
-                let gap = (at_cell - centre).abs();
-                let gap = fmin(gap, WOODS_SPAN - gap);
-                if gap < r {
-                    let y = height - r + (r * r - gap * gap).sqrt();
-                    if y > top {
-                        top = y;
-                        off = gap / r;
-                    }
-                    stem = stem || (at - centre).abs() < 0.35;
+/// A forest edge in 0.40 m square leaf cells.
+fn forest() -> Vec<Vec<Option<Rgb>>> {
+    let (deep, dark, mid_dark, mid, lit, trunk) = (0u8, 1u8, 2u8, 3u8, 4u8, 5u8);
+    let cell = 0.40;
+    let crowns = crowns(11, WOODS_SPAN);
+    let mut forest = Vec::new();
+    for v in 0..WOODS_REPEAT {
+        let at = (v as f64 + 0.5) * WOODS_GRAIN;
+        let gx = trunc_i(at / cell);
+        let at_cell = (gx as f64 + 0.5) * cell;
+        let (mut top, mut off, mut stem) = (5.0f64, 1.0f64, false);
+        for &(centre, r, height) in &crowns {
+            let gap = (at_cell - centre).abs();
+            let gap = fmin(gap, WOODS_SPAN - gap);
+            if gap < r {
+                let y = height - r + (r * r - gap * gap).sqrt();
+                if y > top {
+                    top = y;
+                    off = gap / r;
                 }
+                stem = stem || (at - centre).abs() < 0.35;
             }
-            top = (top / cell).round() * cell;
-            let mut column = Vec::new();
-            for i in 0..trunc_i(top / WOODS_GRAIN) {
-                let below = (i as f64 + 0.5) * WOODS_GRAIN;
-                let y = top - below;
-                if y < 2.2 {
-                    column.push(if stem && y < 2.0 { trunk } else { deep });
-                    continue;
-                }
-                let gy = trunc_i(y / cell);
-                let mut base = if below < 1.0 {
-                    if off < 0.65 { lit } else { mid }
-                } else if below < 3.0 + 1.4 * (1.0 - off) {
-                    mid
-                } else if below < 5.6 {
-                    dark
-                } else {
-                    deep
-                };
-                if off > 0.82 {
-                    base = base.saturating_sub(1);
-                }
-                let k = imod(hash2(gx * 7, gy * 11), 16);
-                let tone = if k < 4 {
-                    base.saturating_sub(1)
-                } else if k >= 12 {
-                    (base + 1).min(lit)
-                } else if base == mid && k < 6 {
-                    mid_dark
-                } else if base == dark && k >= 10 {
-                    mid_dark
-                } else {
-                    base
-                };
-                column.push(tone);
-            }
-            forest.push(column);
         }
-        forest
-    })
-}
-
-fn woods_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let column = &forest()[v as usize];
-    let solid = column.len() as i64;
-    let rows = 1i64.max(n.min(round_i((n * solid) as f64 / WOODS_ROWS as f64)));
-    let mut out = vec![None; (n - rows) as usize];
-    for i in 0..rows {
-        out.push(Some(tint(WOODS_TONES[column[idiv(i * solid, rows) as usize] as usize], level)));
+        top = (top / cell).round() * cell;
+        let rows = trunc_i(top / WOODS_GRAIN);
+        let mut column = vec![None; (WOODS_ROWS - rows) as usize];
+        for i in 0..rows {
+            let below = (i as f64 + 0.5) * WOODS_GRAIN;
+            let y = top - below;
+            if y < 2.2 {
+                column.push(Some(WOODS_TONES[if stem && y < 2.0 { trunk } else { deep } as usize]));
+                continue;
+            }
+            let gy = trunc_i(y / cell);
+            let mut base = if below < 1.0 {
+                if off < 0.65 { lit } else { mid }
+            } else if below < 3.0 + 1.4 * (1.0 - off) {
+                mid
+            } else if below < 5.6 {
+                dark
+            } else {
+                deep
+            };
+            if off > 0.82 {
+                base = base.saturating_sub(1);
+            }
+            let k = imod(hash2(gx * 7, gy * 11), 16);
+            let tone = if k < 4 {
+                base.saturating_sub(1)
+            } else if k >= 12 {
+                (base + 1).min(lit)
+            } else if base == mid && k < 6 {
+                mid_dark
+            } else if base == dark && k >= 10 {
+                mid_dark
+            } else {
+                base
+            };
+            column.push(Some(WOODS_TONES[tone as usize]));
+        }
+        forest.push(column);
     }
-    out
+    forest
 }
 
 /// Standing corn: separate stalks with staggered golden tassels and chunky leaf blades.
-fn corn_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
+fn corn_column(v: i64) -> Vec<Option<Rgb>> {
+    const ROWS: i64 = 24;
     let k = hash2(v, 19);
     let stalk = imod(v, 2) == 0;
-    let gap = if n >= 6 {
-        if stalk { imod(k, 3) } else { 1 + imod(k, 3) }
-    } else if n >= 3 && !stalk {
-        1
-    } else {
-        0
-    };
-    let top = gap.min(n - 1);
+    let top = if stalk { imod(k, 3) } else { 1 + imod(k, 3) };
     let tassel = rgb(206, 186, 102);
     let tassel_dk = rgb(176, 156, 82);
     let leaf_hi = rgb(98, 144, 54);
     let leaf_mid = if stalk { rgb(58, 114, 42) } else { rgb(44, 90, 34) };
     let leaf_dk = rgb(32, 68, 28);
-    let tassel_rows = 1i64.max(idiv(n, 7));
-    if n < 4 {
-        return vec![Some(tint(rgb(62, 114, 44), level)); n as usize]; // too far off to tell stalk from tassel
-    }
-    let mut column = vec![None; n as usize];
-    for i in top..n {
+    let mut column = vec![None; top as usize];
+    for i in top..ROWS {
         let down = i - top;
-        let tone = if stalk && down < tassel_rows {
+        let tone = if stalk && down < 3 {
             if down == 0 && imod(k >> 2, 2) == 0 { tassel } else { tassel_dk }
-        } else if !stalk && down == 0 && n >= 8 && imod(k >> 3, 3) == 0 {
+        } else if !stalk && down == 0 && imod(k >> 3, 3) == 0 {
             tassel_dk
-        } else if down < tassel_rows + 1 {
+        } else if down < 4 {
             if stalk { leaf_hi } else { leaf_mid }
-        } else if i >= n - 1i64.max(idiv(n, 6)) {
+        } else if i >= ROWS - 4 {
             leaf_dk
         } else {
-            let clump = hash2(v * 5 + 3, idiv(down * 6, n.max(1)));
+            let clump = hash2(v * 5 + 3, idiv(down, 4));
             if imod(clump, 5) == 0 {
                 leaf_hi
             } else if !stalk && imod(clump, 3) == 0 {
@@ -491,7 +474,7 @@ fn corn_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
                 leaf_mid
             }
         };
-        column[i as usize] = Some(tint(tone, level));
+        column.push(Some(tone));
     }
     column
 }
@@ -561,8 +544,10 @@ fn storefront_footing(wall: Rgb, v: i64, y_below: f64, px_per_m: f64, dim: i64, 
 }
 
 /// Row of historic storefronts, 24 columns per 7.5 m building: cornice, chunky block-snapped
-/// windows, signage, awning and shopfront, shaded by face orientation *dim*.
-fn facade_column(n: i64, v: i64, level: i64, low: bool, paint: Option<Rgb>, floors: i64, dim: i64) -> Vec<Option<Rgb>> {
+/// windows, signage, awning and shopfront, shaded by face orientation *dim*. These are
+/// `rows` rows of a storefront *n* pixels tall, the first of them *lead* pixels below its top.
+#[allow(clippy::too_many_arguments)]
+fn facade_column(rows: i64, n: f64, lead: f64, v: i64, level: i64, low: bool, paint: Option<Rgb>, floors: i64, dim: i64) -> Vec<Rgb> {
     let (building, slot) = (idiv(v, FACADE_CELLS), imod(v, FACADE_CELLS));
     let b8 = imod(building, 8) as usize;
     let wall = paint.unwrap_or(FACADES[b8]);
@@ -590,10 +575,10 @@ fn facade_column(n: i64, v: i64, level: i64, low: bool, paint: Option<Rgb>, floo
     } else {
         FACADE_HEIGHTS[b8]
     };
-    let px_per_m = n as f64 / tall;
-    let per = n as f64 / storeys as f64;
+    let px_per_m = n / tall;
+    let per = n / storeys as f64;
     let show_trim = per / 8.0 >= 1.25;
-    let cornice = 1i64.max(round_i(per * 0.14));
+    let cornice = fmax(1.0, per * 0.14);
     let (bay, bay_off) = if (3..=6).contains(&slot) {
         (0, slot - 3)
     } else if (10..=13).contains(&slot) {
@@ -604,11 +589,12 @@ fn facade_column(n: i64, v: i64, level: i64, low: bool, paint: Option<Rgb>, floo
         (-1, -1)
     };
     let face_shade = 0.16 * dim as f64;
-    let mut column = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let y_m = ((n - i) as f64 - 0.5) / n as f64 * tall;
-        let storey = (storeys - 1).min(trunc_i(i as f64 / per));
-        let part = i as f64 / per - storey as f64;
+    let mut column = Vec::with_capacity(rows as usize);
+    for i in 0..rows {
+        let i = i as f64 + lead;
+        let y_m = (n - i - 0.5) / n * tall;
+        let storey = (storeys - 1).min(trunc_i(i / per));
+        let part = i / per - storey as f64;
         // 8 chunky rows per storey, 0 at top -> 7 at bottom.
         let ry = ((part * 8.0).floor() as i64).clamp(0, 7);
         let brick_tone = storefront_block(wall, v, y_m, px_per_m);
@@ -618,9 +604,9 @@ fn facade_column(n: i64, v: i64, level: i64, low: bool, paint: Option<Rgb>, floo
             if i < cornice { trim } else { shade(wall, 0.14) }
         } else if i < cornice {
             trim
-        } else if i < cornice * 2 && show_trim {
+        } else if i < cornice * 2.0 && show_trim {
             dim_edge
-        } else if n < 14 {
+        } else if n < 14.0 {
             // Far away: clean flat wall with simple regular windows and awning band.
             if storey == storeys - 1 {
                 if ry == 2 || ry == 3 { awning } else if ry >= 4 && (2..=21).contains(&slot) { glass } else { wall }
@@ -693,209 +679,120 @@ fn facade_column(n: i64, v: i64, level: i64, low: bool, paint: Option<Rgb>, floo
         } else {
             brick_tone
         };
-        column.push(Some(tint(shade(tone, face_shade), level)));
+        column.push(tint(shade(tone, face_shade), level));
     }
     column
 }
 
 /// A white split-rail fence: slender posts every 3 m with two open rails between them.
-fn fence_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let board = tint(rgb(234, 230, 216), level);
-    let shade_board = tint(rgb(206, 202, 188), level);
+fn fence_column(v: i64) -> Vec<Option<Rgb>> {
+    let board = Some(rgb(234, 230, 216));
+    let shade_board = Some(rgb(206, 202, 188));
+    let mut column = vec![if imod(v, 12) == 0 { board } else { None }; 13];
     if imod(v, 12) == 0 {
-        let mut column = vec![Some(board); n as usize];
-        if n >= 4 {
-            column[(n - 1) as usize] = Some(shade_board);
-        }
-        return column;
-    }
-    let mut column = vec![None; n as usize];
-    // Rails thick enough that the steps of a slanted one still touch.
-    let thick = idiv(n + 3, 7).max(1);
-    for rail in [idiv(n, 6), idiv(n * 5, 9)].into_iter().take(if n >= 4 { 2 } else { 1 }) {
-        for y in rail..(rail + thick).min(n) {
-            column[y as usize] = Some(if y > rail && y == rail + thick - 1 { shade_board } else { board });
+        column[12] = shade_board;
+    } else {
+        for rail in [2, 7] {
+            column[rail] = board;
+            column[rail + 1] = shade_board;
         }
     }
     column
 }
 
-fn parapet_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let mut column = vec![if imod(v, 6) != 0 { rgb(196, 192, 180) } else { rgb(160, 156, 146) }; n as usize];
-    column[0] = rgb(228, 224, 212);
-    if n >= 3 {
-        column[(n - 1) as usize] = rgb(150, 146, 136);
-    }
-    column.into_iter().map(|c| Some(tint(c, level))).collect()
+fn parapet_column(v: i64) -> Vec<Option<Rgb>> {
+    let mut column = vec![Some(if imod(v, 6) != 0 { rgb(196, 192, 180) } else { rgb(160, 156, 146) }); 11];
+    column[0] = Some(rgb(228, 224, 212));
+    column[10] = Some(rgb(150, 146, 136));
+    column
 }
 
 /// A steel through-truss seen side on: chords, posts and alternating diagonals.
-fn truss_column(n: i64, v: i64, level: i64, paint: Rgb) -> Vec<Option<Rgb>> {
-    let steel = Some(tint(paint, level));
+fn truss_column(v: i64, paint: Rgb) -> Vec<Option<Rgb>> {
+    const ROWS: i64 = 54;
     let (panel, step) = (idiv(v, 8), imod(v, 8));
-    if step == 0 || n < 3 {
-        return vec![steel; n as usize];
-    }
-    let mut column = vec![None; n as usize];
-    let chord = 1 + idiv(n, 9);
-    for i in 0..chord {
-        column[i as usize] = steel;
-        column[(n - chord + i) as usize] = steel;
-    }
-    let mut rung = trunc_i(step as f64 / 8.0 * (n - 1) as f64);
-    if imod(panel, 2) != 0 {
-        rung = n - 1 - rung;
-    }
-    for i in 0i64.max(rung - idiv(n, 14))..n.min(rung + idiv(n, 14) + 1) {
-        column[i as usize] = steel;
-    }
-    column
+    let rung = trunc_i(step as f64 / 8.0 * (ROWS - 1) as f64);
+    let rung = if imod(panel, 2) != 0 { ROWS - 1 - rung } else { rung };
+    (0..ROWS).map(|i| (step == 0 || i < 7 || i >= ROWS - 7 || (i - rung).abs() <= 3).then_some(paint)).collect()
 }
 
 /// A footbridge across the water: a pale deck, dark railings and a lamp now and then.
-fn girder_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let mut column = vec![None; n as usize];
-    let deck = 1i64.max(idiv(n, 5));
-    for i in n - deck..n {
-        column[i as usize] = Some(tint(rgb(200, 196, 184), level));
-    }
-    if n - deck - 1 >= 0 {
-        column[(n - deck - 1) as usize] = Some(tint(rgb(64, 66, 72), level));
-    }
-    if imod(v, 24) == 0 {
-        column = vec![Some(tint(rgb(64, 66, 72), level)); n as usize];
-        column[0] = Some(tint(rgb(246, 232, 176), level));
+fn girder_column(v: i64) -> Vec<Option<Rgb>> {
+    let rail = Some(rgb(64, 66, 72));
+    let mut column = vec![if v == 0 { rail } else { None }; 40];
+    if v == 0 {
+        column[0] = Some(rgb(246, 232, 176));
+    } else {
+        column[31] = rail;
+        column[32..].fill(Some(rgb(200, 196, 184)));
     }
     column
 }
 
 /// A black railing, seen through between its posts; a mosaic one has blocks of coloured glass along the top.
-fn railing_column(n: i64, v: i64, level: i64, mosaic: bool) -> Vec<Option<Rgb>> {
-    let black = Some(tint(rgb(34, 36, 40), level));
-    if imod(v, 8) == 0 || n < 3 {
-        return vec![black; n as usize];
-    }
-    let mut column = vec![None; n as usize];
+fn railing_column(v: i64, mosaic: bool) -> Vec<Option<Rgb>> {
+    const GLASS: [Rgb; 5] = [rgb(236, 190, 60), rgb(96, 164, 206), rgb(92, 160, 92), rgb(222, 120, 60), rgb(226, 226, 214)];
+    let black = Some(rgb(34, 36, 40));
+    let mut column = vec![if imod(v, 8) == 0 { black } else { None }; 13];
     column[0] = black;
-    column[(n - 1 - idiv(n, 6)) as usize] = black;
-    if mosaic && n >= 5 {
-        const GLASS: [Rgb; 5] = [rgb(236, 190, 60), rgb(96, 164, 206), rgb(92, 160, 92), rgb(222, 120, 60), rgb(226, 226, 214)];
-        for i in 1..=idiv(n, 6).max(1) {
-            column[i as usize] = Some(tint(GLASS[imod(hash2(idiv(v, 2), 5), 5) as usize], level));
-        }
-        column[(idiv(n, 6).max(1) + 1) as usize] = black;
+    column[10] = black;
+    if mosaic && imod(v, 8) != 0 {
+        column[1..3].fill(Some(GLASS[imod(hash2(idiv(v, 2), 5), 5) as usize]));
+        column[3] = black;
     }
     column
 }
 
 /// A galvanised guardrail: a bright beam on a post every few metres.
-fn rail_column(n: i64, v: i64, level: i64) -> Vec<Option<Rgb>> {
-    let beam = Some(tint(rgb(204, 206, 210), level));
-    let mut column = if imod(v, 3) == 0 { vec![Some(tint(rgb(112, 114, 118), level)); n as usize] } else { vec![None; n as usize] };
-    column[0] = beam;
-    if n >= 4 {
-        column[1] = Some(tint(rgb(168, 170, 176), level));
-    }
+fn rail_column(v: i64) -> Vec<Option<Rgb>> {
+    let mut column = vec![if imod(v, 3) == 0 { Some(rgb(112, 114, 118)) } else { None }; 12];
+    column[0] = Some(rgb(204, 206, 210));
+    column[1] = Some(rgb(168, 170, 176));
     column
 }
 
 const HEDGE_TONES: [Rgb; 3] = [rgb(34, 82, 44), rgb(48, 106, 54), rgb(78, 138, 68)]; // shade, leaf, sunlit top
 
 /// A clipped hedge: a sunlit top over leaves flecked with shade, darker at the foot.
-fn hedge_column(n: i64, v: i64, level: i64, dim: i64) -> Vec<Option<Rgb>> {
-    let [mut dark, mut leaf, mut top] = HEDGE_TONES;
-    if dim != 0 {
-        let amount = 0.16 * dim as f64;
-        dark = shade(dark, amount);
-        leaf = shade(leaf, amount);
-        top = shade(top, amount);
-    }
-    let mut column = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let y = trunc_i(((n - i) as f64 - 0.5) / n as f64 * Low::Hedge.height() / 0.15); // sixths of its height above the ground
-        let k = hash2(v * 3 + 1, y);
-        let tone = if i == 0 || (y >= 4 && imod(k, 3) == 0) {
-            top
-        } else if y == 0 || imod(k, 4) == 0 {
-            dark
-        } else {
-            leaf
-        };
-        column.push(Some(tint(tone, level)));
-    }
-    column
+fn hedge_column(v: i64, dim: i64) -> Vec<Option<Rgb>> {
+    let [dark, leaf, top] = HEDGE_TONES.map(|tone| shade(tone, 0.16 * dim as f64));
+    (0..12)
+        .map(|i| {
+            let y = idiv(11 - i, 2); // sixths of its height above the ground
+            let k = hash2(v * 3 + 1, y);
+            Some(if i == 0 || (y >= 4 && imod(k, 3) == 0) {
+                top
+            } else if y == 0 || imod(k, 4) == 0 {
+                dark
+            } else {
+                leaf
+            })
+        })
+        .collect()
 }
 
 type Front = Option<(Option<Rgb>, i64)>;
-type ColumnKey = (Wall, i64, i64, i64, Front, i64);
-
-type HallKey = (PlanStyle, i64, i64, i64, i64, u8); // style, dim, n, cell, level, detail
-
-/// Wall columns as `world._column` caches them, kept flat: the cells of every column live in one
-/// arena, so the periodic clear (past 24000 columns) frees two buffers, not 48000.
-struct Columns<K> {
-    index: HashMap<K, (u32, u32, u32)>,
-    cells: Vec<Option<Rgb>>,
-}
-
-impl<K: std::hash::Hash + Eq> Columns<K> {
-    fn new() -> Self {
-        Columns { index: HashMap::new(), cells: Vec::new() }
-    }
-
-    /// Call `paint(first painted cell, cells)` with the cached column, building it on a miss.
-    fn with<R>(&mut self, key: K, build: impl FnOnce() -> Vec<Option<Rgb>>, paint: impl FnOnce(usize, &[Option<Rgb>]) -> R) -> R {
-        let (first, offset, len) = match self.index.get(&key) {
-            Some(&found) => found,
-            None => {
-                if self.index.len() > 24000 {
-                    self.index.clear();
-                    self.cells.clear();
-                }
-                let column = build();
-                let first = column.iter().position(|t| t.is_some()).unwrap_or(column.len());
-                let found = (first as u32, self.cells.len() as u32, column.len() as u32);
-                self.cells.extend_from_slice(&column);
-                self.index.insert(key, found);
-                found
-            }
-        };
-        paint(first as usize, &self.cells[offset as usize..(offset + len) as usize])
-    }
-}
-
 thread_local! {
-    static COLUMNS: RefCell<Columns<ColumnKey>> = RefCell::new(Columns::new());
-    static HALLS: RefCell<Columns<HallKey>> = RefCell::new(Columns::new());
+    static PICTURES: RefCell<HashMap<Wall, Rc<Texture>>> = RefCell::new(HashMap::new());
+    static LOW_PICTURES: RefCell<HashMap<(Low, i64), Rc<Texture>>> = RefCell::new(HashMap::new());
 }
 
-/// Call `paint(first painted cell, cells)` with the cached column, building it on a miss.
-fn with_column<R>(kind: Wall, n: i64, cell: i64, level: i64, front: Front, dim: i64, paint: impl FnOnce(usize, &[Option<Rgb>]) -> R) -> R {
-    COLUMNS.with(|cache| {
-        cache.borrow_mut().with(
-            (kind, n, cell, level, front, dim),
-            || match front {
-                Some((paint, floors)) => facade_column(n, cell, level, false, paint, floors, dim),
-                None => kind.column(n, cell, level, dim),
-            },
-            paint,
-        )
-    })
+/// The repeating picture of a roadside wall that is not a building.
+fn wall_picture(kind: Wall) -> Rc<Texture> {
+    PICTURES.with(|cache| cache.borrow_mut().entry(kind).or_insert_with(|| Rc::new(kind.picture())).clone())
 }
 
-/// The same for a column of a plan's wall.
-fn with_hall_column<R>(style: PlanStyle, dim: i64, n: i64, cell: i64, level: i64, detail: u8, paint: impl FnOnce(usize, &[Option<Rgb>]) -> R) -> R {
-    HALLS.with(|cache| cache.borrow_mut().with(
-            (style, dim, n, cell, level, detail),
-            || match style.low {
-                Some(Low::Hedge) => hedge_column(n, cell, level, dim),
-                Some(Low::Parapet) => parapet_column(n, idiv(cell, 2), level),
-                Some(Low::Truss) => truss_column(n, idiv(cell, 3), level, rgb(58, 112, 106)),
-                Some(rail) => railing_column(n, cell, level, rail == Low::Mosaic),
-                None => facades::column(n, cell, level, style, dim, detail),
-            },
-            paint,
-        ))
+/// The repeating picture of a plan's low wall, a column to each `facades::PITCH` along it.
+fn low_picture(low: Low, dim: i64) -> Rc<Texture> {
+    let dim = if low == Low::Hedge { dim } else { 0 };
+    let column = |v| match low {
+        Low::Hedge => hedge_column(v, dim),
+        Low::Parapet => parapet_column(idiv(v, 2)),
+        Low::Truss => truss_column(idiv(v, 3), rgb(58, 112, 106)),
+        Low::Railing | Low::Mosaic => railing_column(v, low == Low::Mosaic),
+    };
+    let build = || Rc::new(Texture::new(&(0..facades::CELLS).map(column).collect::<Vec<_>>()));
+    LOW_PICTURES.with(|cache| cache.borrow_mut().entry((low, dim)).or_insert_with(build).clone())
 }
 
 const TOWN: [Rgb; 5] = [rgb(142, 162, 168), rgb(150, 166, 170), rgb(134, 156, 166), rgb(156, 170, 172), rgb(146, 158, 164)];
@@ -1805,10 +1702,12 @@ impl<'a> World<'a> {
             PlanPattern::Speck => {
                 pb.fill_row(py, a, b, tint(tone_a, level));
                 if t >= 0.09 {
+                    // Further off the flecks grow longer, so that none falls between two rows of pixels and twinkles.
+                    let long = size * fmax(1.0, span / size).log2().ceil().exp2();
                     let inv = 1.0 / fmax(2.0, m * size);
                     let fleck = tint(tone_b, level);
                     let gold = if code == PLAN_FLOWERS { tint(rgb(244, 214, 92), level) } else { fleck };
-                    let cell = trunc_i(station / size) * 97;
+                    let cell = trunc_i(station / long) * 97;
                     for x in a..b {
                         let k = hash2(cell + ((x as f64 - origin) * inv).floor() as i64, 41 + code as i64);
                         if imod(k, 3) == 0 {
@@ -2381,16 +2280,15 @@ impl<'a> World<'a> {
             _ => {}
         }
         let (t, y) = self.view.project(ahead);
-        let base = round_i(y) as f64;
         let level = haze_level(t);
         let m = self.unit * t;
         if matches!(*payload, Scene::PlanTree { .. } | Scene::PlanThing { .. } | Scene::PlanName { .. }) {
-            return self.plan_thing(pb, payload, ahead, t, base, level, m);
+            return self.plan_thing(pb, payload, ahead, t, y, level, m);
         }
         let section = self.section(ahead);
         let width = road_width(section.road);
         let (side, offset) = match *payload {
-            Scene::Mark { mark } => return self.mark(pb, mark, ahead, t, base, width, level, m),
+            Scene::Mark { mark } => return self.mark(pb, mark, ahead, t, y, width, level, m),
             Scene::Tree { side, offset, .. } | Scene::Pole { side, offset, .. } | Scene::Thing { side, offset, .. } => (side, offset),
             _ => unreachable!(),
         };
@@ -2399,15 +2297,19 @@ impl<'a> World<'a> {
             return;
         }
         match *payload {
-            Scene::Tree { seed, kind, .. } => draw_tree(pb, x, base, m, kind, seed, level, self.sun_left),
-            Scene::Pole { gap, .. } => self.pole(pb, x, base, m, level, ahead, side, gap),
-            Scene::Thing { painter, seed, .. } => paint(painter, &mut Brush::new(pb, x, base, m, level).sun(self.sun_left), seed, side),
+            Scene::Tree { seed, kind, .. } => draw_tree(pb, x, y, m, kind, seed, haze(t), self.sun_left),
+            Scene::Pole { gap, .. } => self.pole(pb, x, y, m, level, ahead, side, gap),
+            Scene::Thing { painter, seed, .. } => paint(painter, &mut Brush::new(pb, x, y, m, level).sun(self.sun_left), seed, side),
             _ => unreachable!(),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn slab(&self, pb: &mut PixelBuffer, kind: Wall, side: i64, offset: f64, height: f64, near: f64, far: f64, width: f64) {
+        if !kind.is_front() {
+            let end = |ahead: f64| (ahead, self.x(NEAR / (NEAR + ahead), side, offset, width), self.d + ahead);
+            return self.wall(pb, &wall_picture(kind), kind.grain().0, height, end(near), end(far));
+        }
         let (cell_size, repeat) = kind.grain();
         let w = self.w;
         let (t0, y0, e0) = self.view.project_with_ground(far);
@@ -2420,18 +2322,12 @@ impl<'a> World<'a> {
         }
         let span = x1 - x0;
         let depth = far - near;
-        let dim = if kind.is_front() {
-            if (side > 0) == self.sun_left { 0 } else { 2 }
-        } else {
-            0
-        };
-        if kind.is_front() {
-            // Where a building is taller than the one before it, its side shows above that one's roof.
-            let mut door = ((self.d + near) / 7.5).ceil();
-            while door * 7.5 - self.d < far {
-                self.party_wall(pb, kind, side, offset, door as i64, width);
-                door += 1.0;
-            }
+        let dim = if (side > 0) == self.sun_left { 0 } else { 2 };
+        // Where a building is taller than the one before it, its side shows above that one's roof.
+        let mut door = ((self.d + near) / 7.5).ceil();
+        while door * 7.5 - self.d < far {
+            self.party_wall(pb, kind, side, offset, door as i64, width);
+            door += 1.0;
         }
         let mut last_b: Option<(i64, f64, Option<Rgb>, Front, f64)> = None;
         for x in first.max(0)..w.min(last + 1) {
@@ -2441,59 +2337,41 @@ impl<'a> World<'a> {
             let clip = self.view.clip_bottom(ahead); // each column meets the ground at its own depth
             pb.clip_bottom = clip;
             let cell = trunc_i((self.d + ahead) / cell_size);
-            let (mut tall, mut front, mut wall_paint) = (height, None, None);
-            let (ground, base, top, n);
             let level = haze_level(t);
             let px_per_m = self.unit * t;
-            if kind.is_front() {
-                let b = idiv(cell, FACADE_CELLS);
-                let floor = match last_b {
-                    Some((prev_b, st, sp, sf, fl)) if prev_b == b => {
-                        tall = st;
-                        wall_paint = sp;
-                        front = sf;
-                        fl
-                    }
-                    _ => {
-                        let s = self.storefront(kind, side, cell);
-                        tall = s.0;
-                        wall_paint = s.1;
-                        front = s.3;
-                        // Each building's floors are level with its uphill end.
-                        let door = b as f64 * 7.5 - self.d;
-                        let fl = fmax(self.view.ground(door), self.view.ground(door + 7.5));
-                        last_b = Some((b, tall, wall_paint, front, fl));
-                        fl
-                    }
-                };
-                let g = if depth > 0.05 { fmin(1.0, fmax(0.0, (far - ahead) / depth)) } else { f };
-                let y_road = y0 + f * (y1 - y0);
-                let ground_elev = e0 + (e1 - e0) * g;
-                let base_f = y_road.min(y_road - self.view.above(t, floor - ground_elev));
-                ground = round_i(y_road);
-                base = round_i(base_f);
-                top = round_i(base_f - tall * px_per_m);
-                n = 1i64.max(base - top + 1);
-            } else {
-                ground = trunc_i(y0 + f * (y1 - y0));
-                base = ground;
-                n = 1i64.max(trunc_i(tall * px_per_m + 0.5));
-                top = base - n + 1;
-            }
+            let b = idiv(cell, FACADE_CELLS);
+            let (tall, wall_paint, front, floor) = match last_b {
+                Some((prev_b, tall, paint, front, floor)) if prev_b == b => (tall, paint, front, floor),
+                _ => {
+                    let (tall, paint, _, front) = self.storefront(kind, side, cell);
+                    // Each building's floors are level with its uphill end.
+                    let door = b as f64 * 7.5 - self.d;
+                    let floor = fmax(self.view.ground(door), self.view.ground(door + 7.5));
+                    last_b = Some((b, tall, paint, front, floor));
+                    (tall, paint, front, floor)
+                }
+            };
+            let g = if depth > 0.05 { fmin(1.0, fmax(0.0, (far - ahead) / depth)) } else { f };
+            let y_road = y0 + f * (y1 - y0);
+            let ground_elev = e0 + (e1 - e0) * g;
+            let base_f = y_road.min(y_road - self.view.above(t, floor - ground_elev));
+            let ground = round_i(y_road);
+            let base = round_i(base_f);
+            let top = round_i(base_f - tall * px_per_m);
+            let n = 1i64.max(base - top + 1);
             if n > 400 {
                 continue;
             }
             let v = imod(cell, repeat);
-            with_column(kind, n, v, level, front, dim, |first_i, column| {
-                let skip = (first_i as i64).max(-top);
-                let stop = (column.len() as i64).min(clip - top);
-                for i in skip..stop {
-                    if let Some(tone) = column[i as usize] {
-                        pb.put(x, top + i, tone);
-                    }
-                }
-            });
-            if kind.is_front() && base < ground {
+            let (paint, floors) = front.unwrap_or((None, 0));
+            let (tall_px, first) = (tall * px_per_m + 1.0, top.max(0));
+            let lead = first as f64 - (base_f + 1.0 - tall_px);
+            let low = kind == Wall::Shopfront && front.is_none();
+            let column = facade_column(clip.min(base + 1) - first, tall_px, lead, v, level, low, paint, floors, dim);
+            for (y, tone) in (first..).zip(column) {
+                pb.put(x, y, tone);
+            }
+            if base < ground {
                 let (building, slot) = (idiv(v, FACADE_CELLS), imod(v, FACADE_CELLS));
                 let wall_col = wall_paint.unwrap_or(FACADES[imod(building, 8) as usize]);
                 let inv = 1.0 / px_per_m.max(1e-4);
@@ -2566,6 +2444,36 @@ impl<'a> World<'a> {
         }
     }
 
+    /// A wall with one repeating picture, `cell` metres to a cell. Its ends are given as (metres ahead, screen x,
+    /// metres along the wall).
+    fn wall(&self, pb: &mut PixelBuffer, picture: &Texture, cell: f64, height: f64, near: (f64, f64, f64), far: (f64, f64, f64)) {
+        let ((t0, y0), (t1, y1)) = (self.view.project(far.0), self.view.project(near.0));
+        let (x0, x1) = (far.1, near.1);
+        let (left, right) = (fmin(x0, x1), fmax(x0, x1));
+        // Pieces that meet share no column. One too narrow for a column of its own is drawn as faint as it is narrow.
+        let cover = fmin(1.0, right - left);
+        let (first, last) =
+            if cover < 1.0 { let x = ((left + right) / 2.0).floor(); (x, x + 1.0) } else { ((left - 0.5).ceil(), (right - 0.5).ceil()) };
+        let depth = far.0 - near.0;
+        // (depth, how far from the far end on screen, metres ahead, cells along) at a screen x
+        let at = |x: f64| {
+            let f = if x1 == x0 { 0.5 } else { ((x - x0) / (x1 - x0)).clamp(0.0, 1.0) };
+            let t = t0 + f * (t1 - t0);
+            let ahead = NEAR / t - NEAR;
+            let g = if depth > 0.05 { ((far.0 - ahead) / depth).clamp(0.0, 1.0) } else { f };
+            (t, f, ahead, (far.2 + (near.2 - far.2) * g) / cell)
+        };
+        let mut strip = Vec::new();
+        for x in (first as i64).max(0)..(last as i64).min(self.w) {
+            let (t, f, ahead, _) = at(x as f64 + 0.5);
+            pb.clip_bottom = self.view.clip_bottom(ahead); // each column meets the ground at its own depth
+            let bottom = y0 + f * (y1 - y0) + 1.0;
+            let (u0, u1) = (at(x as f64).3, at((x + 1) as f64).3);
+            let place = Place { top: bottom - height * self.unit * t, bottom, haze: haze(t), cover };
+            picture.draw_column(pb, x, fmin(u0, u1), fmax(u0, u1), place, &mut strip);
+        }
+    }
+
     /// The side of building *b* of a storefront row where it stands above the lower one next to it, nearer the rider.
     fn party_wall(&self, pb: &mut PixelBuffer, kind: Wall, side: i64, offset: f64, b: i64, width: f64) {
         let ahead = b as f64 * 7.5 - self.d;
@@ -2597,27 +2505,18 @@ impl<'a> World<'a> {
         }
         let (cell_size, repeat) = kind.grain();
         let (t, y) = self.view.project(ahead);
-        let base = trunc_i(y);
         let corner = self.x(t, side, offset, width);
-        let n = 1i64.max(trunc_i(height * self.unit * t + 0.5));
         let grain = self.spread * t * cell_size;
-        if n > 400 || grain <= 0.0 {
-            return;
-        }
-        let level = haze_level(t);
-        let shift = imod(hash2(trunc_i(self.d + ahead), 3), repeat);
-        let clip = pb.clip_bottom;
-        let range = if side > 0 { 0i64.max(trunc_i(corner))..self.w } else { 0..self.w.min(trunc_i(corner) + 1) };
-        for x in range {
-            let cell = imod(trunc_i((x as f64 + 0.5 - corner).abs() / grain) + shift, repeat);
-            with_column(kind, n, cell, level, None, 0, |first, column| {
-                let top = base - column.len() as i64 + 1;
-                for i in (first as i64).max(-top)..(column.len() as i64).min(clip - top) {
-                    if let Some(tone) = column[i as usize] {
-                        pb.put(x, top + i, tone);
-                    }
-                }
-            });
+        let shift = imod(hash2(round_i(self.d + ahead), 3), repeat) as f64;
+        let picture = wall_picture(kind);
+        let edge = (corner - 0.5).ceil() as i64;
+        let (first, last) = if side > 0 { (edge, self.w) } else { (0, edge) };
+        let bottom = y + 1.0;
+        let place = Place { top: bottom - height * self.unit * t, bottom, haze: haze(t), cover: 1.0 };
+        let mut strip = Vec::new();
+        for x in first.max(0)..last.min(self.w) {
+            let (u0, u1) = ((x as f64 - corner).abs() / grain, ((x + 1) as f64 - corner).abs() / grain);
+            picture.draw_column(pb, x, fmin(u0, u1) + shift, fmax(u0, u1) + shift, place, &mut strip);
         }
     }
 
@@ -2667,8 +2566,9 @@ impl<'a> World<'a> {
         let corner = self.x(t, side, offset, width);
         let depth = self.spread * t * 15.0; // a main-street building runs back about fifteen metres
         let (lo, hi) = if side > 0 { (corner, corner + depth) } else { (corner - depth, corner) };
-        let per = n as f64 / storeys as f64;
-        let cornice = 1i64.max(round_i(per * 0.14));
+        let (tall_px, true_top) = (tall * px_per_m + 1.0, base_f - tall * px_per_m);
+        let per = tall_px / storeys as f64;
+        let cornice = fmax(1.0, per * 0.14);
         // A side wall is mostly plain brick: world-space courses, a downspout, a side door, and on
         // some buildings the ghost of an advertisement painted across the upper floor.
         let seed = hash2(b, 5);
@@ -2689,11 +2589,12 @@ impl<'a> World<'a> {
             let spout = n >= 10 && 0.02 < f && f < 0.05;
             let side_door = 0.72 < f && f < 0.84;
             for i in 0i64.max(-top)..n.min(clip - top) {
-                let y_m = ((n - i) as f64 - 0.5) / n as f64 * tall;
-                let storey = (storeys - 1).min(trunc_i(i as f64 / per));
-                let part = i as f64 / per - storey as f64;
+                let down = (top + i) as f64 - true_top;
+                let y_m = (tall_px - down - 0.5) / tall_px * tall;
+                let storey = (storeys - 1).min(trunc_i(down / per));
+                let part = down / per - storey as f64;
                 let ry = ((part * 8.0).floor() as i64).clamp(0, 7);
-                let tone = if i < cornice {
+                let tone = if down < cornice {
                     trim
                 } else if f > 0.94 || spout {
                     dark // the back corner, the downspout
@@ -2739,10 +2640,13 @@ impl<'a> World<'a> {
     fn plan_wall(&self, pb: &mut PixelBuffer, an: f64, dn: f64, un: f64, af: f64, df: f64, uf: f64, style: usize, dim: i64, floor: Option<(f64, f64)>) {
         let Some(plan) = self.plan else { return };
         let style = plan.styles[style];
-        let tall = style.low.map_or_else(|| facades::height(style), Low::height);
+        let tall = facades::height(style);
         let (t0, y0, e0) = self.view.project_with_ground(af);
         let (t1, y1, e1) = self.view.project_with_ground(an);
         let (x0, x1) = (self.plan_x(t0, df), self.plan_x(t1, dn));
+        if let Some(low) = style.low {
+            return self.wall(pb, &low_picture(low, dim), facades::PITCH, low.height(), (an, x1, un), (af, x0, uf));
+        }
         let (r0, r1) = (round_i(x0), round_i(x1));
         let (first_x, last_x) = (r0.min(r1), r0.max(r1));
         if last_x < 0 || first_x >= self.w {
@@ -2779,30 +2683,16 @@ impl<'a> World<'a> {
             };
             let base = round_i(base_f);
             let top = round_i(base_f - tall * px_per_m);
-            let n = 1i64.max(base - top + 1);
             let u = uf + (un - uf) * g;
-            let detail = if style.low.is_some() { 0 } else { facades::lod(px_per_m, du_px) };
-            let cell = if style.low.is_some() {
-                imod(trunc_i(u / facades::PITCH), facades::CELLS)
-            } else {
-                facades::cell_for_lod(u, detail, du_px)
-            };
+            let detail = facades::lod(px_per_m, du_px);
+            let cell = facades::cell_for_lod(u, detail, du_px);
             let level = haze_level(t);
-            if n > 300 && style.low.is_none() {
-                // A tower close by, mostly above the view: too tall to be worth keeping.
-                for y in top.max(0)..clip.min(base + 1) {
-                    pb.put(x, y, facades::pixel(n, y - top, cell, level, style, dim, detail));
-                }
-            } else {
-                with_hall_column(style, dim, n, cell, level, detail, |_, column| {
-                    for i in 0i64.max(-top)..n.min(clip - top) {
-                        if let Some(tone) = column[i as usize] {
-                            pb.put(x, top + i, tone);
-                        }
-                    }
-                });
+            let scale = px_per_m + 1.0 / tall; // the row the wall stands on is its own
+            for y in top.max(0)..clip.min(base + 1) {
+                let up = ((base_f - y as f64 + 0.5) / scale).clamp(0.0, tall);
+                pb.put(x, y, facades::pixel(up, scale, y == top, cell, level, style, dim, detail));
             }
-            if base < ground && !style.low.is_some() {
+            if base < ground {
                 facades::draw_slope_ground(pb, x, base, ground, clip, px_per_m, cell, level, style, dim, detail);
             }
         }
@@ -2810,7 +2700,8 @@ impl<'a> World<'a> {
 
     /// A tree, a piece of furniture, a monument or a building's name standing on a plan.
     #[allow(clippy::too_many_arguments)]
-    fn plan_thing(&mut self, pb: &mut PixelBuffer, payload: &Scene<'a>, ahead: f64, t: f64, base: f64, level: i64, m: f64) {
+    fn plan_thing(&mut self, pb: &mut PixelBuffer, payload: &Scene<'a>, ahead: f64, t: f64, y: f64, level: i64, m: f64) {
+        let base = round_i(y) as f64;
         let (ink, plate) = (rgb(244, 244, 240), rgb(30, 34, 46));
         let thing = match *payload {
             Scene::PlanName { name } => {
@@ -2820,7 +2711,7 @@ impl<'a> World<'a> {
             Scene::PlanTree { right, seed, kind, size } => {
                 let x = self.plan_x(t, right);
                 if !(x < -40.0 * m - 4.0 || x > self.w as f64 + 40.0 * m + 4.0) {
-                    draw_tree(pb, x, base, m * size as f64 / 100.0, kind, seed, level, self.sun_left);
+                    draw_tree(pb, x, y, m * size as f64 / 100.0, kind, seed, haze(t), self.sun_left);
                 }
                 return;
             }
@@ -2836,7 +2727,7 @@ impl<'a> World<'a> {
                 if painter == Painter::Signal && ((thing.right - self.offset).abs() < 4.8 || ahead < 5.0) {
                     return;
                 }
-                let mut brush = Brush::new(pb, x, base, m * thing.size as f64 / 100.0, level).sun(self.sun_left);
+                let mut brush = Brush::new(pb, x, y, m * thing.size as f64 / 100.0, level).sun(self.sun_left);
                 brush.spin = self.elapsed;
                 paint(painter, &mut brush, thing.variant, if thing.right > self.offset { 1 } else { -1 });
                 painter.height() * m * thing.size as f64 / 100.0
@@ -2881,8 +2772,8 @@ impl<'a> World<'a> {
     #[allow(clippy::too_many_arguments)]
     fn pole(&self, pb: &mut PixelBuffer, x: f64, base: f64, m: f64, level: i64, ahead: f64, side: i64, gap: f64) {
         let wood = tint(rgb(98, 78, 58), level);
-        let base_i = base as i64;
-        let top = base_i - trunc_i(9.5 * m);
+        let base_i = round_i(base);
+        let top = round_i(base - 9.5 * m);
         let xi = round_i(x);
         let thick = 1i64.max(trunc_i(0.35 * m));
         for y in top.max(0)..pb.clip_bottom.min(base_i + 1) {
@@ -2932,7 +2823,7 @@ impl<'a> World<'a> {
                         paint(Painter::Crossbuck, &mut Brush::new(pb, x, base, m, level).sun(self.sun_left), 0, side);
                     }
                 }
-                "underpass" | "overhead" => self.interstate(pb, mark, ahead, t, base, width, level),
+                "underpass" | "overhead" => self.interstate(pb, mark, ahead, t, round_i(base) as f64, width, level),
                 "creek" | "river" => {
                     if !mark.label.is_empty() && 8.0 < ahead && ahead < 120.0 {
                         let x = self.x(t, 1, 2.6, width);
@@ -3129,10 +3020,4 @@ impl<'a> World<'a> {
             self.labels.push(Label { rank, ahead, x: trunc_i(x), y: trunc_i(y), text: text.to_string(), ink, plate });
         }
     }
-}
-
-/// How many wall columns are cached on this thread (for profiling).
-#[doc(hidden)]
-pub fn cached_columns() -> usize {
-    COLUMNS.with(|cache| cache.borrow().index.len()) + HALLS.with(|cache| cache.borrow().index.len())
 }
