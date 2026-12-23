@@ -356,6 +356,7 @@ mod gui_impl {
             control: RideControl<'a>,
             paused: bool,
             finished: bool,
+            error: Option<String>,
             crank: f64,
             start_clock: Instant,
             prev_tick: Instant,
@@ -374,15 +375,21 @@ mod gui_impl {
                 let stamp = self.state.origin.add_secs(offset);
                 if self.last_time.is_none_or(|lt| stamp.diff_secs(lt) >= 0.001) {
                     if let Some(j) = self.state.journal_log.as_deref_mut() {
-                        let _ = j.append(stamp, self.state.ride, self.state.log.new_segment);
+                        if let Err(e) = j.append(stamp, self.state.ride, self.state.log.new_segment) {
+                            self.error = Some(e);
+                            return;
+                        }
                     }
-                    let _ = self.state.log.append(
+                    if let Err(e) = self.state.log.append(
                         stamp,
                         self.state.route.at(self.state.ride.distance),
                         self.state.ride.watts,
                         self.state.ride.cadence,
                         self.state.ride.hr,
-                    );
+                    ) {
+                        self.error = Some(e);
+                        return;
+                    }
                     self.last_time = Some(stamp);
                 }
                 self.last_sample = self.state.ride.elapsed;
@@ -394,7 +401,10 @@ mod gui_impl {
                         self.record(self.prev_tick);
                     }
                     if let Some(t) = self.state.trainer {
-                        let _ = t.pause();
+                        if let Err(e) = t.pause() {
+                            self.error = Some(e);
+                            return;
+                        }
                     }
                     self.state.ride.speed = 0.0;
                     self.paused = true;
@@ -471,6 +481,9 @@ mod gui_impl {
                                 if (552.0..=588.0).contains(&gy) {
                                     if (660.0..=748.0).contains(&gx) {
                                         self.toggle_pause();
+                                        if self.error.is_some() {
+                                            event_loop.exit();
+                                        }
                                     } else if (758.0..=846.0).contains(&gx) {
                                         self.finished = true;
                                         event_loop.exit();
@@ -485,7 +498,12 @@ mod gui_impl {
                     WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                         if let PhysicalKey::Code(code) = event.physical_key {
                             match code {
-                                KeyCode::Space | KeyCode::KeyP | KeyCode::Escape => self.toggle_pause(),
+                                KeyCode::Space | KeyCode::KeyP | KeyCode::Escape => {
+                                    self.toggle_pause();
+                                    if self.error.is_some() {
+                                        event_loop.exit();
+                                    }
+                                }
                                 KeyCode::KeyF => {
                                     self.finished = true;
                                     event_loop.exit();
@@ -516,6 +534,18 @@ mod gui_impl {
             }
 
             fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+                if event_loop.exiting() {
+                    return;
+                }
+                if self.error.is_some() {
+                    event_loop.exit();
+                    return;
+                }
+                if let Some(reason) = self.state.trainer.and_then(Trainer::stop_reason) {
+                    self.error = Some(reason);
+                    event_loop.exit();
+                    return;
+                }
                 let now = Instant::now();
                 let dt = now.duration_since(self.prev_tick).as_secs_f64().min(1.0);
                 if dt < 1.0 / 30.0 {
@@ -529,10 +559,14 @@ mod gui_impl {
                 let mode_str = if self.paused {
                     "PAUSED".to_string()
                 } else {
-                    let (mode, target) = self
-                        .control
-                        .apply(step.as_ref(), grade, self.state.ride.elapsed)
-                        .unwrap_or(("SLOPE", None));
+                    let (mode, target) = match self.control.apply(step.as_ref(), grade, self.state.ride.elapsed) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.error = Some(e);
+                            event_loop.exit();
+                            return;
+                        }
+                    };
                     let telemetry = match self.state.trainer {
                         Some(t) => t.telemetry(),
                         None => self.sensors.read(self.state.ride.elapsed, dt, target.map(|v| v as f64), grade),
@@ -545,6 +579,10 @@ mod gui_impl {
                     self.crank = (self.crank + dt * self.state.ride.cadence.unwrap_or(0.0) / 15.0) % 4.0;
                     if self.state.ride.elapsed - self.last_sample >= 1.0 {
                         self.record(now);
+                        if self.error.is_some() {
+                            event_loop.exit();
+                            return;
+                        }
                     }
                     if self.state.ride.elapsed >= self.end_elapsed {
                         self.finished = self.state.workout.is_some_and(|w| self.state.ride.elapsed >= w.duration());
@@ -597,6 +635,7 @@ mod gui_impl {
             control: RideControl::new(trainer),
             paused: false,
             finished: false,
+            error: None,
             crank: 0.0,
             start_clock: now,
             prev_tick: now,
@@ -612,6 +651,9 @@ mod gui_impl {
         if app.last_time.is_some() && app.state.ride.elapsed > app.last_sample + 0.001 {
             app.record(app.prev_tick);
         }
+        if let Some(err) = app.error {
+            return Err(err);
+        }
         Ok(app.finished)
     }
 
@@ -619,7 +661,8 @@ mod gui_impl {
         let mut fb = Framebuffer::new()?;
         let mut sensors = DemoSensors::default();
         let mut control = RideControl::new(state.trainer);
-        let end_elapsed = (state.ride.elapsed + state.duration.unwrap_or(1.0))
+        let default_dur = if state.workout.is_some() { f64::INFINITY } else { 1.0 };
+        let end_elapsed = (state.ride.elapsed + state.duration.unwrap_or(default_dur))
             .min(state.workout.map_or(f64::INFINITY, Workout::duration));
         let start_clock = Instant::now();
         let mut prev = start_clock;
@@ -627,7 +670,21 @@ mod gui_impl {
         let mut last_time: Option<Timestamp> = None;
         let mut crank = 0.0;
 
+        let flush_partial = |state: &mut GuiRideState<'_>, prev: Instant, last_time: Option<Timestamp>, last_sample: f64| {
+            if last_time.is_some() && state.ride.elapsed > last_sample + 0.001 {
+                let stamp = state.origin.add_secs(prev.duration_since(start_clock).as_secs_f64());
+                if let Some(j) = state.journal_log.as_deref_mut() {
+                    let _ = j.append(stamp, state.ride, state.log.new_segment);
+                }
+                let _ = state.log.append(stamp, state.route.at(state.ride.distance), state.ride.watts, state.ride.cadence, state.ride.hr);
+            }
+        };
+
         loop {
+            if let Some(reason) = state.trainer.and_then(Trainer::stop_reason) {
+                flush_partial(&mut state, prev, last_time, last_sample);
+                return Err(reason);
+            }
             let step = state.workout.map(|w| w.at(state.ride.elapsed));
             let grade = state.route.at(state.ride.distance).grade;
             let (mode, target) = control.apply(step.as_ref(), grade, state.ride.elapsed)?;
@@ -645,7 +702,8 @@ mod gui_impl {
                 last_time = Some(stamp);
                 last_sample = state.ride.elapsed;
             }
-            fb.draw_frame(state.route, state.ride, state.workout, &format!("DEMO / {mode}"), false, state.ftp, crank);
+            let src = if state.trainer.is_some() { "LIVE" } else { "DEMO" };
+            fb.draw_frame(state.route, state.ride, state.workout, &format!("{src} / {mode}"), false, state.ftp, crank);
             std::thread::sleep(Duration::from_millis(33));
             let now = Instant::now();
             let dt = now.duration_since(prev).as_secs_f64().min(end_elapsed - state.ride.elapsed).clamp(0.0, 1.0);
