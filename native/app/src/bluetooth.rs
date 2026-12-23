@@ -1,6 +1,8 @@
 //! Bluetooth FTMS and Heart Rate Service parser & transport (`btleplug`).
 
-use std::time::{Duration, Instant};
+#[cfg(feature = "ble")]
+use std::time::Instant;
+use std::time::Duration;
 
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(8);
@@ -260,7 +262,7 @@ mod ble_impl {
 
     pub fn scan_devices() -> Result<Vec<DeviceInfo>, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()
             .map_err(|e| format!("BLE runtime failed: {e}"))?;
         rt.block_on(async {
@@ -279,7 +281,7 @@ mod ble_impl {
             let shared_bg = Arc::clone(&shared);
 
             let thread = std::thread::spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = init_tx.send(Err(format!("BLE runtime failed: {e}")));

@@ -21,7 +21,7 @@ ureq = { version = "3", default-features = false, features = ["native-tls-no-def
 
 # Optional BLE transport (enabled by default)
 btleplug = { version = "0.13", optional = true }
-tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "net"], optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 
