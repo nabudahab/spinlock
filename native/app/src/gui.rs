@@ -1,326 +1,195 @@
-//! Native 960x600 pixel-art cycling GUI (`winit` + `softbuffer` + `ab_glyph`), with headless dummy support.
+//! Native pixel-art window (`winit` + `softbuffer`): input and the ride screen, with headless dummy support.
+//! Drawing is in `canvas.rs` and the screens before and after a ride are in `setup.rs`.
 
 #[cfg(feature = "gui")]
 mod gui_impl {
+    use std::collections::VecDeque;
     use std::num::NonZeroU32;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::TryRecvError;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
     use spinlock_engine::pymath::clock;
     use spinlock_engine::ride::DemoSensors;
-    use spinlock_engine::{render_world_landscape_with_labels, Label, Ride, Route, Workout};
+    use spinlock_engine::{Ride, Route, Workout};
     use winit::application::ApplicationHandler;
     use winit::dpi::LogicalSize;
     use winit::event::{ElementState, MouseButton, WindowEvent};
-    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::event_loop::{ActiveEventLoop, EventLoop};
     use winit::keyboard::{KeyCode, PhysicalKey};
+    use winit::platform::pump_events::EventLoopExtPumpEvents;
     use winit::window::{Fullscreen, Window, WindowId};
 
     use crate::bluetooth::Trainer;
+    use crate::canvas::{fit, text_width, Canvas, INK, MINT, MIN_H, MIN_W, MUTED, ORANGE, PAPER, RED, RIDE_H, RIDE_W, SHADE};
+    use crate::font::{BIG, SMALL};
     use crate::gpx::GpxLog;
     use crate::journal::JournalWriter;
     use crate::time_util::Timestamp;
     use crate::RideControl;
 
-    pub const W: usize = 960;
-    pub const H: usize = 600;
-    const ROAD_Y: usize = 36;
-    const ROAD_H: usize = 504;
+    const FRAME: Duration = Duration::from_millis(33);
+    /// How long names and buttons stay after the mouse last moved during a ride.
+    const LINGER: Duration = Duration::from_secs(3);
 
-    const INK: u32 = 0x12231f;
-    const DECK: u32 = 0x1d322c;
-    const LINE: u32 = 0x3c5147;
-    const PAPER: u32 = 0xf6f0d6;
-    const MUTED: u32 = 0xbbcbba;
-    const ORANGE: u32 = 0xffa064;
-    const MINT: u32 = 0xb4dc9a;
-
-    static FONT_BYTES: &[u8] = include_bytes!("../../../assets/verdana.ttf");
-
-    struct Framebuffer {
-        pixels: Vec<u32>,
-        font: FontRef<'static>,
+    /// One moment of a ride, as the screen shows it.
+    struct Moment<'a> {
+        route: &'a Route,
+        ride: &'a Ride,
+        workout: Option<&'a Workout>,
+        ftp: Option<f64>,
+        paused: bool,
+        crank: f64,
+        /// Names, speed and grade, shown while paused or when the rider moves the mouse.
+        details: Option<&'a str>,
     }
 
-    impl Framebuffer {
-        fn new() -> Result<Self, String> {
-            let font = FontRef::try_from_slice(FONT_BYTES).map_err(|e| format!("font load failed: {e}"))?;
-            Ok(Self { pixels: vec![INK; W * H], font })
+    /// The world over the whole page. The numbers ride along the course line at the bottom edge.
+    fn draw_ride(page: &mut Canvas, now: &Moment<'_>) {
+        let Moment { route, ride, workout, paused, .. } = *now;
+        let grade = route.at(ride.distance).grade;
+        let btn_y = if workout.is_some() { 30 } else { 10 };
+        let mut avoid: Vec<[i32; 4]> = Vec::new();
+        if workout.is_some() {
+            avoid.push([0, 0, page.w, 29]);
+        }
+        if now.details.is_some() {
+            avoid.push([0, btn_y, 132, 38]);
+            avoid.push([page.w - 128, btn_y - 2, 128, TALL + 4]);
+        }
+        page.world_with_avoid(route, ride, workout, paused, now.ftp, &avoid);
+
+        let phase = if paused { 0 } else { (now.crank as usize) % 4 };
+        let sway = if !paused && grade >= 0.06 && ride.watts.unwrap_or(0.0) >= 170.0 { [-1, 0, 1, 0][phase] } else { 0 };
+        let blink = !paused && ((ride.elapsed * 3.5) as i64) % 2 == 0;
+        // On a road the rider sits in the right-hand lane; inside a ground plan the view follows the rider's own line.
+        let mut lane = page.w as f64 / 10.0;
+        if let Some(plan) = route.scenery.as_ref().and_then(|s| s.plan.as_ref()) {
+            let at = plan.station(ride.distance, route.length);
+            let outside = (plan.start - at).min(at + route.length - plan.end).max(0.0);
+            lane *= (outside / 40.0).min(1.0);
+        }
+        let rider = page.w / 2 + lane.round() as i32 + sway;
+        page.rider(rider, page.h - 6, phase, blink);
+        let mark = page.horizon(route, ride.distance);
+
+        // Power, heart rate and cadence follow the dot, but never cover the rider.
+        const CLEAR: i32 = 16;
+        let left_room = (rider - CLEAR - 4).max(0);
+        let right_lo = rider + CLEAR;
+        let right_room = (page.w - 4 - right_lo).max(0);
+        let number = |v: Option<f64>| v.map_or("--".to_string(), |v| format!("{}", v.round() as i64));
+        let (watts, pulse, cadence) = (number(ride.watts), format!("♥{}", number(ride.hr)), format!("{}rpm", number(ride.cadence)));
+        let gap = 5;
+        let watts_w = text_width(&watts, &BIG) + SMALL.width;
+        let hr_cad_w = text_width(&pulse, &SMALL) + gap + text_width(&cadence, &SMALL);
+        let single_w = watts_w + gap + hr_cad_w;
+        let ahead = mark > rider;
+        let (t_lo, t_room) = if ahead { (right_lo, right_room) } else { (4, left_room) };
+        let y = page.h - 29;
+        if single_w <= t_room {
+            let wanted = mark - text_width(&watts, &BIG) / 2;
+            let hi = (t_lo + t_room - single_w).max(t_lo);
+            let x = wanted.clamp(t_lo, hi);
+            let end = page.text(&watts, x, y, &BIG, PAPER);
+            let end = page.text("W", end, y + 4, &SMALL, PAPER);
+            let end = page.text(&pulse, end + gap, y + 4, &SMALL, RED);
+            page.text(&cadence, end + gap, y + 4, &SMALL, PAPER);
+        } else {
+            let block_w = watts_w.max(hr_cad_w);
+            let wanted = mark - block_w / 2;
+            let hi = (t_lo + t_room - block_w).max(t_lo);
+            let x = wanted.clamp(t_lo, hi);
+            let top = page.h - 40;
+            let end = page.text(&watts, x, top, &BIG, PAPER);
+            page.text("W", end, top + 4, &SMALL, PAPER);
+            let end = page.text(&pulse, x, y + 4, &SMALL, RED);
+            page.text(&cadence, end + gap, y + 4, &SMALL, PAPER);
         }
 
-        fn clear(&mut self, color: u32) {
-            self.pixels.fill(color);
-        }
-
-        fn set(&mut self, x: i32, y: i32, color: u32) {
-            if x >= 0 && y >= 0 && (x as usize) < W && (y as usize) < H {
-                self.pixels[y as usize * W + x as usize] = color;
-            }
-        }
-
-        fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-            let x0 = x.max(0) as usize;
-            let y0 = y.max(0) as usize;
-            let x1 = (x + w).min(W as i32).max(0) as usize;
-            let y1 = (y + h).min(H as i32).max(0) as usize;
-            for py in y0..y1 {
-                let row = py * W;
-                self.pixels[row + x0..row + x1].fill(color);
-            }
-        }
-
-        fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-            self.fill_rect(x, y, w, 1, color);
-            self.fill_rect(x, y + h - 1, w, 1, color);
-            self.fill_rect(x, y, 1, h, color);
-            self.fill_rect(x + w - 1, y, 1, h, color);
-        }
-
-        fn measure_text(&self, text: &str, size: f32) -> f32 {
-            let scale = PxScale::from(size);
-            let scaled = self.font.as_scaled(scale);
-            let mut width = 0.0f32;
-            let mut prev = None;
-            for ch in text.chars() {
-                let g = scaled.glyph_id(ch);
-                if let Some(p) = prev {
-                    width += scaled.kern(p, g);
-                }
-                width += scaled.h_advance(g);
-                prev = Some(g);
-            }
-            width
-        }
-
-        fn draw_world_labels(&mut self, labels: &[Label], w: i64, rows: i64, has_banner: bool) {
-            let sx = W as f64 / w as f64;
-            let sy = ROAD_H as f64 / (rows * 2) as f64;
-            let top_min = ROAD_Y as i32 + if has_banner { 48 } else { 10 };
-            let bottom_max = (ROAD_Y + ROAD_H) as i32 - 12;
-            let mut taken: Vec<(i32, i32, i32, i32)> = Vec::new();
-            let mut said: Vec<&str> = Vec::new();
-            for label in labels {
-                if taken.len() == 3 {
-                    break;
-                }
-                if said.contains(&label.text.as_str()) {
-                    continue;
-                }
-                let tw = self.measure_text(&label.text, 16.0).ceil() as i32;
-                let bw = tw + 14;
-                let bh = 24;
-                let bx = (label.x as f64 * sx - bw as f64 / 2.0)
-                    .round()
-                    .clamp(8.0, (W as i32 - bw - 8) as f64) as i32;
-                let by = (ROAD_Y as f64 + label.y as f64 * sy - bh as f64 / 2.0)
-                    .round()
-                    .clamp(top_min as f64, (bottom_max - bh) as f64) as i32;
-                if taken.iter().any(|&(ox, oy, ow, oh)| {
-                    bx - 5 < ox + ow + 5 && bx + bw + 5 > ox - 5 && by - 4 < oy + oh + 4 && by + bh + 4 > oy - 4
-                }) {
-                    continue;
-                }
-                said.push(&label.text);
-                taken.push((bx, by, bw, bh));
-                let plate = ((label.plate.0 as u32) << 16) | ((label.plate.1 as u32) << 8) | (label.plate.2 as u32);
-                let border = (((label.plate.0.saturating_add(44)) as u32) << 16)
-                    | (((label.plate.1.saturating_add(44)) as u32) << 8)
-                    | ((label.plate.2.saturating_add(44)) as u32);
-                let ink = ((label.ink.0 as u32) << 16) | ((label.ink.1 as u32) << 8) | (label.ink.2 as u32);
-                self.fill_rect(bx, by, bw, bh, plate);
-                self.stroke_rect(bx, by, bw, bh, border);
-                self.draw_text(&label.text, bx + 7, by + 3, 16.0, ink, false);
-            }
-        }
-
-        fn draw_text(&mut self, text: &str, x: i32, y: i32, size: f32, color: u32, right_align: bool) {
-            let scale = PxScale::from(size);
-            let scaled = self.font.as_scaled(scale);
-            let width = self.measure_text(text, size);
-            let mut pen_x = if right_align { x as f32 - width } else { x as f32 };
-            let baseline = y as f32 + scaled.ascent();
-            let mut prev = None;
-            for ch in text.chars() {
-                let g = scaled.glyph_id(ch);
-                if let Some(p) = prev {
-                    pen_x += scaled.kern(p, g);
-                }
-                let glyph = g.with_scale_and_position(scale, ab_glyph::point(pen_x, baseline));
-                if let Some(outlined) = self.font.outline_glyph(glyph) {
-                    let bounds = outlined.px_bounds();
-                    let pixels = &mut self.pixels;
-                    outlined.draw(|gx, gy, cov| {
-                        if cov > 0.35 {
-                            let px = bounds.min.x as i32 + gx as i32;
-                            let py = bounds.min.y as i32 + gy as i32;
-                            if px >= 0 && py >= 0 && (px as usize) < W && (py as usize) < H {
-                                pixels[py as usize * W + px as usize] = color;
-                            }
-                        }
-                    });
-                }
-                pen_x += scaled.h_advance(g);
-                prev = Some(g);
-            }
-        }
-
-        fn blit_world(&mut self, pb: &spinlock_engine::PixelBuffer) {
-            let src_w = pb.w as usize;
-            let src_h = pb.h as usize;
-            for dst_y in 0..ROAD_H {
-                let sy = (dst_y * src_h / ROAD_H).min(src_h - 1);
-                let dst_row = (ROAD_Y + dst_y) * W;
-                let src_row = sy * src_w;
-                for dst_x in 0..W {
-                    let sx = (dst_x * src_w / W).min(src_w - 1);
-                    let px = pb.px[src_row + sx];
-                    self.pixels[dst_row + dst_x] = ((px.0 as u32) << 16) | ((px.1 as u32) << 8) | (px.2 as u32);
-                }
-            }
-        }
-
-        fn draw_rider(&mut self, cx: i32, bottom_y: i32, phase: usize, blink: bool) {
-            // 3x scaled 25x32 rear-view pixel-art cyclist matching spinlock/gui.py
-            let ox = cx - 37;
-            let oy = bottom_y - 96;
-            let s = 3;
-            let left_off = [0, -2, -4, -2][phase % 4];
-            let right_off = [-4, -2, 0, -2][phase % 4];
-            // Tire & seat post
-            self.fill_rect(ox + 10 * s, oy + 17 * s, 5 * s, 13 * s, 0x17232a);
-            self.fill_rect(ox + 12 * s, oy + 23 * s, s, 5 * s, 0x849198);
-            // Legs & shoes
-            for (side, off) in [(-1i32, left_off), (1i32, right_off)] {
-                let lx = 12 + side * 4;
-                self.fill_rect(ox + lx * s, oy + (16 + off / 2) * s, 2 * s, 5 * s, 0x283545);
-                self.fill_rect(ox + lx * s, oy + (20 + off / 2) * s, 2 * s, (4 + off - off / 2).max(2) * s, 0xbf8264);
-                self.fill_rect(ox + (lx - 1) * s, oy + (24 + off) * s, 4 * s, 2 * s, 0xefe8d6);
-            }
-            // Saddle & tail light
-            self.fill_rect(ox + 8 * s, oy + 17 * s, 9 * s, 2 * s, 0x17232a);
-            self.fill_rect(ox + 11 * s, oy + 19 * s, 3 * s, s, if blink { 0xed5143 } else { 0x872f32 });
-            // Torso + helmet sprite
-            const BODY: [&str; 16] = [
-                ".......wwwh......", "......wwvwhh.....", "......whvwhv.....",
-                ".......hnnv......", "......yanaso.....", "....yyoooooss....",
-                "...yyyooooooss...", "..ayyoowwwwooso..", "..aaoyyyyyyossn..",
-                ".aannooooooosnna.", ".an.oyyyyyoss.na.", ".nd.oyooyooss.dn.",
-                "..d..sssssss..d..", ".....gbbbbbs.....", ".....gbbbbbb.....",
-                "......bbdbb......",
-            ];
-            for (y, row) in BODY.iter().enumerate() {
-                for (x, ch) in row.bytes().enumerate() {
-                    let color = match ch {
-                        b'w' => 0xfff3db,
-                        b'h' => 0xcbd3cf,
-                        b'v' => 0x788489,
-                        b'n' => 0xbf8264,
-                        b'a' => 0xf0bf94,
-                        b'o' => 0xed792d,
-                        b's' => 0xba4d25,
-                        b'y' => 0xffac58,
-                        b'b' => 0x283545,
-                        b'd' => 0x17232a,
-                        b'g' => 0x465263,
-                        _ => continue,
-                    };
-                    self.fill_rect(ox + (x as i32 + 4) * s, oy + (y as i32 + 1) * s, s, s, color);
-                }
-            }
-        }
-
-        fn draw_profile(&mut self, route: &Route, distance: f64, x: i32, y: i32, w: i32, h: i32) {
-            self.fill_rect(x, y, w, h, INK);
-            let mut heights = Vec::with_capacity(w as usize);
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for i in 0..w {
-                let e = route.at(route.length * i as f64 / (w - 1).max(1) as f64).elevation;
-                lo = lo.min(e);
-                hi = hi.max(e);
-                heights.push(e);
-            }
-            let span = (hi - lo).max(1.0);
-            for (i, &e) in heights.iter().enumerate() {
-                let top = h - 2 - (((e - lo) * (h - 4) as f64 / span).round() as i32);
-                self.fill_rect(x + i as i32, y + top, 1, h - top, LINE);
-                self.set(x + i as i32, y + top, MINT);
-            }
-            let frac = (distance.rem_euclid(route.length)) / route.length;
-            let mark = x + (frac * (w - 1) as f64).round() as i32;
-            self.fill_rect(mark, y, 2, h, ORANGE);
-        }
-
-        fn draw_frame(&mut self, route: &Route, ride: &Ride, workout: Option<&Workout>, mode: &str, paused: bool, ftp: Option<f64>, crank: f64) {
-            self.clear(INK);
-            // Header
-            for x in [14, 22, 30] {
-                self.fill_rect(x, 12, 4, 12, ORANGE);
-            }
-            self.draw_text("SPINLOCK", 48, 5, 26.0, PAPER, false);
-            self.fill_rect(188, 8, 1, 20, LINE);
-            self.draw_text(&route.name, 200, 9, 18.0, PAPER, false);
-            self.draw_text(mode, W as i32 - 16, 9, 17.0, MINT, true);
-
-            // 3D world
-            let rows = ((ROAD_H as f64 * 320.0) / (2.0 * W as f64)).round() as i64;
-            let (pb, labels) = render_world_landscape_with_labels(route, ride, workout, paused, 320, rows, ftp);
-            self.blit_world(&pb);
-            if route.scenery.is_some() {
-                self.draw_world_labels(&labels, 320, rows, paused || workout.is_some());
-            }
-
-            let phase = if paused { 0 } else { (crank as usize) % 4 };
-            let sway = if !paused && route.at(ride.distance).grade >= 0.06 && ride.watts.unwrap_or(0.0) >= 170.0 {
-                [-2, 0, 2, 0][phase]
+        // Time and distance take the other side, with the slope under the wheels; split over two lines when tight.
+        let (s_lo, s_room) = if ahead { (4, left_room) } else { (right_lo, right_room) };
+        let time_s = clock(ride.elapsed);
+        let dist_s = format!("{:.1}km", ride.distance / 1000.0);
+        let slope = format!("{:+.1}%", grade * 100.0);
+        let slope_color = if grade >= 0.04 { ORANGE } else { PAPER };
+        let trip = format!("{time_s}  {dist_s}  ");
+        let one_w = text_width(&trip, &SMALL) + text_width(&slope, &SMALL);
+        if one_w <= s_room {
+            let x = if ahead { s_lo } else { (page.w - 4 - one_w).max(s_lo) };
+            let end = page.text(&trip, x, y + 4, &SMALL, MUTED);
+            page.text(&slope, end, y + 4, &SMALL, slope_color);
+        } else {
+            let dist_gap = format!("{dist_s} ");
+            let line2_w = text_width(&dist_gap, &SMALL) + text_width(&slope, &SMALL);
+            if ahead {
+                page.text(&time_s, s_lo, page.h - 35, &SMALL, MUTED);
+                let end = page.text(&dist_gap, s_lo, y + 4, &SMALL, MUTED);
+                page.text(&slope, end, y + 4, &SMALL, slope_color);
             } else {
-                0
-            };
-            let blink = !paused && ((ride.elapsed * 3.5) as i64) % 2 == 0;
-            // On a road the rider sits in the right-hand lane; inside a ground plan the view follows the rider's own line.
-            let mut lane = (W / 10) as f64;
-            if let Some(plan) = route.scenery.as_ref().and_then(|s| s.plan.as_ref()) {
-                let at = ride.distance.rem_euclid(route.length);
-                let dist_outside = (plan.start - at).max(at - plan.end).max(0.0);
-                lane *= (dist_outside / 40.0).min(1.0);
-            }
-            self.draw_rider((W / 2) as i32 + lane.round() as i32 + sway, (ROAD_Y + ROAD_H) as i32 - 13, phase, blink);
-
-            // Bottom HUD bar (y=540..600)
-            self.fill_rect(0, 540, W as i32, 60, DECK);
-            self.fill_rect(0, 540, W as i32, 1, LINE);
-
-            let watts_s = ride.watts.map(|v| format!("{} W", v.round() as i64)).unwrap_or_else(|| "-- W".into());
-            let cad_s = ride.cadence.map(|v| format!("{} rpm", v.round() as i64)).unwrap_or_else(|| "-- rpm".into());
-            let hr_s = ride.hr.map(|v| format!("{} bpm", v.round() as i64)).unwrap_or_else(|| "-- bpm".into());
-            let spd_s = format!("{:.1} km/h", ride.speed * 3.6);
-            let dist_s = format!("{:.2} km", ride.distance / 1000.0);
-            let grade_s = format!("{:+.1}%", route.at(ride.distance).grade * 100.0);
-
-            self.draw_text(&watts_s, 18, 548, 22.0, ORANGE, false);
-            self.draw_text(&cad_s, 18, 574, 15.0, MUTED, false);
-            self.draw_text(&hr_s, 125, 550, 18.0, PAPER, false);
-            self.draw_text(&spd_s, 125, 574, 15.0, MUTED, false);
-            self.draw_text(&clock(ride.elapsed), 245, 550, 18.0, PAPER, false);
-            self.draw_text(&format!("{dist_s}  {grade_s}"), 245, 574, 15.0, MINT, false);
-
-            self.draw_profile(route, ride.distance, 430, 556, 200, 28);
-
-            // Buttons: Pause, Finish, Save
-            for (x, label, primary) in [(660, if paused { "Resume" } else { "Pause" }, false), (758, "Finish", true), (856, "Save", false)] {
-                self.fill_rect(x, 552, 88, 36, if primary { ORANGE } else { INK });
-                self.stroke_rect(x, 552, 88, 36, if primary { ORANGE } else { LINE });
-                self.draw_text(label, x + 12, 561, 16.0, if primary { INK } else { PAPER }, false);
-            }
-
-            if paused {
-                self.fill_rect(350, 250, 260, 76, DECK);
-                self.stroke_rect(350, 250, 260, 76, ORANGE);
-                self.draw_text("PAUSED", 480, 262, 26.0, ORANGE, true);
-                self.draw_text("Space: resume  F: finish  Q: save", 366, 298, 14.0, PAPER, false);
+                let right = page.w - 4;
+                page.text_right(&time_s, right, page.h - 35, &SMALL, MUTED);
+                let x2 = (right - line2_w).max(s_lo);
+                let end = page.text(&dist_gap, x2, y + 4, &SMALL, MUTED);
+                page.text(&slope, end, y + 4, &SMALL, slope_color);
             }
         }
+
+        if let Some(plan) = workout {
+            draw_block(page, plan, ride.elapsed);
+        }
+        if let Some(mode) = now.details {
+            page.text(&fit(&route.name, (page.w - 134).max(40)), 4, btn_y + 2, &SMALL, PAPER);
+            let speed = format!("{:.1}km/h  {:.0}m climbed", ride.speed * 3.6, ride.gain);
+            page.text(&speed, 4, btn_y + 16, &SMALL, MUTED);
+            page.text(mode, 4, btn_y + 27, &SMALL, MINT);
+        }
+        if paused {
+            let details_bottom = btn_y + 36;
+            let pause_y = (page.h / 2 - 14).max(details_bottom + 6).min(page.h - 62);
+            page.text_center("PAUSED", pause_y, &BIG, ORANGE);
+            let hint = if page.w >= 250 {
+                "space rides on   F finishes   Q saves for later"
+            } else {
+                "space rides on  F finishes  Q saves"
+            };
+            page.text_center(hint, pause_y + 17, &SMALL, PAPER);
+        }
+    }
+
+    /// The current workout block as a bar filling along the top edge, with the time left and target at its tip.
+    fn draw_block(page: &mut Canvas, workout: &Workout, elapsed: f64) {
+        let step = workout.at(elapsed);
+        let Some(index) = step.index else { return };
+        let duration = workout.steps[index].duration;
+        let tip = (page.w as f64 * (1.0 - step.remaining / duration)).round() as i32;
+        page.dim(0, 0, page.w, 3, 0.5);
+        page.fill(0, 0, tip, 3, ORANGE);
+
+        let left = clock(step.remaining.ceil());
+        let ending = step.remaining <= 10.0;
+        let font = if ending { &BIG } else { &SMALL };
+        let watts = |w: Option<f64>| w.map_or(String::new(), |w| format!(" {}W", w.round()));
+        // A block without a target watt, such as a heart-rate block, keeps its own instruction on screen.
+        let mut note = watts(step.watts.map(|w| w as f64));
+        if note.is_empty() || duration - step.remaining < 6.0 {
+            note = format!("{note} {} {}/{}", step.label, index + 1, workout.steps.len());
+        }
+        let after = match workout.steps.get(index + 1) {
+            Some(next) => format!("then {}{}", next.label, watts(next.start_watts)),
+            None => "then finish".to_string(),
+        };
+        let left_w = text_width(&left, font);
+        let note_room = (page.w - 8 - left_w).min(page.w / 2).max(20);
+        let after = if step.remaining <= 15.0 { fit(&after, (page.w - 8).min(page.w * 2 / 3)) } else { String::new() };
+        let note = fit(&note, note_room);
+        let width = (left_w + text_width(&note, &SMALL)).max(text_width(&after, &SMALL));
+        let x = (tip - width / 2).clamp(4, (page.w - width - 4).max(4));
+        let end = page.text(&left, x, 6, font, PAPER);
+        page.text(&note, end, 6 + font.height - 1 - SMALL.height + i32::from(!ending), &SMALL, ORANGE);
+        page.text(&after, x, 6 + font.height + 1, &SMALL, MUTED);
     }
 
     pub struct GuiRideState<'a> {
@@ -338,291 +207,479 @@ mod gui_impl {
         pub gui_stats: bool,
     }
 
-    pub fn run_gui_ride(state: GuiRideState<'_>) -> Result<bool, String> {
-        // Headless dummy mode for CI smoke tests (`SDL_VIDEODRIVER=dummy`)
-        if matches!(std::env::var("SDL_VIDEODRIVER").as_deref(), Ok("dummy" | "offscreen")) {
-            return run_headless_gui(state);
+    /// Everything on screen that can be clicked, or reached with Tab and pressed with Enter.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Btn {
+        Course(usize),
+        Courses,
+        PrevCourse,
+        NextCourse,
+        Seed,
+        NewSeed,
+        Sensors,
+        Workout,
+        FtpDown,
+        FtpUp,
+        Resume,
+        Start,
+        TrainerRow(usize),
+        TrainerHr,
+        HrRow(usize),
+        ShowAll,
+        More,
+        Connect,
+        Back,
+        Pause,
+        Finish,
+        Save,
+        Done,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Input {
+        Press(Btn),
+        Key(KeyCode),
+        /// The window was closed. `Ui::closed` stays true from here on.
+        Close,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Look {
+        Plain,
+        Primary,
+        /// Shown but not available.
+        Off,
+    }
+
+    /// Height of a button.
+    pub const TALL: i32 = 14;
+
+    /// The one window. Each screen draws a page, then reads input until its next frame.
+    pub struct Ui {
+        event_loop: EventLoop<()>,
+        shell: Shell,
+        _signals: crate::SignalGuard,
+    }
+
+    struct Shell {
+        page: Canvas,
+        /// Window pixels per page pixel.
+        pitch: u32,
+        /// The last scenery shown, dimmed behind the screens that have none.
+        backdrop: Option<Canvas>,
+        window: Option<Rc<Window>>,
+        surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+        problem: Option<String>,
+        cursor: (i32, i32),
+        /// When the rider last moved the mouse or pressed Tab.
+        stirred: Instant,
+        cursor_shown: bool,
+        fullscreen: bool,
+        shift: bool,
+        closed: bool,
+        buttons: Vec<(Btn, [i32; 4])>,
+        focus: Option<Btn>,
+        inputs: VecDeque<Input>,
+    }
+
+    impl Shell {
+        fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+            let attrs = Window::default_attributes()
+                .with_title("Spinlock")
+                .with_inner_size(LogicalSize::new(960.0, 600.0))
+                .with_min_inner_size(LogicalSize::new(MIN_W as f64, MIN_H as f64));
+            // The Linux desktop matches this name to spinlock.desktop to show its icon.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "spinlock", "spinlock");
+            let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
+            let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+            self.surface = Some(softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?);
+            self.window = Some(window);
+            Ok(())
         }
 
-        let fb = Framebuffer::new()?;
-        let event_loop = EventLoop::new().map_err(|e| format!("Could not open display: {e}"))?;
-
-        struct App<'a> {
-            state: GuiRideState<'a>,
-            fb: Framebuffer,
-            window: Option<Rc<Window>>,
-            surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
-            sensors: DemoSensors,
-            control: RideControl<'a>,
-            paused: bool,
-            finished: bool,
-            error: Option<String>,
-            crank: f64,
-            start_clock: Instant,
-            prev_tick: Instant,
-            last_sample: f64,
-            last_time: Option<Timestamp>,
-            end_elapsed: f64,
-            fullscreen: bool,
-            cursor: (f64, f64),
-            stats_start: Instant,
-            stats_frames: u32,
-        }
-
-        impl<'a> App<'a> {
-            fn record(&mut self, now: Instant) {
-                let offset = now.duration_since(self.start_clock).as_secs_f64();
-                let stamp = self.state.origin.add_secs(offset);
-                if self.last_time.is_none_or(|lt| stamp.diff_secs(lt) >= 0.001) {
-                    if let Some(j) = self.state.journal_log.as_deref_mut() {
-                        if let Err(e) = j.append(stamp, self.state.ride, self.state.log.new_segment) {
-                            self.error = Some(e);
-                            return;
-                        }
+        fn present(&mut self) {
+            let (Some(win), Some(surf)) = (self.window.as_ref(), self.surface.as_mut()) else {
+                return;
+            };
+            let size = win.inner_size();
+            let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+                return;
+            };
+            let _ = surf.resize(width, height);
+            if let Ok(mut buf) = surf.buffer_mut() {
+                let (dw, pitch) = (size.width as usize, self.pitch as usize);
+                let row_len = self.page.w as usize;
+                for (y, row) in buf.chunks_exact_mut(dw).enumerate() {
+                    // Between a resize and the next frame the page can be too small for the window.
+                    let from = (y / pitch).min(self.page.h as usize - 1) * row_len;
+                    let source = &self.page.pixels[from..from + row_len];
+                    for (x, to) in row.iter_mut().enumerate() {
+                        *to = source[(x / pitch).min(row_len - 1)];
                     }
-                    if let Err(e) = self.state.log.append(
-                        stamp,
-                        self.state.route.at(self.state.ride.distance),
-                        self.state.ride.watts,
-                        self.state.ride.cadence,
-                        self.state.ride.hr,
-                    ) {
-                        self.error = Some(e);
+                }
+                let _ = buf.present();
+            }
+        }
+
+        fn begin_with(&mut self, grid: fn(u32, u32) -> (u32, i32, i32)) {
+            if let Some(size) = self.window.as_ref().map(|w| w.inner_size()).filter(|s| s.width > 0 && s.height > 0) {
+                let (pitch, w, h) = grid(size.width, size.height);
+                self.pitch = pitch;
+                self.page.resize(w, h);
+            }
+            self.buttons.clear();
+        }
+
+        /// Match the page to the window before drawing a menu or setup screen.
+        fn begin(&mut self) {
+            self.begin_with(Canvas::grid);
+        }
+
+        /// Match the page to the window before drawing a ride frame.
+        fn begin_ride(&mut self) {
+            self.begin_with(Canvas::ride_grid);
+        }
+
+        fn show_cursor(&mut self, shown: bool) {
+            if shown != self.cursor_shown {
+                self.cursor_shown = shown;
+                if let Some(win) = &self.window {
+                    win.set_cursor_visible(shown);
+                }
+            }
+        }
+
+        fn under_cursor(&self) -> Option<Btn> {
+            let (cx, cy) = self.cursor;
+            let hit = |r: &[i32; 4]| cx >= r[0] && cx < r[0] + r[2] && cy >= r[1] && cy < r[1] + r[3];
+            self.buttons.iter().find(|(_, r)| hit(r)).map(|(b, _)| *b)
+        }
+
+        fn move_focus(&mut self) {
+            let count = self.buttons.len();
+            if count > 0 {
+                let at = self.buttons.iter().position(|(b, _)| Some(*b) == self.focus);
+                let next = match (at, self.shift) {
+                    (Some(i), false) => (i + 1) % count,
+                    (Some(i), true) => (i + count - 1) % count,
+                    (None, false) => 0,
+                    (None, true) => count - 1,
+                };
+                self.focus = Some(self.buttons[next].0);
+            }
+        }
+    }
+
+    impl ApplicationHandler for Shell {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.window.is_none() {
+                self.problem = self.open(event_loop).err();
+            }
+        }
+
+        fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.closed = true;
+                    self.inputs.push_back(Input::Close);
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.cursor = ((position.x / self.pitch as f64) as i32, (position.y / self.pitch as f64) as i32);
+                    self.stirred = Instant::now();
+                }
+                WindowEvent::CursorLeft { .. } => self.cursor = (-1, -1),
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                    if let Some(button) = self.under_cursor() {
+                        self.inputs.push_back(Input::Press(button));
+                    }
+                }
+                WindowEvent::ModifiersChanged(mods) => self.shift = mods.state().shift_key(),
+                // Synthetic presses repeat keys that were already down when the window got focus.
+                WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
+                    let PhysicalKey::Code(code) = event.physical_key else { return };
+                    let repeats = matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Backspace | KeyCode::Tab);
+                    if event.repeat && !repeats {
                         return;
                     }
-                    self.last_time = Some(stamp);
-                }
-                self.last_sample = self.state.ride.elapsed;
-            }
-
-            fn toggle_pause(&mut self) {
-                if !self.paused {
-                    if self.last_time.is_some() && self.state.ride.elapsed > self.last_sample + 0.001 {
-                        self.record(self.prev_tick);
-                    }
-                    if let Some(t) = self.state.trainer {
-                        if let Err(e) = t.pause() {
-                            self.error = Some(e);
-                            return;
+                    match code {
+                        KeyCode::F11 => {
+                            self.fullscreen = !self.fullscreen;
+                            if let Some(win) = &self.window {
+                                win.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+                            }
                         }
-                    }
-                    self.state.ride.speed = 0.0;
-                    self.paused = true;
-                } else {
-                    self.control.reset();
-                    self.paused = false;
-                    self.state.log.new_segment = true;
-                }
-                self.prev_tick = Instant::now();
-            }
-
-            fn present(&mut self) {
-                let (Some(win), Some(surf)) = (self.window.as_ref(), self.surface.as_mut()) else {
-                    return;
-                };
-                let size = win.inner_size();
-                if size.width == 0 || size.height == 0 {
-                    return;
-                }
-                let _ = surf.resize(
-                    NonZeroU32::new(size.width).unwrap(),
-                    NonZeroU32::new(size.height).unwrap(),
-                );
-                if let Ok(mut buf) = surf.buffer_mut() {
-                    let dw = size.width as usize;
-                    let dh = size.height as usize;
-                    for y in 0..dh {
-                        let sy = (y * H / dh).min(H - 1);
-                        let src_row = sy * W;
-                        let dst_row = y * dw;
-                        for x in 0..dw {
-                            let sx = (x * W / dw).min(W - 1);
-                            buf[dst_row + x] = self.fb.pixels[src_row + sx];
+                        KeyCode::Tab => {
+                            self.stirred = Instant::now();
+                            self.move_focus();
                         }
+                        KeyCode::Enter | KeyCode::NumpadEnter => {
+                            if let Some(button) = self.focus.filter(|f| self.buttons.iter().any(|(b, _)| b == f)) {
+                                self.inputs.push_back(Input::Press(button));
+                            } else {
+                                self.inputs.push_back(Input::Key(KeyCode::Enter));
+                            }
+                        }
+                        _ => self.inputs.push_back(Input::Key(code)),
                     }
-                    let _ = buf.present();
+                }
+                WindowEvent::RedrawRequested => self.present(),
+                _ => {}
+            }
+        }
+    }
+
+    impl Ui {
+        pub fn open() -> Result<Self, String> {
+            let shell = Shell {
+                page: Canvas::new(),
+                pitch: 1,
+                backdrop: None,
+                window: None,
+                surface: None,
+                problem: None,
+                cursor: (-1, -1),
+                stirred: Instant::now(),
+                cursor_shown: true,
+                fullscreen: false,
+                shift: false,
+                closed: false,
+                buttons: Vec::new(),
+                focus: None,
+                inputs: VecDeque::new(),
+            };
+            let event_loop = EventLoop::new().map_err(|e| format!("Could not open display: {e}"))?;
+            let mut ui = Self { event_loop, shell, _signals: crate::SignalGuard::install() };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.shell.window.is_none() {
+                ui.event_loop.pump_app_events(Some(FRAME), &mut ui.shell);
+                if let Some(problem) = ui.shell.problem.take() {
+                    return Err(format!("Could not open the window: {problem}"));
+                }
+                if Instant::now() > deadline {
+                    return Err("Could not open the window.".into());
+                }
+            }
+            Ok(ui)
+        }
+
+        /// True once the rider closes the window or a signal asks Spinlock to stop.
+        pub fn closed(&self) -> bool {
+            self.shell.closed || crate::interrupted()
+        }
+
+        pub fn set_focus(&mut self, button: Option<Btn>) {
+            self.shell.focus = button;
+        }
+
+        pub fn focus(&self) -> Option<Btn> {
+            self.shell.focus
+        }
+
+        /// The button under the mouse.
+        pub fn hovered(&self) -> Option<Btn> {
+            self.shell.under_cursor()
+        }
+
+        /// Start a page that shows scenery everywhere.
+        pub fn scene(&mut self) -> &mut Canvas {
+            self.shell.begin();
+            self.shell.show_cursor(true);
+            &mut self.shell.page
+        }
+
+        /// Keep the scenery just drawn as the backdrop of the screens that follow.
+        pub fn keep_backdrop(&mut self) {
+            let Canvas { w, h, ref pixels } = self.shell.page;
+            self.shell.backdrop = Some(Canvas { w, h, pixels: pixels.clone() });
+        }
+
+        /// Start a page of text over the dimmed backdrop.
+        pub fn page(&mut self) -> &mut Canvas {
+            self.shell.begin();
+            self.shell.show_cursor(true);
+            let page = &mut self.shell.page;
+            match &self.shell.backdrop {
+                Some(back) if (back.w, back.h) == (page.w, page.h) => {
+                    page.pixels.copy_from_slice(&back.pixels);
+                    page.dim(0, 0, page.w, page.h, 0.78);
+                }
+                _ => page.fill(0, 0, page.w, page.h, INK),
+            }
+            page
+        }
+
+        /// The page being drawn.
+        pub fn canvas(&mut self) -> &mut Canvas {
+            &mut self.shell.page
+        }
+
+        /// Make a box pressable. True while the mouse or keyboard focus is on it.
+        pub fn hotspot(&mut self, button: Btn, rect: [i32; 4]) -> bool {
+            self.shell.buttons.push((button, rect));
+            self.shell.focus == Some(button) || self.shell.under_cursor() == Some(button)
+        }
+
+        /// A labelled plate, `w` wide.
+        pub fn button(&mut self, button: Btn, x: i32, y: i32, w: i32, label: &str, look: Look) {
+            let lit = look != Look::Off && self.hotspot(button, [x, y, w, TALL]);
+            let page = &mut self.shell.page;
+            let ink = match look {
+                Look::Primary => {
+                    page.fill(x, y, w, TALL, if lit { PAPER } else { ORANGE });
+                    INK
+                }
+                Look::Plain => {
+                    page.dim(x, y, w, TALL, 0.7);
+                    if lit { ORANGE } else { PAPER }
+                }
+                Look::Off => {
+                    page.dim(x, y, w, TALL, 0.7);
+                    SHADE
+                }
+            };
+            let label = fit(label, w - 4);
+            page.plain(&label, x + (w - text_width(&label, &SMALL)) / 2, y + 3, &SMALL, ink);
+        }
+
+        /// Show the page.
+        pub fn show(&mut self) {
+            self.shell.present();
+        }
+
+        /// The next click or key press, or None once `until` has passed.
+        pub fn next(&mut self, until: Instant) -> Option<Input> {
+            loop {
+                if let Some(input) = self.shell.inputs.pop_front() {
+                    return Some(input);
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                self.event_loop.pump_app_events(Some(left), &mut self.shell);
+                if left.is_zero() {
+                    return self.shell.inputs.pop_front();
                 }
             }
         }
 
-        impl<'a> ApplicationHandler for App<'a> {
-            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-                if self.window.is_none() {
-                    let attrs = Window::default_attributes()
-                        .with_title("Spinlock")
-                        .with_inner_size(LogicalSize::new(W as f64, H as f64));
-                    if let Ok(w) = event_loop.create_window(attrs) {
-                        let rc = Rc::new(w);
-                        if let Ok(ctx) = softbuffer::Context::new(rc.clone()) {
-                            if let Ok(surf) = softbuffer::Surface::new(&ctx, rc.clone()) {
-                                self.surface = Some(surf);
-                            }
-                        }
-                        self.window = Some(rc);
-                    }
-                }
-            }
-
-            fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-                match event {
-                    WindowEvent::CloseRequested => {
-                        self.finished = false;
-                        event_loop.exit();
-                    }
-                    WindowEvent::CursorMoved { position, .. } => {
-                        self.cursor = (position.x, position.y);
-                    }
-                    WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                        if let Some(win) = &self.window {
-                            let sz = win.inner_size();
-                            if sz.width > 0 && sz.height > 0 {
-                                let gx = self.cursor.0 * W as f64 / sz.width as f64;
-                                let gy = self.cursor.1 * H as f64 / sz.height as f64;
-                                if (552.0..=588.0).contains(&gy) {
-                                    if (660.0..=748.0).contains(&gx) {
-                                        self.toggle_pause();
-                                        if self.error.is_some() {
-                                            event_loop.exit();
-                                        }
-                                    } else if (758.0..=846.0).contains(&gx) {
-                                        self.finished = true;
-                                        event_loop.exit();
-                                    } else if (856.0..=944.0).contains(&gx) {
-                                        self.finished = false;
-                                        event_loop.exit();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                        if let PhysicalKey::Code(code) = event.physical_key {
-                            match code {
-                                KeyCode::Space | KeyCode::KeyP | KeyCode::Escape => {
-                                    self.toggle_pause();
-                                    if self.error.is_some() {
-                                        event_loop.exit();
-                                    }
-                                }
-                                KeyCode::KeyF => {
-                                    self.finished = true;
-                                    event_loop.exit();
-                                }
-                                KeyCode::KeyQ => {
-                                    self.finished = false;
-                                    event_loop.exit();
-                                }
-                                KeyCode::F11 => {
-                                    self.fullscreen = !self.fullscreen;
-                                    if let Some(win) = &self.window {
-                                        win.set_fullscreen(if self.fullscreen {
-                                            Some(Fullscreen::Borderless(None))
-                                        } else {
-                                            None
-                                        });
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    WindowEvent::RedrawRequested => {
-                        self.present();
-                    }
-                    _ => {}
-                }
-            }
-
-            fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-                if event_loop.exiting() {
+        /// Show a message until it is dismissed.
+        pub fn notice(&mut self, title: &str, detail: &str, button: &str) {
+            self.shell.inputs.clear();
+            self.set_focus(Some(Btn::Done));
+            while !self.closed() {
+                let page = self.page();
+                page.message(title, detail);
+                let (w, h) = (page.w, page.h);
+                self.button(Btn::Done, w - 82, h - 26, 66, button, Look::Primary);
+                self.show();
+                if matches!(self.next(Instant::now() + FRAME * 3), Some(Input::Press(Btn::Done) | Input::Key(KeyCode::Escape))) {
                     return;
                 }
-                if crate::interrupted() {
-                    self.finished = false;
-                    event_loop.exit();
-                    return;
-                }
-                if self.error.is_some() {
-                    event_loop.exit();
-                    return;
-                }
-                if let Some(reason) = self.state.trainer.and_then(Trainer::stop_reason) {
-                    self.error = Some(reason);
-                    event_loop.exit();
-                    return;
-                }
-                let now = Instant::now();
-                let dt = now.duration_since(self.prev_tick).as_secs_f64().min(1.0);
-                if dt < 1.0 / 30.0 {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(self.prev_tick + Duration::from_millis(33)));
-                    return;
-                }
-                self.prev_tick = now;
-
-                let step = self.state.workout.map(|w| w.at(self.state.ride.elapsed));
-                let grade = self.state.route.at(self.state.ride.distance).grade;
-                let mode_str = if self.paused {
-                    "PAUSED".to_string()
-                } else {
-                    let (mode, target) = match self.control.apply(step.as_ref(), grade, self.state.ride.elapsed) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            self.error = Some(e);
-                            event_loop.exit();
-                            return;
-                        }
-                    };
-                    let telemetry = match self.state.trainer {
-                        Some(t) => t.telemetry(),
-                        None => self.sensors.read(self.state.ride.elapsed, dt, target.map(|v| v as f64), grade),
-                    };
-                    if self.last_time.is_none() {
-                        (self.state.ride.watts, self.state.ride.cadence, self.state.ride.hr) = telemetry;
-                        self.record(now);
-                    }
-                    self.state.ride.tick_with_cda(self.state.route, self.state.mass, dt, telemetry, self.state.cda);
-                    self.crank = (self.crank + dt * self.state.ride.cadence.unwrap_or(0.0) / 15.0) % 4.0;
-                    if self.state.ride.elapsed - self.last_sample >= 1.0 {
-                        self.record(now);
-                        if self.error.is_some() {
-                            event_loop.exit();
-                            return;
-                        }
-                    }
-                    if self.state.ride.elapsed >= self.end_elapsed {
-                        self.finished = self.state.workout.is_some_and(|w| self.state.ride.elapsed >= w.duration());
-                        event_loop.exit();
-                    }
-                    let src = if self.state.trainer.is_some() { "LIVE" } else { "DEMO" };
-                    format!("{src} / {mode}")
-                };
-
-                self.fb.draw_frame(
-                    self.state.route,
-                    self.state.ride,
-                    self.state.workout,
-                    &mode_str,
-                    self.paused,
-                    self.state.ftp,
-                    self.crank,
-                );
-                self.present();
-                if self.state.gui_stats {
-                    self.stats_frames += 1;
-                    let sdt = now.duration_since(self.stats_start).as_secs_f64();
-                    if sdt >= 5.0 {
-                        println!("{:.1} FPS", self.stats_frames as f64 / sdt);
-                        self.stats_frames = 0;
-                        self.stats_start = now;
-                    }
-                }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(33)));
             }
         }
 
+        /// Run `work` on its own thread under a message. None if the rider presses Esc or closes the window first.
+        /// Esc sets `cancel` and waits for the work to stop; without one the work carries on by itself. A closed
+        /// window always sees the work through, so that it never ends halfway.
+        pub fn wait<T: Send + 'static>(
+            &mut self,
+            title: &str,
+            detail: &str,
+            cancel: Option<Arc<AtomicBool>>,
+            work: impl FnOnce() -> T + Send + 'static,
+        ) -> Option<T> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(work());
+            });
+            let began = Instant::now();
+            let mut stopping = false;
+            while !self.closed() {
+                match rx.try_recv() {
+                    Ok(done) => return Some(done).filter(|_| !stopping),
+                    Err(TryRecvError::Disconnected) => return None,
+                    Err(TryRecvError::Empty) => {}
+                }
+                let dots = ".".repeat(1 + (began.elapsed().as_millis() / 400 % 3) as usize);
+                let (title, detail) = if stopping { ("Cancelling", "Disconnecting the sensors.") } else { (title, detail) };
+                self.page().message(&format!("{title}{dots}"), detail);
+                self.show();
+                if self.next(Instant::now() + FRAME * 2) == Some(Input::Key(KeyCode::Escape)) {
+                    cancel.as_ref()?.store(true, Ordering::Relaxed);
+                    stopping = true;
+                }
+            }
+            if let Some(cancel) = cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            // Wayland cannot hide a window, so let go of it.
+            self.shell.surface = None;
+            self.shell.window = None;
+            while let Err(TryRecvError::Empty) = rx.try_recv() {
+                self.event_loop.pump_app_events(Some(FRAME), &mut self.shell);
+            }
+            None
+        }
+    }
+
+    /// True when there is a screen to open a window on.
+    pub fn available() -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            true
+        }
+    }
+
+    /// True when `SDL_VIDEODRIVER` asks for a ride without a window.
+    pub fn headless() -> bool {
+        matches!(std::env::var("SDL_VIDEODRIVER").as_deref(), Ok("dummy" | "offscreen"))
+    }
+
+    /// Where the ride was last written to its files.
+    struct Written {
+        start_clock: Instant,
+        last_sample: f64,
+        last_time: Option<Timestamp>,
+    }
+
+    impl Written {
+        fn record(&mut self, state: &mut GuiRideState<'_>, now: Instant) -> Result<(), String> {
+            let stamp = state.origin.add_secs(now.duration_since(self.start_clock).as_secs_f64());
+            if self.last_time.is_none_or(|lt| stamp.diff_secs(lt) >= 0.001) {
+                if let Some(j) = state.journal_log.as_deref_mut() {
+                    j.append(stamp, state.ride, state.log.new_segment)?;
+                }
+                state.log.append(
+                    stamp,
+                    state.route.at(state.ride.distance),
+                    state.ride.watts,
+                    state.ride.cadence,
+                    state.ride.hr,
+                )?;
+                self.last_time = Some(stamp);
+            }
+            self.last_sample = state.ride.elapsed;
+            Ok(())
+        }
+
+        /// Write what was ridden since the last sample.
+        fn flush(&mut self, state: &mut GuiRideState<'_>, now: Instant) -> Result<(), String> {
+            if self.last_time.is_some() && state.ride.elapsed > self.last_sample + 0.001 {
+                self.record(state, now)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Ride until Finish, Save or the end of the workout. True when the ride is finished.
+    pub fn run_gui_ride(ui: &mut Ui, mut state: GuiRideState<'_>) -> Result<bool, String> {
         let end_elapsed = (state.ride.elapsed + state.duration.unwrap_or(f64::INFINITY))
             .min(state.workout.map_or(f64::INFINITY, Workout::duration));
-        let trainer = state.trainer;
         let mut sensors = DemoSensors::default();
         if let Some(w) = state.ride.watts {
             sensors.power = w;
@@ -630,89 +687,169 @@ mod gui_impl {
                 sensors.pulse = h;
             }
         }
-        let now = Instant::now();
-        let mut app = App {
-            state,
-            fb,
-            window: None,
-            surface: None,
-            sensors,
-            control: RideControl::new(trainer),
-            paused: false,
-            finished: false,
-            error: None,
-            crank: 0.0,
-            start_clock: now,
-            prev_tick: now,
-            last_sample: f64::NEG_INFINITY,
-            last_time: None,
-            end_elapsed,
-            fullscreen: false,
-            cursor: (0.0, 0.0),
-            stats_start: now,
-            stats_frames: 0,
+        let mut control = RideControl::new(state.trainer);
+        let mut paused = false;
+        let mut crank = 0.0;
+        let start = Instant::now();
+        let mut written = Written { start_clock: start, last_sample: f64::NEG_INFINITY, last_time: None };
+        let mut prev_tick = start;
+        let mut stats = (start, 0u32);
+        ui.set_focus(None);
+        ui.shell.stirred = start;
+
+        let outcome = 'ride: loop {
+            let now = Instant::now();
+            let dt = now.duration_since(prev_tick).as_secs_f64().min(1.0);
+            prev_tick = now;
+            if ui.closed() {
+                break Ok(false);
+            }
+            if let Some(reason) = state.trainer.and_then(Trainer::stop_reason) {
+                break Err(format!("{reason} The ride is saved. Wake the trainer and choose Resume to reconnect and carry on."));
+            }
+
+            let mode = if paused {
+                "PAUSED".to_string()
+            } else {
+                let step = state.workout.map(|w| w.at(state.ride.elapsed));
+                let grade = state.route.at(state.ride.distance).grade;
+                let (mode, target) = match control.apply(step.as_ref(), grade, state.ride.elapsed) {
+                    Ok(applied) => applied,
+                    Err(problem) => break Err(format!("The trainer stopped taking commands. The ride is saved. {problem}")),
+                };
+                let telemetry = match state.trainer {
+                    Some(t) => t.telemetry(),
+                    None => sensors.read(state.ride.elapsed, dt, target.map(|v| v as f64), grade),
+                };
+                if written.last_time.is_none() {
+                    (state.ride.watts, state.ride.cadence, state.ride.hr) = telemetry;
+                    if let Err(problem) = written.record(&mut state, now) {
+                        break Err(problem);
+                    }
+                }
+                state.ride.tick_with_cda(state.route, state.mass, dt, telemetry, state.cda);
+                crank = (crank + dt * state.ride.cadence.unwrap_or(0.0) / 15.0) % 4.0;
+                if state.ride.elapsed - written.last_sample >= 1.0 {
+                    if let Err(problem) = written.record(&mut state, now) {
+                        break Err(problem);
+                    }
+                }
+                if state.ride.elapsed >= end_elapsed {
+                    break Ok(state.workout.is_some_and(|w| state.ride.elapsed >= w.duration()));
+                }
+                format!("{} / {mode}", if state.trainer.is_some() { "LIVE" } else { "DEMO" })
+            };
+
+            let details = paused || ui.shell.stirred.elapsed() < LINGER;
+            ui.shell.begin_ride();
+            ui.shell.show_cursor(details);
+            draw_ride(&mut ui.shell.page, &Moment {
+                route: state.route,
+                ride: state.ride,
+                workout: state.workout,
+                ftp: state.ftp,
+                paused,
+                crank,
+                details: details.then_some(&mode),
+            });
+            if details {
+                let right = ui.shell.page.w - 4;
+                let btn_y = if state.workout.is_some() { 30 } else { 10 };
+                ui.button(Btn::Pause, right - 122, btn_y, 40, if paused { "Resume" } else { "Pause" }, Look::Plain);
+                ui.button(Btn::Finish, right - 80, btn_y, 40, "Finish", Look::Primary);
+                ui.button(Btn::Save, right - 38, btn_y, 38, "Save", Look::Plain);
+            }
+            ui.show();
+            if state.gui_stats {
+                stats.1 += 1;
+                let seconds = now.duration_since(stats.0).as_secs_f64();
+                if seconds >= 5.0 {
+                    println!("{:.1} FPS", stats.1 as f64 / seconds);
+                    stats = (now, 0);
+                }
+            }
+
+            while let Some(input) = ui.next(now + FRAME) {
+                match input {
+                    Input::Press(Btn::Finish) | Input::Key(KeyCode::KeyF) => break 'ride Ok(true),
+                    Input::Press(Btn::Save) | Input::Key(KeyCode::KeyQ) | Input::Close => break 'ride Ok(false),
+                    Input::Press(Btn::Pause) | Input::Key(KeyCode::Space | KeyCode::KeyP | KeyCode::Escape) => {
+                        if paused {
+                            control.reset();
+                            state.log.new_segment = true;
+                        } else {
+                            if let Err(problem) = written.flush(&mut state, prev_tick) {
+                                break 'ride Err(problem);
+                            }
+                            if let Some(Err(problem)) = state.trainer.map(Trainer::pause) {
+                                break 'ride Err(format!("The trainer stopped taking commands. The ride is saved. {problem}"));
+                            }
+                            state.ride.speed = 0.0;
+                        }
+                        paused = !paused;
+                        prev_tick = Instant::now();
+                    }
+                    _ => {}
+                }
+            }
         };
-        event_loop.run_app(&mut app).map_err(|e| format!("GUI loop failed: {e}"))?;
-        if app.last_time.is_some() && app.state.ride.elapsed > app.last_sample + 0.001 {
-            app.record(app.prev_tick);
-        }
-        if let Some(err) = app.error {
-            return Err(err);
-        }
-        Ok(app.finished)
+        let flushed = written.flush(&mut state, prev_tick);
+        let outcome = outcome.and_then(|finished| flushed.map(|()| finished));
+        ui.shell.begin();
+        ui.shell.page.world(state.route, state.ride, None, true, None);
+        ui.keep_backdrop();
+        outcome
     }
 
-    fn run_headless_gui(mut state: GuiRideState<'_>) -> Result<bool, String> {
-        let mut fb = Framebuffer::new()?;
+    /// Ride without a window, for smoke tests with `SDL_VIDEODRIVER=dummy`.
+    pub fn run_headless_gui(mut state: GuiRideState<'_>) -> Result<bool, String> {
+        let mut page = Canvas::new();
+        page.resize(RIDE_W, RIDE_H);
         let mut sensors = DemoSensors::default();
         let mut control = RideControl::new(state.trainer);
-        let default_dur = if state.workout.is_some() { f64::INFINITY } else { 1.0 };
-        let end_elapsed = (state.ride.elapsed + state.duration.unwrap_or(default_dur))
+        let unasked = if state.workout.is_some() { f64::INFINITY } else { 1.0 };
+        let end_elapsed = (state.ride.elapsed + state.duration.unwrap_or(unasked))
             .min(state.workout.map_or(f64::INFINITY, Workout::duration));
         let start_clock = Instant::now();
         let mut prev = start_clock;
-        let mut last_sample = f64::NEG_INFINITY;
-        let mut last_time: Option<Timestamp> = None;
+        let mut written = Written { start_clock, last_sample: f64::NEG_INFINITY, last_time: None };
         let mut crank = 0.0;
-
-        let flush_partial = |state: &mut GuiRideState<'_>, prev: Instant, last_time: Option<Timestamp>, last_sample: f64| {
-            if last_time.is_some() && state.ride.elapsed > last_sample + 0.001 {
-                let stamp = state.origin.add_secs(prev.duration_since(start_clock).as_secs_f64());
-                if let Some(j) = state.journal_log.as_deref_mut() {
-                    let _ = j.append(stamp, state.ride, state.log.new_segment);
-                }
-                let _ = state.log.append(stamp, state.route.at(state.ride.distance), state.ride.watts, state.ride.cadence, state.ride.hr);
-            }
-        };
 
         loop {
             if crate::interrupted() {
-                flush_partial(&mut state, prev, last_time, last_sample);
+                written.flush(&mut state, prev)?;
                 return Ok(false);
             }
             if let Some(reason) = state.trainer.and_then(Trainer::stop_reason) {
-                flush_partial(&mut state, prev, last_time, last_sample);
+                written.flush(&mut state, prev)?;
                 return Err(reason);
             }
             let step = state.workout.map(|w| w.at(state.ride.elapsed));
             let grade = state.route.at(state.ride.distance).grade;
-            let (mode, target) = control.apply(step.as_ref(), grade, state.ride.elapsed)?;
-            if last_time.is_none() {
+            let (mode, target) = match control.apply(step.as_ref(), grade, state.ride.elapsed) {
+                Ok(applied) => applied,
+                Err(problem) => {
+                    written.flush(&mut state, prev)?;
+                    return Err(problem);
+                }
+            };
+            if written.last_time.is_none() {
                 let t = match state.trainer {
                     Some(tr) => tr.telemetry(),
                     None => sensors.read(0.0, 0.0, target.map(|v| v as f64), grade),
                 };
                 (state.ride.watts, state.ride.cadence, state.ride.hr) = t;
-                let stamp = state.origin;
-                if let Some(j) = state.journal_log.as_deref_mut() {
-                    j.append(stamp, state.ride, state.log.new_segment)?;
-                }
-                state.log.append(stamp, state.route.at(state.ride.distance), state.ride.watts, state.ride.cadence, state.ride.hr)?;
-                last_time = Some(stamp);
-                last_sample = state.ride.elapsed;
+                written.record(&mut state, start_clock)?;
             }
-            let src = if state.trainer.is_some() { "LIVE" } else { "DEMO" };
-            fb.draw_frame(state.route, state.ride, state.workout, &format!("{src} / {mode}"), false, state.ftp, crank);
+            draw_ride(&mut page, &Moment {
+                route: state.route,
+                ride: state.ride,
+                workout: state.workout,
+                ftp: state.ftp,
+                paused: false,
+                crank,
+                details: Some(mode),
+            });
             std::thread::sleep(Duration::from_millis(33));
             let now = Instant::now();
             let dt = now.duration_since(prev).as_secs_f64().min(end_elapsed - state.ride.elapsed).clamp(0.0, 1.0);
@@ -723,19 +860,52 @@ mod gui_impl {
             };
             state.ride.tick_with_cda(state.route, state.mass, dt, telemetry, state.cda);
             crank = (crank + dt * state.ride.cadence.unwrap_or(0.0) / 15.0) % 4.0;
-            if state.ride.elapsed - last_sample >= 1.0 || state.ride.elapsed >= end_elapsed {
-                let stamp = state.origin.add_secs(now.duration_since(start_clock).as_secs_f64());
-                if last_time.is_none_or(|lt| stamp.diff_secs(lt) >= 0.001) {
-                    if let Some(j) = state.journal_log.as_deref_mut() {
-                        j.append(stamp, state.ride, state.log.new_segment)?;
-                    }
-                    state.log.append(stamp, state.route.at(state.ride.distance), state.ride.watts, state.ride.cadence, state.ride.hr)?;
-                    last_time = Some(stamp);
-                }
-                last_sample = state.ride.elapsed;
+            if state.ride.elapsed - written.last_sample >= 1.0 || state.ride.elapsed >= end_elapsed {
+                written.record(&mut state, now)?;
             }
             if state.ride.elapsed >= end_elapsed {
                 return Ok(state.workout.is_some_and(|w| state.ride.elapsed >= w.duration()));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::Path;
+        use spinlock_engine::terrain::make_route;
+
+        #[test]
+        fn ride_display_fits_narrow_tall_and_ultrawide_with_long_values() {
+            let workout = Workout::intervals(230.0);
+            for key in ["kerber", "late-for-class"] {
+                let route = make_route(Path::new(""), key, 425).unwrap();
+                for (w, h) in [(RIDE_W, RIDE_H), (350, 500), (366, 155)] {
+                    let mut page = Canvas::new();
+                    page.resize(w, h);
+                    for dist_frac in [0.15, 0.85] {
+                        for (elapsed, paused) in [(4123.0, false), (295.0, true)] {
+                            let ride = Ride {
+                                elapsed,
+                                distance: 120_000.0 + route.length * dist_frac,
+                                speed: 9.8,
+                                gain: 1234.0,
+                                watts: Some(325.0),
+                                hr: Some(185.0),
+                                cadence: Some(105.0),
+                            };
+                            draw_ride(&mut page, &Moment {
+                                route: &route,
+                                ride: &ride,
+                                workout: Some(&workout),
+                                ftp: Some(230.0),
+                                paused,
+                                crank: 1.0,
+                                details: Some("LIVE / ERG 230W"),
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -748,6 +918,8 @@ mod gui_impl {
     use crate::journal::JournalWriter;
     use crate::time_util::Timestamp;
     use spinlock_engine::{Ride, Route, Workout};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     pub struct GuiRideState<'a> {
         pub route: &'a Route,
@@ -764,9 +936,22 @@ mod gui_impl {
         pub gui_stats: bool,
     }
 
-    pub fn run_gui_ride(_state: GuiRideState<'_>) -> Result<bool, String> {
-        Err("This build was compiled without GUI support (enable the 'gui' feature).".into())
+    const MISSING: &str = "This build was compiled without GUI support (enable the 'gui' feature).";
+
+    pub struct Ui;
+
+    impl Ui {
+        pub fn open() -> Result<Self, String> { Err(MISSING.into()) }
+        pub fn closed(&self) -> bool { true }
+        pub fn wait<T: Send + 'static>(&mut self, _title: &str, _detail: &str, _cancel: Option<Arc<AtomicBool>>, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+            Some(work())
+        }
     }
+
+    pub fn available() -> bool { false }
+    pub fn headless() -> bool { false }
+    pub fn run_gui_ride(_ui: &mut Ui, _state: GuiRideState<'_>) -> Result<bool, String> { Err(MISSING.into()) }
+    pub fn run_headless_gui(_state: GuiRideState<'_>) -> Result<bool, String> { Err(MISSING.into()) }
 }
 
-pub use gui_impl::{run_gui_ride, GuiRideState};
+pub use gui_impl::*;

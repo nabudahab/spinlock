@@ -3,11 +3,12 @@
 `native/` holds the entire pure-Rust Spinlock workspace (`native/Cargo.toml`):
 
 - `engine/` (`spinlock-engine`): course and scenery loaders (embedding `data/*.csv.gz`, including
-  `data/plans.csv.gz`), rolling-route generator, cycling physics (implicit backward-Euler
+  `data/plans.csv.gz`), random-route generator, cycling physics (implicit backward-Euler
   integration), workout state machine, pixel-art 3D world and sprites, world labels, and terminal
   half-block/plain-ASCII renderer. It has no external dependencies.
-- `app/` (`spinlock`): the standalone CLI, raw-mode terminal UI (`tui.rs`), 960×600 pixel-art GUI
-  (`gui.rs`, using `winit`, `softbuffer`, and `ab_glyph`), FTMS/HR Bluetooth client (`bluetooth.rs`,
+- `app/` (`spinlock`): the standalone CLI, raw-mode terminal UI (`tui.rs`), pixel-art GUI
+  (`gui.rs` for the window and ride, `setup.rs` for the course menu, ride setup and sensors, `canvas.rs` for drawing and
+  `font.rs` for the bitmap fonts, using `winit` and `softbuffer`), screen keep-awake (`awake.rs`), FTMS/HR Bluetooth client (`bluetooth.rs`,
   using `btleplug`), config and single-instance lock (`config.rs`), `VirtualRide` GPX writer
   (`gpx.rs`), binary `.spin` ride journal (`journal.rs`), ZWO/FIT workout loaders (`workouts.rs`),
   and Strava OAuth/upload client (`strava.rs`).
@@ -37,11 +38,11 @@ From the repository root:
 cargo build --release --manifest-path native/Cargo.toml --bin spinlock
 ```
 
-This produces `native/target/release/spinlock` (about 3.6 MB with LTO and stripping). Optional
+This produces `native/target/release/spinlock` (about 4.5 MB with LTO and stripping). Optional
 features in `native/app/Cargo.toml`:
 
 - `ble` (default): Bluetooth smart trainer and HR monitor support via `btleplug`.
-- `gui` (default): 960×600 pixel-art window via `winit`, `softbuffer`, and `ab_glyph`.
+- `gui` (default): pixel-art window via `winit` and `softbuffer`.
 
 Build without them using `--no-default-features` and re-enable only what you need (for example
 `--no-default-features --features ble` for a headless terminal-only build).
@@ -49,8 +50,9 @@ Build without them using `--no-default-features` and re-enable only what you nee
 ## Run
 
 ```sh
-./native/target/release/spinlock                                 # interactive start screen
-./native/target/release/spinlock --gui --demo --route kerber     # pixel-art ride window
+./native/target/release/spinlock                                 # window with the course menu
+./native/target/release/spinlock --terminal                      # terminal start screen
+./native/target/release/spinlock --gui --demo --route kerber     # straight into a windowed ride
 ./native/target/release/spinlock --demo --route nicotine         # terminal 3D ride
 ```
 
@@ -61,7 +63,7 @@ without Bluetooth or recording:
 cargo run --release --manifest-path native/Cargo.toml --bin spinlock-native -- frame nicotine 5200 120x30 --rgb
 cargo run --release --manifest-path native/Cargo.toml --bin spinlock-native -- frame kerber 1200 100x30 --plain --workout
 cargo run --release --manifest-path native/Cargo.toml --bin spinlock-native -- bench
-cargo run --release --manifest-path native/Cargo.toml --bin spinlock-native -- demo urban-sprawl --workout
+cargo run --release --manifest-path native/Cargo.toml --bin spinlock-native -- demo late-for-class --workout
 ```
 
 Set `SPINLOCK_DATA` to load course tables from an alternate directory instead of the embedded
@@ -86,7 +88,7 @@ publishes the five archives as a GitHub release using `native/release/README.md`
 ## Engine arithmetic notes
 
 `engine/` preserves CPython-compatible arithmetic (`pymath.rs`, `pyrandom.rs`) so deterministic
-rolling routes, sprites, caches, and world frames stay reproducible:
+random routes, sprites, caches, and world frames stay reproducible:
 
 - `round()` rounds ties to even.
 - `//` and `%` floor for integers and floats alike.

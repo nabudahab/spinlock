@@ -1,12 +1,19 @@
 //! Spinlock: standalone native indoor cycling world for Bluetooth smart trainers.
 #![allow(dead_code)]
 
+mod awake;
 mod bluetooth;
+#[cfg(feature = "gui")]
+mod canvas;
 mod config;
+#[cfg(feature = "gui")]
+mod font;
 mod gpx;
 mod gui;
 mod journal;
 mod json;
+#[cfg(feature = "gui")]
+mod setup;
 mod strava;
 mod time_util;
 mod tui;
@@ -15,6 +22,7 @@ mod workouts;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -92,12 +100,13 @@ use crate::workouts::{load_workout, MAX_WATTS};
 
 const TAGLINE: &str = "Ride real Indiana roads on a smart trainer.";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Args {
     demo: bool,
     trainer: Option<String>,
     scan: bool,
     gui: bool,
+    terminal: bool,
     gui_stats: bool,
     hr: Option<String>,
     route: String,
@@ -122,16 +131,19 @@ fn print_help() {
     let courses: Vec<&str> = COURSES.iter().map(|(k, _)| *k).collect();
     println!(
         "usage: spinlock [OPTIONS]\n\n\
-         Spinlock: {TAGLINE}\n\n\
+         Spinlock: {TAGLINE}\n\
+         Without options it opens the course menu window, or the terminal menu if there is no screen.\n\n\
          options:\n\
          \x20 --demo                       ride with simulated trainer and HR data\n\
          \x20 --trainer NAME_OR_ADDRESS    connect to this FTMS smart trainer\n\
          \x20 --scan                       list nearby Bluetooth devices and exit\n\
-         \x20 --gui                        open the pixel-art cycling window\n\
+         \x20 --gui                        open the window: on the course menu, or straight into a ride\n\
+         \x20                              with --demo, --trainer or --resume\n\
+         \x20 --terminal                   open the terminal menu\n\
          \x20 --gui-stats                  print GUI frame rate every five seconds\n\
          \x20 --hr NAME_OR_ADDRESS         pair a separate heart-rate monitor\n\
          \x20 --route COURSE               course ({}) [default: kerber]\n\
-         \x20 --seed INT                   reproduce a generated rolling route\n\
+         \x20 --seed INT                   ride a certain random route again\n\
          \x20 --workout INTERVALS_OR_FILE  intervals, a JOIN .fit file, or a .zwo file\n\
          \x20 --ftp WATTS                  functional threshold power in watts\n\
          \x20 --mass KG                    rider plus bike mass in kg\n\
@@ -163,6 +175,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             "--demo" => a.demo = true,
             "--scan" => a.scan = true,
             "--gui" => a.gui = true,
+            "--terminal" => a.terminal = true,
             "--gui-stats" => a.gui_stats = true,
             "--fast" => a.fast = true,
             "--strava-link" => a.strava_link = true,
@@ -219,6 +232,9 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
     let modes = usize::from(a.demo) + usize::from(a.trainer.is_some()) + usize::from(a.scan);
     if modes > 1 {
         return Err("--demo, --trainer and --scan are mutually exclusive.".into());
+    }
+    if a.terminal && raw.len() > 1 {
+        return Err("--terminal opens the terminal menu and takes no other options.".into());
     }
     Ok(a)
 }
@@ -310,7 +326,7 @@ fn find_resumable(spec: &str) -> Result<Journal, String> {
     if spec == "latest" {
         for (_, candidate) in cached_rides(Path::new("exports")) {
             if let Ok(saved) = journal::read(&candidate) {
-                if !saved.finished() && !saved.expired() && saved.owns_gpx() && !journal::busy(&candidate) {
+                if !saved.samples.is_empty() && !saved.finished() && !saved.expired() && saved.owns_gpx() && !journal::busy(&candidate) {
                     return Ok(saved);
                 }
             }
@@ -380,30 +396,43 @@ fn garage(args: &mut Args) -> Result<Option<Journal>, String> {
     Ok(None)
 }
 
-fn upload_strava(path: &Path) -> bool {
-    println!("Uploading to Strava...");
-    match strava::upload(path, Duration::from_secs(120), None) {
-        Ok(url) => {
-            println!("On Strava: {url}");
-            true
-        }
-        Err(exc) => {
-            if let Some(url) = &exc.url {
-                eprintln!("Strava: {exc} {url}");
-                true
-            } else {
-                eprintln!(
-                    "Strava: {exc} The ride stays in {}. Retry with: spinlock --strava-upload {}",
-                    path.display(),
-                    path.display()
-                );
-                false
-            }
-        }
-    }
+/// Upload a finished ride and return its Strava address, or what went wrong and how to retry.
+fn send_to_strava(path: &Path) -> Result<String, String> {
+    strava::upload(path, Duration::from_secs(120), None).or_else(|exc| match &exc.url {
+        Some(url) => Ok(url.clone()),
+        None => Err(format!(
+            "{exc} The ride stays in {}. Retry with: spinlock --strava-upload {}",
+            path.display(),
+            path.display()
+        )),
+    })
 }
 
-fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBuf>, String> {
+fn upload_strava(path: &Path) -> bool {
+    println!("Uploading to Strava...");
+    match send_to_strava(path) {
+        Ok(url) => println!("On Strava: {url}"),
+        Err(ref problem) => {
+            eprintln!("Strava: {problem}");
+            return false;
+        }
+    }
+    true
+}
+
+/// A recorded ride: its GPX file and a line about it.
+struct RideDone {
+    path: PathBuf,
+    summary: String,
+}
+
+/// Record one ride, in `ui` if there is a window. `ready` is a trainer that is already connected and stays so.
+fn run_ride(
+    args: &mut Args,
+    mut saved: Option<Journal>,
+    mut ui: Option<&mut gui::Ui>,
+    ready: Option<&Trainer>,
+) -> Result<Option<RideDone>, String> {
     if args.scan {
         let devices = scan_devices()?;
         print_devices(&devices);
@@ -466,7 +495,7 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
     if args.workout.is_some() && args.ftp.is_none() && saved.is_none() {
         if args.demo {
             args.ftp = Some(200);
-        } else if tui::is_tty() {
+        } else if tui::is_tty() && ui.is_none() {
             let raw = prompt("FTP in watts (use your JOIN FTP) > ");
             let v: i64 = raw.parse().map_err(|_| "FTP must be a positive whole number of watts.".to_string())?;
             if v <= 0 || v > MAX_WATTS {
@@ -492,7 +521,7 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
     let route = make_route(&spinlock_engine::default_data_dir(), &args.route, seed)?;
 
     if !args.demo && args.trainer.is_none() {
-        if tui::is_tty() {
+        if tui::is_tty() && ui.is_none() {
             println!("Scanning for trainers and heart-rate monitors...");
             let devices = scan_devices()?;
             if devices.is_empty() {
@@ -536,15 +565,28 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         None
     };
 
-    let _sig_guard = SignalGuard::install();
-    let trainer = if args.demo {
+    // A window holds its own guard for as long as it is open.
+    let sig_guard = ui.is_none().then(SignalGuard::install);
+    let own = if args.demo || ready.is_some() {
         None
     } else {
         let sel = args.trainer.clone().unwrap();
+        let hr = args.hr.clone();
         let _ = writeln!(std::io::stdout(), "Connecting to {sel}...");
-        Some(Trainer::connect(sel, args.hr.clone())?)
+        Some(match ui.as_deref_mut() {
+            Some(ui) => {
+                let detail = format!("{sel}. Keep pedaling so it stays awake. Esc cancels.");
+                let cancel = Arc::new(AtomicBool::new(false));
+                match ui.wait("Connecting", &detail, Some(Arc::clone(&cancel)), move || Trainer::connect(sel, hr, cancel)) {
+                    Some(result) => result?,
+                    None => return Ok(None),
+                }
+            }
+            None => Trainer::connect(sel, hr, Arc::default())?,
+        })
     };
-    preflight(workout.as_ref(), trainer.as_ref())?;
+    let trainer = ready.or(own.as_ref());
+    preflight(workout.as_ref(), trainer)?;
 
     let now = Timestamp::now();
     let prefix = if args.demo { "demo" } else { "ride" };
@@ -607,11 +649,12 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         path.display()
     );
 
+    let awake = (!args.fast).then(awake::Awake::hold);
     let finished = if args.gui {
-        gui::run_gui_ride(gui::GuiRideState {
+        let state = gui::GuiRideState {
             route: &route,
             workout: workout.as_ref(),
-            trainer: trainer.as_ref(),
+            trainer,
             log: &mut log,
             journal_log: Some(&mut recorder),
             ride: &mut ride,
@@ -621,13 +664,17 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
             duration: args.duration,
             origin,
             gui_stats: args.gui_stats,
-        })?
+        };
+        match ui {
+            Some(ui) => gui::run_gui_ride(ui, state)?,
+            None => gui::run_headless_gui(state)?,
+        }
     } else {
         run_terminal_loop(
             args,
             &route,
             workout.as_ref(),
-            trainer.as_ref(),
+            trainer,
             &mut log,
             &mut recorder,
             &mut ride,
@@ -637,6 +684,8 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         )?
     };
 
+    drop(awake);
+
     if finished && log.count > 0 {
         log.sync()?;
     }
@@ -645,8 +694,8 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
     drop(log);
     drop(recorder);
     // Stop and disconnect BLE before printing so a closed terminal (SIGHUP/EIO) cannot abort cleanup.
-    drop(trainer);
-    drop(_sig_guard);
+    drop(own);
+    drop(sig_guard);
     if finished && count > 0 {
         if let Some(parent) = out_path.parent() {
             journal::sync_dir(parent);
@@ -654,15 +703,10 @@ fn run_ride(args: &mut Args, mut saved: Option<Journal>) -> Result<Option<PathBu
         let _ = std::fs::remove_file(&journal_path);
     }
     if count > 0 {
-        let _ = writeln!(
-            std::io::stdout(),
-            "Saved {}  |  {} active  |  {:.2} km  |  {:.0} m climbed",
-            out_path.display(),
-            clock(ride.elapsed),
-            ride.distance / 1000.0,
-            ride.gain
-        );
-        Ok(Some(out_path))
+        let summary =
+            format!("{} active  |  {:.2} km  |  {:.0} m climbed", clock(ride.elapsed), ride.distance / 1000.0, ride.gain);
+        let _ = writeln!(std::io::stdout(), "Saved {}  |  {summary}", out_path.display());
+        Ok(Some(RideDone { path: out_path, summary }))
     } else {
         Ok(None)
     }
@@ -758,7 +802,10 @@ fn run_terminal_loop(
         }
         let step = workout.map(|w| w.at(ride.elapsed));
         let grade = route.at(ride.distance).grade;
-        let (mode, target) = control.apply(step.as_ref(), grade, ride.elapsed)?;
+        let (mode, target) = match control.apply(step.as_ref(), grade, ride.elapsed) {
+            Ok(applied) => applied,
+            Err(problem) => break Err(problem),
+        };
         if last_time.is_none() {
             prev_tick = Instant::now();
             let t = match trainer {
@@ -842,7 +889,18 @@ fn app_main() -> Result<i32, String> {
     if args.gui && args.fast {
         return Err("Use --duration to time a GUI ride. --fast is for offline replay.".into());
     }
-    if raw.is_empty() {
+    if raw.is_empty() && gui::available() {
+        args.gui = true;
+    }
+    #[cfg(feature = "gui")]
+    if args.gui && !args.demo && !args.scan && args.trainer.is_none() && saved.is_none() {
+        if gui::headless() {
+            return Err("The ride setup needs a screen. Add --demo to ride without one.".into());
+        }
+        setup::launch(&args)?;
+        return Ok(0);
+    }
+    if (raw.is_empty() || args.terminal) && !args.gui {
         if !tui::is_tty() {
             print_help();
             return Ok(0);
@@ -850,10 +908,12 @@ fn app_main() -> Result<i32, String> {
         saved = garage(&mut args)?;
     }
 
-    let gpx_path = run_ride(&mut args, saved)?;
-    if let Some(ref path) = gpx_path {
-        if !path.with_extension("spin").exists() && strava::wants_upload(args.demo) {
-            upload_strava(path);
+    let mut window = if args.gui && !args.scan && !gui::headless() { Some(gui::Ui::open()?) } else { None };
+    let done = run_ride(&mut args, saved, window.as_mut(), None)?;
+    drop(window);
+    if let Some(done) = done {
+        if !done.path.with_extension("spin").exists() && strava::wants_upload(args.demo) {
+            upload_strava(&done.path);
         }
     }
     Ok(0)

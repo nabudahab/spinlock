@@ -151,17 +151,40 @@ pub fn estimate_cda(rider_kg: f64) -> f64 {
     FALLBACK_CDA * frontal_area(rider_kg) / frontal_area(75.0)
 }
 
+/// A Bluetooth sensor to connect again by itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sensor {
+    pub name: String,
+    pub address: String,
+}
+
+impl Sensor {
+    fn read(data: &BTreeMap<String, Value>, key: &str) -> Option<Self> {
+        let Some(Value::Object(map)) = data.get(key) else { return None };
+        let text = |key: &str| map.get(key).and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+        let address = text("address")?;
+        Some(Self { name: text("name").unwrap_or_else(|| address.clone()), address })
+    }
+
+    fn write(sensor: &Option<Self>) -> Value {
+        let Some(s) = sensor else { return Value::Null };
+        Value::Object([("name", &s.name), ("address", &s.address)].map(|(k, v)| (k.to_string(), Value::Str(v.clone()))).into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub rider_kg: f64,
     pub bike_kg: f64,
     pub ftp: Option<i64>,
     pub cda: Option<f64>,
+    pub trainer: Option<Sensor>,
+    pub strap: Option<Sensor>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { rider_kg: 75.0, bike_kg: 8.0, ftp: None, cda: None }
+        Self { rider_kg: 75.0, bike_kg: 8.0, ftp: None, cda: None, trainer: None, strap: None }
     }
 }
 
@@ -216,7 +239,7 @@ fn read_raw(file: &Path) -> Result<BTreeMap<String, Value>, String> {
 pub fn load() -> Result<Settings, String> {
     let file = path();
     let data = read_raw(&file)?;
-    let mut s = Settings::default();
+    let mut s = Settings { trainer: Sensor::read(&data, "trainer"), strap: Sensor::read(&data, "strap"), ..Settings::default() };
     if let Some(v) = data.get("rider_kg") {
         let n = v.as_f64().ok_or_else(|| format!("Rider weight must be a number. Fix it in {}.", file.display()))?;
         if !n.is_finite() || !(25.0..=250.0).contains(&n) {
@@ -259,6 +282,8 @@ pub fn save(settings: &Settings) -> Result<PathBuf, String> {
     data.insert("bike_kg".into(), Value::Num(settings.bike_kg));
     data.insert("ftp".into(), settings.ftp.map(|v| Value::Num(v as f64)).unwrap_or(Value::Null));
     data.insert("cda".into(), settings.cda.map(Value::Num).unwrap_or(Value::Null));
+    data.insert("trainer".into(), Sensor::write(&settings.trainer));
+    data.insert("strap".into(), Sensor::write(&settings.strap));
     write_atomic(&file, &(Value::Object(data).to_json_pretty() + "\n"))?;
     Ok(file)
 }
@@ -272,5 +297,13 @@ mod tests {
         assert!((estimate_cda(75.0) - FALLBACK_CDA).abs() < 1e-12);
         assert!(estimate_cda(90.0) > FALLBACK_CDA);
         assert!(estimate_cda(60.0) < FALLBACK_CDA);
+    }
+
+    #[test]
+    fn sensors_read_back_as_written() {
+        let kickr = Some(Sensor { name: "KICKR \"5\"".into(), address: "AA:BB".into() });
+        let text = Value::Object([("trainer".to_string(), Sensor::write(&kickr)), ("strap".to_string(), Sensor::write(&None))].into()).to_json_pretty();
+        let Ok(Value::Object(data)) = json::parse(&text) else { panic!("{text}") };
+        assert_eq!((Sensor::read(&data, "trainer"), Sensor::read(&data, "strap")), (kickr, None));
     }
 }

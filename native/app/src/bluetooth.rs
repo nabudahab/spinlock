@@ -2,6 +2,8 @@
 
 #[cfg(feature = "ble")]
 use std::time::Instant;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
@@ -22,6 +24,8 @@ pub struct DeviceInfo {
     pub name: String,
     pub address: String,
     pub roles: Vec<&'static str>,
+    /// Signal strength in dBm, or None for a device the system remembers but does not hear.
+    pub rssi: Option<i16>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -141,10 +145,11 @@ fn ftms_error_desc(code: u8) -> &'static str {
 #[cfg(feature = "ble")]
 mod ble_impl {
     use super::*;
-    use btleplug::api::{Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
+    use btleplug::api::{BDAddr, Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
     use btleplug::platform::{Adapter, Manager, Peripheral};
     use futures_lite::StreamExt;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
 
@@ -178,7 +183,7 @@ mod ble_impl {
         SetPower(i16, oneshot::Sender<Result<(), String>>),
         SetGrade(f64, oneshot::Sender<Result<(), String>>),
         Pause(oneshot::Sender<Result<(), String>>),
-        FreeRide(oneshot::Sender<Result<(), String>>),
+        FreeRide { release: bool, reply: oneshot::Sender<Result<(), String>> },
         Shutdown(oneshot::Sender<()>),
     }
 
@@ -205,12 +210,17 @@ mod ble_impl {
             .map_err(|e| format!("Bluetooth scan failed: {e}"))?;
         tokio::time::sleep(SCAN_TIMEOUT).await;
         let _ = adapter.stop_scan().await;
+        list_devices(adapter).await
+    }
+
+    async fn list_devices(adapter: &Adapter) -> Result<Vec<(DeviceInfo, Peripheral)>, String> {
         let peripherals = adapter.peripherals().await.map_err(|e| format!("Bluetooth scan failed: {e}"))?;
         let mut out = Vec::new();
         for p in peripherals {
             let props = p.properties().await.ok().flatten();
             let addr = props
                 .as_ref()
+                .filter(|pr| pr.address != BDAddr::default()) // macOS hides the address
                 .map(|pr| pr.address.to_string())
                 .unwrap_or_else(|| p.id().to_string());
             let name = props
@@ -226,7 +236,8 @@ mod ble_impl {
             if services.contains(&HEART_RATE) {
                 roles.push("heart-rate");
             }
-            out.push((DeviceInfo { name, address: addr, roles }, p));
+            let rssi = props.as_ref().and_then(|pr| pr.rssi);
+            out.push((DeviceInfo { name, address: addr, roles, rssi }, p));
         }
         out.sort_by(|a, b| {
             a.0.roles
@@ -275,8 +286,62 @@ mod ble_impl {
         })
     }
 
+    /// Scan until dropped, sending the devices seen so far about once a second. A failed scan sends its
+    /// error and tries again, so turning Bluetooth on is enough to recover.
+    pub struct LiveScan {
+        updates: std::sync::mpsc::Receiver<Result<Vec<DeviceInfo>, String>>,
+    }
+
+    impl LiveScan {
+        pub fn start() -> Self {
+            let (tx, updates) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("BLE runtime failed: {e}")));
+                        return;
+                    }
+                };
+                rt.block_on(async {
+                    loop {
+                        let scan: Result<(), String> = async {
+                            let adapter = get_adapter().await?;
+                            adapter
+                                .start_scan(ScanFilter::default())
+                                .await
+                                .map_err(|e| format!("Bluetooth scan failed: {e}"))?;
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                let found = list_devices(&adapter).await?;
+                                if tx.send(Ok(found.into_iter().map(|(info, _)| info).collect())).is_err() {
+                                    let _ = adapter.stop_scan().await;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        .await;
+                        // A closed channel means the scan screen is gone.
+                        let Err(problem) = scan else { return };
+                        if tx.send(Err(problem)).is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                });
+            });
+            Self { updates }
+        }
+
+        /// The newest update since the last call, if any.
+        pub fn latest(&self) -> Option<Result<Vec<DeviceInfo>, String>> {
+            self.updates.try_iter().last()
+        }
+    }
+
     impl Trainer {
-        pub fn connect(selector: String, hr_selector: Option<String>) -> Result<Self, String> {
+        /// Connect, or give up and disconnect soon after `cancel` is set or a signal asks Spinlock to stop.
+        pub fn connect(selector: String, hr_selector: Option<String>, cancel: Arc<AtomicBool>) -> Result<Self, String> {
             let shared = Arc::new(Mutex::new(SharedTelemetry::default()));
             let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(bool, Option<(i16, i16, u16)>, Option<(f64, f64)>), String>>();
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
@@ -292,14 +357,20 @@ mod ble_impl {
                     }
                 };
                 rt.block_on(async move {
+                    let mut scanner: Option<Adapter> = None;
                     let mut conn_trainer: Option<Peripheral> = None;
                     let mut conn_strap: Option<Peripheral> = None;
-                    let setup: Result<(Adapter, Peripheral, Option<Peripheral>, Option<Characteristic>, bool, Option<(i16, i16, u16)>, Option<(f64, f64)>), String> = async {
-                        let adapter = get_adapter().await?;
-                        let devices = discover_all(&adapter).await?;
-                        if crate::interrupted() {
-                            return Err("Interrupted while connecting to trainer.".into());
+                    let cancelled = async {
+                        while !crate::interrupted() && !cancel.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
+                        Err("Interrupted while connecting to trainer.".to_string())
+                    };
+                    let connecting = async {
+                        let adapter = get_adapter().await?;
+                        scanner = Some(adapter.clone());
+                        let devices = discover_all(&adapter).await?;
+                        scanner = None;
                         let trainer = select_device(&devices, &selector)?.clone();
                         let strap = match &hr_selector {
                             Some(sel) => Some(select_device(&devices, sel)?.clone()),
@@ -310,16 +381,10 @@ mod ble_impl {
                             .await
                             .map_err(|_| "Trainer connection timed out.".to_string())?
                             .map_err(|e| format!("Trainer connection failed: {e}"))?;
-                        if crate::interrupted() {
-                            return Err("Interrupted while connecting to trainer.".into());
-                        }
                         tokio::time::timeout(IO_TIMEOUT, trainer.discover_services())
                             .await
                             .map_err(|_| "Service discovery timed out.".to_string())?
                             .map_err(|e| format!("Service discovery failed: {e}"))?;
-                        if crate::interrupted() {
-                            return Err("Interrupted while connecting to trainer.".into());
-                        }
 
                         let bike_char = find_char(&trainer, BIKE_DATA)
                             .ok_or_else(|| "Selected trainer does not expose FTMS Indoor Bike Data.".to_string())?;
@@ -386,9 +451,6 @@ mod ble_impl {
                             }
                         }
 
-                        if crate::interrupted() {
-                            return Err("Interrupted while connecting to trainer.".into());
-                        }
 
                         let mut hr_peripheral = None;
                         if let Some(s) = strap {
@@ -409,9 +471,6 @@ mod ble_impl {
                                 .await
                                 .map_err(|_| "Heart-rate subscription timed out.".to_string())?
                                 .map_err(|e| format!("Heart-rate subscription failed: {e}"))?;
-                            if crate::interrupted() {
-                                return Err("Interrupted while connecting to trainer.".into());
-                            }
                             hr_peripheral = Some(s);
                         } else if let Some(hr_char) = find_char(&trainer, HR_DATA) {
                             let _ = tokio::time::timeout(IO_TIMEOUT, trainer.subscribe(&hr_char)).await;
@@ -423,8 +482,8 @@ mod ble_impl {
                             st.hr_connected = hr_peripheral.is_some();
                         }
                         Ok((adapter, trainer, hr_peripheral, control_char, can_simulate, power_range, grade_range))
-                    }
-                    .await;
+                    };
+                    let setup: Result<(Adapter, Peripheral, Option<Peripheral>, Option<Characteristic>, bool, Option<(i16, i16, u16)>, Option<(f64, f64)>), String> = futures_lite::future::or(connecting, cancelled).await;
 
                     let (adapter, trainer, hr_peripheral, control_char, _can_simulate, _power_range, grade_range) = match setup {
                         Ok(ok) => {
@@ -432,6 +491,9 @@ mod ble_impl {
                             ok
                         }
                         Err(e) => {
+                            if let Some(ref scanning) = scanner {
+                                let _ = tokio::time::timeout(Duration::from_secs(3), scanning.stop_scan()).await;
+                            }
                             // Clean up any partially established BLE links so BlueZ doesn't hold the device
                             if let Some(ref s) = conn_strap {
                                 let _ = tokio::time::timeout(Duration::from_secs(3), s.disconnect()).await;
@@ -734,7 +796,7 @@ mod ble_impl {
                                 };
                                 let _ = reply.send(res);
                             }
-                            Cmd::FreeRide(reply) => {
+                            Cmd::FreeRide { release, reply } => {
                                 let res = if owns_control && mode.is_some() {
                                     let r = send_cmd(&trainer, &control_char, &mut resp_rx, &mut cmd_disc_rx, OP_STOP).await;
                                     if r.is_ok() {
@@ -745,6 +807,9 @@ mod ble_impl {
                                 } else {
                                     Ok(())
                                 };
+                                if release {
+                                    owns_control = false;
+                                }
                                 let _ = reply.send(res);
                             }
                             Cmd::Shutdown(done) => {
@@ -801,6 +866,12 @@ mod ble_impl {
             }
         }
 
+        /// True once a separate heart-rate strap has dropped its connection.
+        #[cfg(feature = "gui")]
+        pub fn strap_lost(&self) -> bool {
+            self.has_hr_strap && !self.shared.lock().unwrap().hr_connected
+        }
+
         pub fn can_erg(&self) -> bool {
             self.power_range.is_some()
         }
@@ -847,8 +918,18 @@ mod ble_impl {
         }
 
         pub fn free_ride(&self) -> Result<(), String> {
-            let (tx, rx) = oneshot::channel();
-            self.tx.as_ref().ok_or("Trainer closed")?.send(Cmd::FreeRide(tx)).map_err(|_| "Trainer closed")?;
+            self.end_resistance(false)
+        }
+
+        /// Take off the resistance and give up control between rides. The connection and its readings stay.
+        #[cfg(feature = "gui")]
+        pub fn release(&self) -> Result<(), String> {
+            self.end_resistance(true)
+        }
+
+        fn end_resistance(&self, release: bool) -> Result<(), String> {
+            let (reply, rx) = oneshot::channel();
+            self.tx.as_ref().ok_or("Trainer closed")?.send(Cmd::FreeRide { release, reply }).map_err(|_| "Trainer closed")?;
             rx.blocking_recv().map_err(|_| "Trainer closed".to_string())?
         }
     }
@@ -879,8 +960,15 @@ mod ble_impl {
         Err("This build was compiled without Bluetooth support (enable the 'ble' feature).".into())
     }
 
+    pub struct LiveScan;
+
+    impl LiveScan {
+        pub fn start() -> Self { Self }
+        pub fn latest(&self) -> Option<Result<Vec<DeviceInfo>, String>> { Some(scan_devices()) }
+    }
+
     impl Trainer {
-        pub fn connect(_selector: String, _hr_selector: Option<String>) -> Result<Self, String> {
+        pub fn connect(_selector: String, _hr_selector: Option<String>, _cancel: Arc<AtomicBool>) -> Result<Self, String> {
             Err("This build was compiled without Bluetooth support (enable the 'ble' feature).".into())
         }
         pub fn connected(&self) -> bool { false }
@@ -893,9 +981,15 @@ mod ble_impl {
         pub fn set_grade(&self, _grade: f64) -> Result<(), String> { Ok(()) }
         pub fn pause(&self) -> Result<(), String> { Ok(()) }
         pub fn free_ride(&self) -> Result<(), String> { Ok(()) }
+        #[cfg(feature = "gui")]
+        pub fn release(&self) -> Result<(), String> { Ok(()) }
+        #[cfg(feature = "gui")]
+        pub fn strap_lost(&self) -> bool { false }
     }
 }
 
+#[cfg(feature = "gui")]
+pub use ble_impl::LiveScan;
 pub use ble_impl::{scan_devices, Trainer};
 
 #[cfg(test)]
