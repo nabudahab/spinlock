@@ -384,15 +384,6 @@ pub struct PlanThing {
     pub kind: PlanKind,
     pub variant: i64,
     pub size: i64,
-    pub caption: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct PlanName {
-    pub station: f64,
-    pub right: f64,
-    pub height: f64,
-    pub label: String,
 }
 
 /// A stretch of a course drawn from a ground plan, in metres along the ride and to its right (`Plan`).
@@ -412,7 +403,6 @@ pub struct Plan {
     /// ordered by station
     pub things: Vec<PlanThing>,
     pub thing_stations: Vec<f64>,
-    pub names: Vec<PlanName>,
     pub marks: Vec<PlanMark>,
     /// The marks that touch each stretch of MARK_ROW metres.
     mark_rows: Vec<Vec<u32>>,
@@ -438,8 +428,6 @@ impl Plan {
         let things: Vec<PlanThing> = self.things.iter().filter(|t| t.station < last).cloned().collect();
         self.things.extend(things.into_iter().map(|t| PlanThing { station: t.station + length, ..t }));
         self.thing_stations = self.things.iter().map(|t| t.station).collect();
-        let names: Vec<PlanName> = self.names.iter().filter(|n| n.station < last).cloned().collect();
-        self.names.extend(names.into_iter().map(|n| PlanName { station: n.station + length, ..n }));
         self.end = self.start + length;
     }
 
@@ -840,7 +828,7 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
     let mut head = None;
     let mut steps: BTreeMap<i64, (f64, f64, f64)> = BTreeMap::new();
     let mut ground: BTreeMap<i64, Vec<(Vec<f64>, Vec<u8>)>> = BTreeMap::new();
-    let (mut axis, mut walls, mut things, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut axis, mut walls, mut things) = (Vec::new(), Vec::new(), Vec::new());
     let mut marks: Vec<PlanMark> = Vec::new();
     let mut keys: Vec<&str> = Vec::new();
     let mut styles: Vec<PlanStyle> = Vec::new();
@@ -911,7 +899,6 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
                     kind: what,
                     variant: int(&r[4])?,
                     size: int(&r[5])?,
-                    caption: r[8].clone(),
                 });
             }
             "m" => {
@@ -934,7 +921,7 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
                     yellow: tone == "yellow",
                 });
             }
-            "n" => names.push(PlanName { station: tenth(&r[2])?, right: tenth(&r[3])?, height: tenth(&r[4])?, label: r[8].clone() }),
+            "n" => {} // where a building's name belongs; no names are drawn
             _ if kind.starts_with('g') => {
                 let level = int(&kind[1..])?;
                 let (_, cell, half) = *steps.get(&level).ok_or(format!("plan ground before its level {level}"))?;
@@ -983,5 +970,5 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
             mark_rows[bucket].push(i as u32);
         }
     }
-    Ok(Some(Plan { start, end, step, axis, levels, walls, wall_ends, reach, styles, things, thing_stations, names, marks, mark_rows }))
+    Ok(Some(Plan { start, end, step, axis, levels, walls, wall_ends, reach, styles, things, thing_stations, marks, mark_rows }))
 }

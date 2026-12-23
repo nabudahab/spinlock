@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use spinlock_engine::terrain::COURSES;
-use spinlock_engine::{make_route, render, render_world, render_world_landscape_with_labels, ColorMode, Ride, Workout};
+use spinlock_engine::world::Geometry;
+use spinlock_engine::{make_route, render, render_landscape_and_rider, render_world, render_world_landscape, ColorMode, PixelBuffer, Ride, Workout};
 
 fn data() -> PathBuf {
     spinlock_engine::default_data_dir()
@@ -64,17 +65,13 @@ fn rendering_is_deterministic() {
 }
 
 #[test]
-fn late_for_class_embeds_purdue_ground_plan_and_labels() {
+fn late_for_class_embeds_purdue_ground_plan() {
     let missing = PathBuf::from("/nonexistent/spinlock-data");
     let route = make_route(&missing, "late-for-class", 0).expect("embedded late-for-class");
     let plan = route.scenery.as_ref().and_then(|s| s.plan.as_ref()).expect("embedded Purdue ground plan");
     assert!(plan.end > plan.start);
     assert!(!plan.walls.is_empty());
     assert!(!plan.levels.is_empty());
-    let mid = (plan.start + plan.end) * 0.5;
-    let (pb, labels) = render_world_landscape_with_labels(&route, &ride(mid), None, false, 320, 84, Some(250.0));
-    assert_eq!((pb.w, pb.h), (320, 168));
-    assert!(!labels.is_empty(), "expected campus landmark labels inside Purdue ground plan");
 }
 
 #[test]
@@ -116,7 +113,7 @@ fn trees_hold_still_as_the_rider_comes_closer() {
     let route = make_route(&data(), "sugar-crash", 0).unwrap();
     let frame = |n: i64| {
         let ride = Ride { elapsed: 0.0, ..ride(6000.0 + n as f64 * 8.0 / 60.0) };
-        render_world_landscape_with_labels(&route, &ride, None, false, 240, 75, None).0.px
+        render_world_landscape(&route, &ride, None, false, 240, 75, None).px
     };
     let frames: Vec<_> = (0..30).map(frame).collect();
     let mut blinks = 0.0;
@@ -129,5 +126,67 @@ fn trees_hold_still_as_the_rider_comes_closer() {
         }
     }
     let blink = blinks / (28 * 240 * 150) as f64;
-    assert!(blink < 0.4, "{blink:.2} levels of flicker a pixel");
+    assert!(blink < 0.2, "{blink:.2} levels of flicker a pixel");
+}
+
+#[test]
+fn no_bend_makes_the_view_jump() {
+    // From one frame to the next at 8 m/s, neither the road under the rider nor its far end moves by more than a
+    // hundredth of the page. The longest two courses turn back on the spot near their ends.
+    for &(kind, _) in COURSES {
+        let route = make_route(&data(), kind, 3).unwrap();
+        let road = |n: i64| {
+            let geometry = Geometry::new(&route, route.length - 450.0 + n as f64 * 8.0 / 60.0, 100.0);
+            [0.95, 0.1].map(|t| geometry.middle(t))
+        };
+        let mut before = road(0);
+        for n in 1..4000 {
+            let now = road(n);
+            for (a, b) in before.iter().zip(&now) {
+                assert!((a - b).abs() < 1.0 && (5.0..95.0).contains(b), "{kind}, frame {n}: {a} to {b}");
+            }
+            before = now;
+        }
+    }
+}
+
+#[test]
+fn the_rider_leans_into_a_bend_and_moves_to_its_inside() {
+    // Round the crest of Kerber Hill the road turns right, then runs straight.
+    let route = make_route(&data(), "kerber", 0).unwrap();
+    let place = |d: f64| render_landscape_and_rider(&route, &ride(d), None, false, 240, 75, None).1;
+    let places: Vec<_> = (1500..1800).step_by(10).map(|d| place(d as f64)).collect();
+    let most = places.iter().max_by(|a, b| a.lean.abs().total_cmp(&b.lean.abs())).unwrap();
+    let rest = places.iter().min_by(|a, b| a.lean.abs().total_cmp(&b.lean.abs())).unwrap();
+    assert!(most.lean.abs() > 0.1, "{most:?}");
+    assert!((most.x - rest.x) * most.lean > 0.0, "{most:?} {rest:?}");
+}
+
+#[test]
+fn a_tree_keeps_its_crown_at_any_distance() {
+    use spinlock_engine::sprites::{draw_tree, TreeKind};
+    for kind in [TreeKind::Oak, TreeKind::Maple, TreeKind::Street, TreeKind::Pine] {
+        for size in 40..400 {
+            let mut pb = PixelBuffer::new(200, 60);
+            draw_tree(&mut pb, 100.0, 100.0, size as f64 / 100.0, kind, 1, 0.0, true);
+            assert!(pb.px.iter().any(|c| c.1 > c.0 && c.1 > c.2), "{kind:?} at {size} pixels to 100 m");
+        }
+    }
+}
+
+#[test]
+fn the_horizon_does_not_jump_as_the_view_turns() {
+    // The sun passes behind the camera at 6014 m of the random route, and the view past due south at 6070 m and at
+    // 4115 m of Late for Class.
+    for (kind, start) in [("random", 6005.0), ("random", 6060.0), ("late-for-class", 4100.0)] {
+        let route = make_route(&data(), kind, 3).unwrap();
+        let sky = |n: i64| {
+            let ride = Ride { elapsed: 0.0, ..ride(start + n as f64 * 8.0 / 60.0) };
+            render_world_landscape(&route, &ride, None, false, 240, 75, None).px[..240 * 60].to_vec()
+        };
+        let changes: Vec<usize> = (0..150).map(sky).collect::<Vec<_>>().windows(2).map(|w| w[0].iter().zip(&w[1]).filter(|(a, b)| a != b).count()).collect();
+        let usual = changes.iter().sum::<usize>() / changes.len();
+        let most = *changes.iter().max().unwrap();
+        assert!(most < usual * 3, "{kind}: {most} pixels changed in one frame, {usual} in most");
+    }
 }

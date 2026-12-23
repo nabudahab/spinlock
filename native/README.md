@@ -4,7 +4,7 @@
 
 - `engine/` (`spinlock-engine`): course and scenery loaders (embedding `data/*.csv.gz`, including
   `data/plans.csv.gz`), random-route generator, cycling physics (implicit backward-Euler
-  integration), workout state machine, pixel-art 3D world and sprites, world labels, and terminal
+  integration), workout state machine, pixel-art 3D world and sprites, and terminal
   half-block/plain-ASCII renderer. It has no external dependencies.
 - `app/` (`spinlock`): the standalone CLI, raw-mode terminal UI (`tui.rs`), pixel-art GUI
   (`gui.rs` for the window and ride, `setup.rs` for the course menu, ride setup and sensors, `canvas.rs` for drawing and

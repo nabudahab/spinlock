@@ -9,9 +9,9 @@ use crate::pymath::*;
 use crate::ride::Ride;
 use crate::sprites::{draw_tree, TreeKind};
 use crate::terrain::{Position, Route};
-use crate::view::{heading, RoadView};
+use crate::view::{RoadView, NEAR};
 use crate::workout::{StepView, Workout};
-use crate::world::{haze, Geometry, Label, Scene, World};
+use crate::world::{haze, road_width, Geometry, Scene, World};
 
 pub const SKY_ZENITH: Rgb = rgb(16, 46, 118);
 pub const SKY_HORIZON: Rgb = rgb(168, 212, 238);
@@ -142,8 +142,13 @@ fn is_bright(c: Rgb) -> bool {
     (c.0 as i64 * 299 + c.1 as i64 * 587 + c.2 as i64 * 114) > 155000
 }
 
+/// Pixels a point *up* rows above the road moves aside when its rider leans, in radians, to the right.
+pub fn lean_shift(lean: f64, up: i64) -> i64 {
+    round_i(lean.tan() * up as f64)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_pixel_cyclist(pb: &mut PixelBuffer, cx: f64, base_y: f64, scale: f64, jersey: Rgb, phase: i64, blink: bool, sway: i64) {
+fn draw_pixel_cyclist(pb: &mut PixelBuffer, cx: f64, base_y: f64, scale: f64, jersey: Rgb, phase: i64, blink: bool, sway: i64, lean: f64) {
     let cx = round_i(cx) + sway;
     let base_y = round_i(base_y);
     let (cxf, byf) = (cx as f64, base_y as f64);
@@ -186,36 +191,37 @@ fn draw_pixel_cyclist(pb: &mut PixelBuffer, cx: f64, base_y: f64, scale: f64, je
     let rim = if even { rgb(188, 198, 218) } else { rgb(112, 122, 142) };
 
     pb.fill_ellipse(cxf, byf + 0.4, 5.8, 1.8, rgb(10, 12, 18), 0.62); // cast shadow
+    // The whole bike and rider tip over the wheel's contact with the road.
+    let mut dot = |x: i64, y: i64, v: Rgb| pb.set_px(x + lean_shift(lean, base_y - y), y, v);
 
     // Rear carbon wheel, spinning rim highlight, seatstays and the blinking tail-light.
     for dy in 0..7 {
         let py = base_y - dy;
         let lit_rim = (matches!(dy, 1 | 4) && even) || (matches!(dy, 2 | 5) && imod(phase, 2) == 1);
-        pb.set_px(cx, py, if lit_rim { rim } else { tire });
+        dot(cx, py, if lit_rim { rim } else { tire });
         if (2..=4).contains(&dy) {
-            pb.set_px(cx - 1, py, carbon);
-            pb.set_px(cx + 1, py, carbon);
+            dot(cx - 1, py, carbon);
+            dot(cx + 1, py, carbon);
         }
     }
-    pb.set_px(cx - 1, base_y - 5, rgb(72, 80, 98));
-    pb.set_px(cx + 1, base_y - 5, rgb(72, 80, 98));
+    dot(cx - 1, base_y - 5, rgb(72, 80, 98));
+    dot(cx + 1, base_y - 5, rgb(72, 80, 98));
     if blink {
-        pb.fill_ellipse(cxf, byf - 6.0, 1.8, 1.4, rgb(255, 58, 64), 0.35);
-        pb.set_px(cx, base_y - 6, rgb(255, 86, 86));
+        dot(cx, base_y - 6, rgb(255, 86, 86));
     } else {
-        pb.set_px(cx, base_y - 6, rgb(140, 28, 36));
+        dot(cx, base_y - 6, rgb(140, 28, 36));
     }
 
     // 4-phase cadence legs and white road shoes.
     for (side, off) in [(-1i64, [0, -1, -2, -1][phase as usize]), (1, [-2, -1, 0, -1][phase as usize])] {
         let skin = if side < 0 { skin_lit } else { skin_dark };
-        pb.set_px(cx + side * 2, base_y - 6 + idiv(off, 2), skin);
+        dot(cx + side * 2, base_y - 6 + idiv(off, 2), skin);
         let knee_y = base_y - 4 + off;
-        pb.set_px(cx + side * 2, knee_y, skin);
-        pb.set_px(cx + side * 2, knee_y + 1, skin_dark);
-        pb.set_px(cx + side * 2, knee_y + 2, rgb(244, 248, 255));
+        dot(cx + side * 2, knee_y, skin);
+        dot(cx + side * 2, knee_y + 1, skin_dark);
+        dot(cx + side * 2, knee_y + 2, rgb(244, 248, 255));
         if off == 0 {
-            pb.set_px(cx + side * 3, knee_y + 2, rgb(206, 214, 230));
+            dot(cx + side * 3, knee_y + 2, rgb(206, 214, 230));
         }
     }
 
@@ -245,7 +251,7 @@ fn draw_pixel_cyclist(pb: &mut PixelBuffer, cx: f64, base_y: f64, scale: f64, je
         let py = base_y - 17 + row_i as i64;
         for (col_i, &ch) in line.as_bytes().iter().enumerate() {
             if ch != b' ' {
-                pb.set_px(cx - 5 + col_i as i64, py, pal(ch));
+                dot(cx - 5 + col_i as i64, py, pal(ch));
             }
         }
     }
@@ -320,15 +326,17 @@ fn put_py(pb: &mut PixelBuffer, x: i64, y: i64, v: Rgb) {
     pb.put(x, y, v);
 }
 
-fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, period: f64, d: f64, sun_x: i64) {
+fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, geo: &Geometry, d: f64, sun_x: i64) {
+    let period = geo.period;
+    let lit_left = |px: i64| geo.lit_left(px as f64, sun_x as f64);
     let w = pb.w;
     let hyf = hy as f64;
     let mut far_h = Vec::with_capacity(w as usize);
     for px in 0..w {
-        let u = (px as f64 + pan * 0.85) * TAU / period;
-        let p1 = 1.0 - (fmod_py(u * 2.4 / PI + 0.25, 2.0) - 1.0).abs();
-        let p2 = 1.0 - (fmod_py(u * 5.2 / PI + 1.35, 2.0) - 1.0).abs();
-        let p3 = 1.0 - (fmod_py(u * 9.5 / PI + 0.60, 2.0) - 1.0).abs();
+        let u = (px as f64 + pan) * TAU / period; // every wave below fits a whole number of times round the horizon
+        let p1 = 1.0 - (fmod_py(u * 2.0 / PI + 0.25, 2.0) - 1.0).abs();
+        let p2 = 1.0 - (fmod_py(u * 5.0 / PI + 1.35, 2.0) - 1.0).abs();
+        let p3 = 1.0 - (fmod_py(u * 10.0 / PI + 0.60, 2.0) - 1.0).abs();
         let h = hyf * (0.14 + 0.44 * pw(p1, 1.35) + 0.20 * pw(p2, 1.25) + 0.08 * p3);
         far_h.push(fmin(hyf - 2.0, h));
     }
@@ -336,7 +344,7 @@ fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, period: f64, d: 
         let peak = far_h[px as usize];
         let tall = trunc_i(peak);
         let slope = (far_h[(w - 1).min(px + 1) as usize] - far_h[0i64.max(px - 1) as usize]) * 0.5;
-        let mut sun_side = (slope > 0.02 && sun_x < px) || (slope < -0.02 && sun_x > px);
+        let mut sun_side = (slope > 0.02 && lit_left(px)) || (slope < -0.02 && !lit_left(px));
         if slope.abs() <= 0.02 {
             sun_side = ((px - sun_x).abs() as f64) < w as f64 * 0.35;
         }
@@ -360,21 +368,23 @@ fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, period: f64, d: 
     }
     let mut near_h = Vec::with_capacity(w as usize);
     for px in 0..w {
-        let u = (px as f64 + pan * 1.7 + d * 0.032) * TAU / period;
+        let u = (px as f64 + pan + d * 0.032) * TAU / period;
         let h = hyf * (0.12 + 0.13 * (3.0 * u + 0.4).sin() + 0.07 * (7.0 * u + 2.0).sin() + 0.03 * (14.0 * u).cos());
         near_h.push(fmax(1.0, fmin(hyf * 0.42, h)));
     }
     for px in 0..w {
         let tall = trunc_i(near_h[px as usize]);
         let slope = (near_h[(w - 1).min(px + 1) as usize] - near_h[0i64.max(px - 1) as usize]) * 0.5;
-        let sun_side = (slope > 0.0 && sun_x < px) || (slope < 0.0 && sun_x > px);
+        let sun_side = (slope > 0.0 && lit_left(px)) || (slope < 0.0 && !lit_left(px));
         let top_c = if sun_side { rgb(66, 140, 84) } else { rgb(42, 100, 70) };
         let bot_c = if sun_side { rgb(104, 166, 112) } else { rgb(76, 136, 98) };
         for dy in 0..tall {
             let py = hy - tall + dy;
             put_py(pb, px, py, mix(top_c, bot_c, dy as f64 / 1i64.max(tall) as f64));
         }
-        let wave = 0.5 + 0.35 * ((px as f64 + pan * 2.1) * 0.24).sin() + 0.25 * ((px as f64 + pan * 2.1) * 0.61 + 1.4).sin();
+        let round = (px as f64 + pan) * TAU / period;
+        let waves = |pitch: f64| (pitch * period / TAU).round() * round;
+        let wave = 0.5 + 0.35 * waves(0.24).sin() + 0.25 * (waves(0.61) + 1.4).sin();
         let tree_h = 1 + trunc_i(wave * 1.8);
         for dy in 0..tree_h {
             let py = hy - 1 - dy;
@@ -411,7 +421,41 @@ pub fn render_world_hd(
     workout: Option<&Workout>,
     ftp: Option<f64>,
 ) -> PixelBuffer {
-    render_scene(c, top, h, route, ride, paused, step, workout, ftp, false)
+    render_scene(c, top, h, route, ride, paused, step, workout, ftp, false).0
+}
+
+/// The rider on the page: where the wheels meet the road, and the lean into a bend in radians to the right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rider {
+    pub x: f64,
+    /// Where that would be on a straight road.
+    pub straight: f64,
+    pub lean: f64,
+}
+
+/// Rows from the bottom of the landscape up to the rider's wheels.
+pub const RIDER_ROWS: i64 = 6;
+
+/// The rider keeps to the right-hand lane of a road, and inside a ground plan to its own line, wherever the bend
+/// has carried that on the screen.
+fn place_rider(route: &Route, ride: &Ride, view: &RoadView, geo: &Geometry, row: i64) -> Rider {
+    let ahead = view.depths[(view.height - 1 - row).clamp(0, view.depths.len() as i64 - 1) as usize];
+    let t = NEAR / (NEAR + ahead);
+    let (mut lane, mut width) = (1.0, 1.0);
+    if let Some(scenery) = route.scenery.as_ref() {
+        if let Some(plan) = scenery.plan.as_ref() {
+            let at = plan.station(ride.distance, route.length);
+            let outside = fmax(0.0, fmin(plan.start - at, at + route.length - plan.end));
+            lane = fmin(1.0, outside / 40.0);
+        }
+        // Where the road widens or narrows the rider eases across.
+        let around = (-6..=6).map(|n| road_width(scenery.at(ride.distance + ahead + n as f64 * 2.0).road));
+        width = around.sum::<f64>() / 13.0;
+    }
+    // Half as much again as a real bike would lean, to show at this size.
+    let lean = (1.5 * ride.speed * ride.speed * geo.bend / 9.81).atan().clamp(-0.35, 0.35);
+    let aside = lane * 0.3 * width * geo.half(t);
+    Rider { x: geo.middle(t) + aside, straight: geo.wf * 0.5 + aside, lean }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,23 +470,7 @@ pub(crate) fn render_scene(
     workout: Option<&Workout>,
     ftp: Option<f64>,
     landscape_only: bool,
-) -> PixelBuffer {
-    render_scene_with_labels(c, top, h, route, ride, paused, step, workout, ftp, landscape_only).0
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_scene_with_labels(
-    c: &mut Canvas,
-    top: i64,
-    h: i64,
-    route: &Route,
-    ride: &Ride,
-    paused: bool,
-    step: Option<&StepView>,
-    workout: Option<&Workout>,
-    ftp: Option<f64>,
-    landscape_only: bool,
-) -> (PixelBuffer, Vec<Label>) {
+) -> (PixelBuffer, Rider) {
     let w = c.w;
     let wf = w as f64;
     let mut pb = PixelBuffer::new(w, h);
@@ -452,18 +480,17 @@ pub(crate) fn render_scene_with_labels(
     let grade = pos.grade;
     let road_view = RoadView::new(route, d, ph);
 
-    let head = heading(route, d);
-    let turn_near = fmod_py(heading(route, d + 45.0) - head + PI, TAU) - PI;
-    let turn_far = fmod_py(heading(route, d + 110.0) - head + PI, TAU) - PI;
-    let curve = fmax(-1.0, fmin(1.0, (0.55 * turn_near + 0.45 * turn_far) / 0.65));
+    let geo = Geometry::new(route, d, wf);
 
     // On a descent the far landscape stays visible above the falling road.
     let hy = road_view.top.min(round_i(road_view.level));
     let ground_h = ph - hy;
-    let period = 260i64.max(3 * w) as f64;
-    let pan = head / TAU * period;
+    let period = geo.period;
+    let pan = geo.head / TAU * period;
 
-    let sun_x = round_i(fmod_py(wf * 0.60 - pan * 0.30, (w + 30) as f64)) - 15;
+    // Sun and clouds turn with the horizon. What is behind the camera lies beyond the edges of the page.
+    let behind = (period - wf) / 2.0;
+    let sun_x = round_i(fmod_py(wf * 0.60 - pan + behind, period) - behind);
     let sun_y = 4i64.max((hy - 5).min(round_i(hy as f64 * 0.44)));
 
     // 1. Sky gradient + sun bloom + solar disc.
@@ -489,7 +516,7 @@ pub(crate) fn render_scene_with_labels(
 
     // 2. Painted cumulus clouds.
     for k in 0..5i64 {
-        let cx = fmod_py((period * k as f64) / 5.0 + (37 * k) as f64 + ride.elapsed * 0.35 - pan * 0.48, period + 30.0) - 20.0;
+        let cx = fmod_py((period * k as f64) / 5.0 + (37 * k) as f64 + ride.elapsed * 0.35 - pan + 20.0, period) - 20.0;
         if -18.0 < cx && cx < wf + 18.0 {
             let cy = 3i64.max((hy - 6).min(3 + imod(k * 3, 4i64.max(hy - 9)))) as f64;
             let sz = 1.0 + (k % 2) as f64 * 0.35;
@@ -500,17 +527,15 @@ pub(crate) fn render_scene_with_labels(
         }
     }
 
-    let geo = Geometry { wf, curve };
-    let sun_left = (sun_x as f64) < wf * 0.5;
-    let mut world = if route.scenery.is_some() { Some(World::new(&pb, &road_view, route, d, ride.elapsed, geo, sun_left)) } else { None };
+    let mut world = if route.scenery.is_some() { Some(World::new(&pb, &road_view, route, d, ride.elapsed, geo.clone(), sun_x as f64)) } else { None };
     if let Some(world) = world.as_ref() {
-        world.backdrop(&mut pb, hy, pan);
+        world.backdrop(&mut pb, hy, pan, period);
         if road_view.top > hy {
             world.valley(&mut pb, hy, road_view.top, pan, period);
         }
         world.ground(&mut pb);
     } else {
-        draw_alpine_horizon(&mut pb, hy, pan, period, d, sun_x);
+        draw_alpine_horizon(&mut pb, hy, pan, &geo, d, sun_x);
         if road_view.top > hy {
             // Layers of distant cover give the descending road a valley to drop into.
             let valley_h = road_view.top - hy;
@@ -523,7 +548,7 @@ pub(crate) fn render_scene_with_labels(
                 }
             }
         }
-        let sharp_turn = curve.abs() > 0.28;
+        let sharp_turn = geo.turn(60.0).abs() > 0.2;
         for (py, t, z_ahead) in road_view.rows() {
             let z = d + z_ahead;
             let mid = geo.middle(t);
@@ -588,12 +613,13 @@ pub(crate) fn render_scene_with_labels(
     } else {
         let spacing = 14i64;
         let mut n = trunc_i((d + horizon) / spacing as f64);
-        let stop = trunc_i(d / spacing as f64);
+        let stop = floordiv_py(d - 4.0, spacing as f64) as i64;
         while n > stop {
             let ahead = (n * spacing) as f64 - d;
             let seed = hash2(n, 7);
             n -= 1;
-            if ahead <= 1.5 {
+            // Trees stay until the camera has all but passed them.
+            if ahead <= -4.0 {
                 continue;
             }
             if imod(seed, 5) == 0 {
@@ -664,7 +690,7 @@ pub(crate) fn render_scene_with_labels(
             Sprite::Tree { side, is_oak, offset, seed } => {
                 let tx = mid + *side as f64 * (wide + offset * t * 3.0 + 2.5);
                 let kind = if *is_oak { TreeKind::Oak } else { TreeKind::Pine };
-                draw_tree(&mut pb, tx, y, t * tree_scale, kind, *seed, haze(t), sun_left);
+                draw_tree(&mut pb, tx, y, t * tree_scale, kind, *seed, haze(t), geo.lit_left(tx, sun_x as f64));
             }
             Sprite::Post(side) => {
                 let px = round_i(mid + *side as f64 * (wide + 2.0 + t * 2.0));
@@ -686,7 +712,7 @@ pub(crate) fn render_scene_with_labels(
                     None => mid + lane * wide,
                 };
                 let p_phase = imod(trunc_i(ride.elapsed * 5.2), 4);
-                draw_pixel_cyclist(&mut pb, rx, base_y as f64, t * 0.95, *jersey, p_phase, false, 0);
+                draw_pixel_cyclist(&mut pb, rx, base_y as f64, t * 0.95, *jersey, p_phase, false, 0, 0.0);
                 if 7.0 < ahead && ahead < 52.0 && h >= 15 && base_y < pb.clip_bottom {
                     let tag = format!(" {} +{}m ", name, round_i(ahead));
                     let tag_row = top + 1i64.max(idiv(base_y - 4i64.max(trunc_i(t * 15.0)), 2) - 1);
@@ -726,16 +752,12 @@ pub(crate) fn render_scene_with_labels(
         }
     }
 
+    let rider = place_rider(route, ride, &road_view, &geo, ph - if landscape_only { RIDER_ROWS } else { 2 });
     if landscape_only {
-        let mut labels = match world {
-            Some(world) => world.labels,
-            None => Vec::new(),
-        };
-        labels.sort_by(|a, b| a.cmp_py(b));
-        return (pb, labels);
+        return (pb, rider);
     }
 
-    // 7. The hero rear-view cyclist centred on the road.
+    // 7. The hero rear-view cyclist.
     let (mut phase, mut sway) = (0i64, 0i64);
     if let Some(cadence) = ride.cadence.filter(|c| *c != 0.0) {
         if !paused {
@@ -747,11 +769,10 @@ pub(crate) fn render_scene_with_labels(
     }
     let blink = !paused && imod(trunc_i(ride.elapsed * 3.5), 2) == 0;
     let hero_scale = if ph >= 24 { 1.0 } else { 0.45 };
-    draw_pixel_cyclist(&mut pb, idiv(w, 2) as f64, (ph - 2) as f64, hero_scale, ORANGE, phase, blink, sway);
+    draw_pixel_cyclist(&mut pb, rider.x, (ph - 2) as f64, hero_scale, ORANGE, phase, blink, sway, rider.lean);
 
     // 8. Blit, then draw crisp floating overlays (arch banners and pacer tags).
     pb.blit(c, top);
-    let mut tags: Vec<(i64, i64, i64)> = Vec::new();
     for item in &overlays {
         match item {
             Overlay::Arch { lx, rx, row_y, label, accent } => {
@@ -768,36 +789,8 @@ pub(crate) fn render_scene_with_labels(
                 if top + 1 <= *ty && *ty < top + h - 1 && 2 <= *tx && tx + clen(tag) < w - 2 {
                     c.put(*tx, *ty, tag, Some(INK), Some(mix(PANEL, *jersey, 0.32)), true);
                     c.set(*tx, *ty, Some('▸'), Some(*jersey), Some(mix(PANEL, *jersey, 0.32)));
-                    tags.push((*ty, *tx, tx + clen(tag)));
                 }
             }
-        }
-    }
-
-    // Names a rider would read from the saddle: town boards, creeks, landmarks.
-    if let Some(world) = world.as_ref() {
-        let mut labels: Vec<&Label> = world.labels.iter().collect();
-        labels.sort_by(|a, b| a.cmp_py(b));
-        let mut taken: Vec<(i64, i64, i64)> = Vec::new();
-        let mut said: Vec<&str> = Vec::new();
-        for l in labels {
-            let tag = pslice(&format!(" {} ", l.text), w - 2);
-            let tl = clen(&tag);
-            let mut row = top + 1i64.max((h - 2).min(idiv(l.y, 2)));
-            let col = 1i64.max((w - tl - 1).min(l.x - idiv(tl, 2)));
-            if tags.iter().any(|&(r, left, right)| r == row && col < right + 1 && left < col + tl + 1) {
-                row -= 1; // step over a rider's name tag rather than through it
-            }
-            if taken.len() == 3
-                || said.contains(&l.text.as_str())
-                || row <= top
-                || taken.iter().any(|&(r, left, right)| (r - row).abs() < 2 && col < right + 1 && left < col + tl + 1)
-            {
-                continue;
-            }
-            said.push(&l.text);
-            taken.push((row, col, col + tl));
-            c.put(col, row, &tag, Some(l.ink), Some(l.plate), true);
         }
     }
 
@@ -806,12 +799,7 @@ pub(crate) fn render_scene_with_labels(
         let note = pslice("  ┃┃  PAUSED  ─  press space to ride  ", w);
         c.put(idiv(w - clen(&note), 2), top + idiv(h, 2), &note, Some(PANEL), Some(GOLD), true);
     }
-    let mut labels = match world {
-        Some(world) => world.labels,
-        None => Vec::new(),
-    };
-    labels.sort_by(|a, b| a.cmp_py(b));
-    (pb, labels)
+    (pb, rider)
 }
 
 /// A 2x2 sub-pixel quadrant-block GPS loop.
@@ -1220,10 +1208,8 @@ fn render_ascii_fallback(
     // A simple perspective ASCII road, horizon and rider.
     let road_view = RoadView::new(route, ride.distance, scene);
     let hy = road_view.top.min(round_i(road_view.level));
-    let head = heading(route, ride.distance);
-    let turn = fmod_py(heading(route, ride.distance + 80.0) - head + PI, TAU) - PI;
-    let curve = fmax(-1.0, fmin(1.0, turn / 0.65));
     let wf = w as f64;
+    let geo = Geometry::new(route, ride.distance, wf);
     if hy > 0 {
         // Never overwrite the title bar on row 0 during a steep climb.
         for x in 0..w {
@@ -1232,7 +1218,7 @@ fn render_ascii_fallback(
     }
     for (y, t, ahead) in road_view.rows() {
         let z = ride.distance + ahead;
-        let mid = wf / 2.0 + curve * pw(1.0 - t, 2.0) * wf * 0.28;
+        let mid = geo.middle(t);
         let wide = fmax(1.0, t * wf * 0.34);
         let (l, r) = (round_i(mid - wide), round_i(mid + wide));
         c.set(l, 1 + y, Some('/'), None, None);
@@ -1270,9 +1256,7 @@ fn render_ascii_fallback(
                 continue;
             }
             let x = round_i(
-                wf * (0.5
-                    + curve * pw(1.0 - t, 2.0) * 0.28
-                    + mark.side as f64 * (0.34 * t + 0.50 * mark.setback as f64 / (ahead + 10.0))),
+                geo.middle(t) + wf * mark.side as f64 * (0.34 * t + 0.50 * mark.setback as f64 / (ahead + 10.0)),
             );
             if let Some(glyph) = ascii_landmark(&mark.kind) {
                 if mark.side != 0 && mark.setback < 160 {
@@ -1295,7 +1279,8 @@ fn render_ascii_fallback(
     }
 
     let rider = ["   .___.   ", "   (=-=)   ", "  ./#::\\.  ", "  (|#::|)  ", "   \\#|:/   ", "   /:::\\   ", "  || * ||  "];
-    let (rx, ry) = (idiv(w, 2) - idiv(clen(rider[0]), 2), 1 + scene - rider.len() as i64);
+    let place = place_rider(route, ride, &road_view, &geo, scene - 1);
+    let (rx, ry) = (round_i(place.x) - idiv(clen(rider[0]), 2), 1 + scene - rider.len() as i64);
     for (j, line) in rider.iter().enumerate() {
         if ry + j as i64 >= 1 {
             c.put(rx, ry + j as i64, line, None, None, false);
@@ -1519,17 +1504,13 @@ pub fn render(
     let along = fmod_py(ride.distance, route.length);
     let lap_ascent = route.gain_between(0.0, route.length);
     let grade_badge = format!(" {} ", percent(pos.grade, true, 1));
-    let road_name = route.scenery.as_ref().map(|s| s.at(ride.distance).name.clone()).unwrap_or_default();
-    let mut profile = format!(
+    let profile = format!(
         " PROFILE  {:.2} / {:.2} km  │  {:.0} m ASL  │  +{:.0} m/lap",
         along / 1000.0,
         route.length / 1000.0,
         pos.elevation,
         lap_ascent
     );
-    if !road_name.is_empty() {
-        profile += &format!("  │  {}", clean(&road_name));
-    }
     bar(&mut c, y, &profile, &grade_badge, MINT, PANEL_ALT);
     c.put(w - clen(&grade_badge), y, &grade_badge, Some(pick_grade(pos.grade)), Some(PANEL_ALT), true);
     let samples: Vec<Position> = (0..w).map(|i| route.at(route.length * i as f64 / (w - 1) as f64)).collect();

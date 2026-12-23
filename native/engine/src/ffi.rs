@@ -328,7 +328,7 @@ pub unsafe extern "C" fn sl_render_world_layer(
             let mut canvas = crate::Canvas::new(width, 0);
             let step = workout.map(|w| w.at(ride.elapsed));
             crate::screen::render_scene(&mut canvas, 0, height, route, &ride, paused != 0,
-                step.as_ref(), workout, crate::screen::effective_ftp(workout, ftp), true)
+                step.as_ref(), workout, crate::screen::effective_ftp(workout, ftp), true).0
         } else {
             crate::render_world(route, &ride, workout, paused != 0, width, height, ftp)
         };

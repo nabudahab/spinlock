@@ -1,7 +1,7 @@
 //! The window's page, drawn on the world's own pixel grid: scenery, text and lines all use the same square
 //! pixels, and the page grows to fill whatever shape the window has.
 
-use spinlock_engine::{render_world_landscape_with_labels, Label, Ride, Route, Workout};
+use spinlock_engine::{lean_shift, render_landscape_and_rider, Ride, Rider, Route, Workout, RIDER_ROWS};
 
 use crate::font::{Font, BIG, SMALL};
 
@@ -178,33 +178,22 @@ impl Canvas {
         y
     }
 
-    /// Fill the page with the course ahead, its signs and landmark names.
-    pub fn world(&mut self, route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, ftp: Option<f64>) {
-        self.world_with_avoid(route, ride, workout, paused, ftp, &[]);
-    }
-
-    /// Fill the page with the course ahead, keeping landmark names clear of `avoid` boxes `[x, y, w, h]`.
-    pub fn world_with_avoid(
-        &mut self,
-        route: &Route,
-        ride: &Ride,
-        workout: Option<&Workout>,
-        paused: bool,
-        ftp: Option<f64>,
-        avoid: &[[i32; 4]],
-    ) {
-        let labels = self.scenery(route, ride, workout, paused, ftp);
-        if route.scenery.is_some() {
-            self.labels(&labels, avoid);
+    /// Fill the page with the course ahead. Returns where on it the rider goes.
+    pub fn world(&mut self, route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, ftp: Option<f64>) -> Rider {
+        let rows = (self.h as i64 + 1) / 2;
+        let (scene, rider) = render_landscape_and_rider(route, ride, workout, paused, self.w as i64, rows, ftp);
+        for (to, from) in self.pixels.iter_mut().zip(&scene.px) {
+            *to = pack((from.0, from.1, from.2));
         }
+        rider
     }
 
-    /// A `w` by `h` picture of the course from `distance`, without words. `close` zooms in on half the view, with
+    /// A `w` by `h` picture of the course from `distance`. `close` zooms in on half the view, with
     /// its top left corner that far across and down the page.
     pub fn picture(route: &Route, distance: f64, w: i32, h: i32, close: Option<(f64, f64)>) -> Self {
         let zoom = if close.is_some() { 2 } else { 1 };
         let mut view = Self { w: w * zoom, h: h * zoom, pixels: vec![INK; (w * h * zoom * zoom) as usize] };
-        view.scenery(route, &Ride { distance, ..Ride::default() }, None, true, None);
+        view.world(route, &Ride { distance, ..Ride::default() }, None, true, None);
         let Some((across, down)) = close else { return view };
         let (x, y) = ((view.w as f64 * across) as i32, (view.h as f64 * down) as i32);
         let row = |r: i32| ((y + r) * view.w + x) as usize;
@@ -217,38 +206,6 @@ impl Canvas {
             for col in 0..picture.w {
                 self.put(x + col, y + row, picture.pixels[(row * picture.w + col) as usize]);
             }
-        }
-    }
-
-    fn scenery(&mut self, route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, ftp: Option<f64>) -> Vec<Label> {
-        let rows = (self.h as i64 + 1) / 2;
-        let (scene, labels) = render_world_landscape_with_labels(route, ride, workout, paused, self.w as i64, rows, ftp);
-        for (to, from) in self.pixels.iter_mut().zip(&scene.px) {
-            *to = pack((from.0, from.1, from.2));
-        }
-        labels
-    }
-
-    fn labels(&mut self, labels: &[Label], avoid: &[[i32; 4]]) {
-        let mut taken: Vec<(i32, i32, i32)> = Vec::new();
-        let mut said: Vec<&str> = Vec::new();
-        for label in labels {
-            if taken.len() == 2 {
-                break;
-            }
-            let text = fit(&label.text, (self.w - 10).max(20));
-            let (w, h) = (text_width(&text, &SMALL) + 4, 11);
-            let x = (label.x as i32 - w / 2).clamp(3, (self.w - w - 3).max(3));
-            let y = (label.y as i32 - h / 2).clamp(14, (self.h - h - 42).max(14));
-            let clash = |&(ox, oy, ow): &(i32, i32, i32)| x < ox + ow + 3 && x + w + 3 > ox && (y - oy).abs() < h + 3;
-            let blocked = |&[ax, ay, aw, ah]: &[i32; 4]| x < ax + aw + 2 && x + w + 2 > ax && y < ay + ah + 2 && y + h + 2 > ay;
-            if said.contains(&label.text.as_str()) || taken.iter().any(clash) || avoid.iter().any(blocked) {
-                continue;
-            }
-            said.push(&label.text);
-            taken.push((x, y, w));
-            self.fill(x, y, w, h, pack((label.plate.0, label.plate.1, label.plate.2)));
-            self.plain(&text, x + 2, y + 2, &SMALL, pack((label.ink.0, label.ink.1, label.ink.2)));
         }
     }
 
@@ -275,24 +232,27 @@ impl Canvas {
         at
     }
 
-    /// The rider from behind, with the bottom of the wheel at `bottom`.
-    pub fn rider(&mut self, center: i32, bottom: i32, phase: usize, blink: bool) {
-        let (ox, oy) = (center - 12, bottom - 32);
+    /// The rider from behind, leaning over the wheels where `rider` puts them; `sway` rocks the bike while climbing.
+    pub fn rider(&mut self, rider: Rider, sway: i32, phase: usize, blink: bool) {
+        let bottom = self.h - RIDER_ROWS as i32;
+        let (ox, oy) = (rider.x.round() as i32 + sway - 12, bottom - 32);
+        let lean = |y: i32| lean_shift(rider.lean, (bottom - 3 - y).max(0) as i64) as i32;
+        let mut fill = |x: i32, y: i32, w: i32, h: i32, color: u32| (y..y + h).for_each(|y| self.fill(x + lean(y), y, w, 1, color));
         let left_off = [0, -2, -4, -2][phase % 4];
         let right_off = [-4, -2, 0, -2][phase % 4];
         // Tire and seat post
-        self.fill(ox + 10, oy + 17, 5, 13, 0x17232a);
-        self.fill(ox + 12, oy + 23, 1, 5, 0x849198);
+        fill(ox + 10, oy + 17, 5, 13, 0x17232a);
+        fill(ox + 12, oy + 23, 1, 5, 0x849198);
         // Legs and shoes
         for (side, off) in [(-1i32, left_off), (1i32, right_off)] {
             let lx = ox + 12 + side * 4;
-            self.fill(lx, oy + 16 + off / 2, 2, 5, 0x283545);
-            self.fill(lx, oy + 20 + off / 2, 2, (4 + off - off / 2).max(2), 0xbf8264);
-            self.fill(lx - 1, oy + 24 + off, 4, 2, 0xefe8d6);
+            fill(lx, oy + 16 + off / 2, 2, 5, 0x283545);
+            fill(lx, oy + 20 + off / 2, 2, (4 + off - off / 2).max(2), 0xbf8264);
+            fill(lx - 1, oy + 24 + off, 4, 2, 0xefe8d6);
         }
         // Saddle and tail light
-        self.fill(ox + 8, oy + 17, 9, 2, 0x17232a);
-        self.fill(ox + 11, oy + 19, 3, 1, if blink { 0xed5143 } else { 0x872f32 });
+        fill(ox + 8, oy + 17, 9, 2, 0x17232a);
+        fill(ox + 11, oy + 19, 3, 1, if blink { 0xed5143 } else { 0x872f32 });
         const BODY: [&str; 16] = [
             ".......wwwh......", "......wwvwhh.....", "......whvwhv.....",
             ".......hnnv......", "......yanaso.....", "....yyoooooss....",
@@ -317,7 +277,8 @@ impl Canvas {
                     b'g' => 0x465263,
                     _ => continue,
                 };
-                self.put(ox + x as i32 + 4, oy + y as i32 + 1, color);
+                let y = oy + y as i32 + 1;
+                self.put(ox + x as i32 + 4 + lean(y), y, color);
             }
         }
     }

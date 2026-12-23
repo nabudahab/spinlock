@@ -13,7 +13,7 @@ mod gui_impl {
 
     use spinlock_engine::pymath::clock;
     use spinlock_engine::ride::DemoSensors;
-    use spinlock_engine::{Ride, Route, Workout};
+    use spinlock_engine::{lean_shift, Ride, Route, Workout};
     use winit::application::ApplicationHandler;
     use winit::dpi::LogicalSize;
     use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -54,57 +54,64 @@ mod gui_impl {
         let Moment { route, ride, workout, paused, .. } = *now;
         let grade = route.at(ride.distance).grade;
         let btn_y = if workout.is_some() { 30 } else { 10 };
-        let mut avoid: Vec<[i32; 4]> = Vec::new();
-        if workout.is_some() {
-            avoid.push([0, 0, page.w, 29]);
-        }
-        if now.details.is_some() {
-            avoid.push([0, btn_y, 132, 38]);
-            avoid.push([page.w - 128, btn_y - 2, 128, TALL + 4]);
-        }
-        page.world_with_avoid(route, ride, workout, paused, now.ftp, &avoid);
+        let place = page.world(route, ride, workout, paused, now.ftp);
 
         let phase = if paused { 0 } else { (now.crank as usize) % 4 };
         let sway = if !paused && grade >= 0.06 && ride.watts.unwrap_or(0.0) >= 170.0 { [-1, 0, 1, 0][phase] } else { 0 };
         let blink = !paused && ((ride.elapsed * 3.5) as i64) % 2 == 0;
-        // On a road the rider sits in the right-hand lane; inside a ground plan the view follows the rider's own line.
-        let mut lane = page.w as f64 / 10.0;
-        if let Some(plan) = route.scenery.as_ref().and_then(|s| s.plan.as_ref()) {
-            let at = plan.station(ride.distance, route.length);
-            let outside = (plan.start - at).min(at + route.length - plan.end).max(0.0);
-            lane *= (outside / 40.0).min(1.0);
-        }
-        let rider = page.w / 2 + lane.round() as i32 + sway;
-        page.rider(rider, page.h - 6, phase, blink);
+        page.rider(place, sway, phase, blink);
         let mark = page.horizon(route, ride.distance);
 
-        // Power, heart rate and cadence follow the dot, but never cover the rider.
+        // Power, heart rate and cadence follow the dot, but keep clear of the rider. Lines are laid out for a straight
+        // road, so that no bend rearranges them; in a bend they give way to the rider as far as the edge of the page.
         const CLEAR: i32 = 16;
-        let left_room = (rider - CLEAR - 4).max(0);
-        let right_lo = rider + CLEAR;
-        let right_room = (page.w - 4 - right_lo).max(0);
+        /// How far most bends carry the rider aside.
+        const BEND: i32 = 40;
+        let straight = place.straight.round() as i32;
+        let left_room = straight - CLEAR - 4 - BEND;
+        let right_room = page.w - 4 - straight - CLEAR - BEND;
+        let tilt = lean_shift(place.lean, 26) as i32;
+        let (left, right) = (place.x.round() as i32 - CLEAR + tilt.min(0), place.x.round() as i32 + CLEAR + tilt.max(0));
+        // Time and distance take the other side, with the slope under the wheels; split over two lines when tight.
+        // The sides swap with the dot halfway, not with the rider, who moves about in the bends.
+        let ahead = mark > page.w / 2;
+        let s_room = if ahead { left_room } else { right_room };
+        let time_s = clock(ride.elapsed);
+        let dist_s = format!("{:.1}km", ride.distance / 1000.0);
+        let slope = format!("{:+.1}%", grade * 100.0);
+        let slope_color = if grade >= 0.04 { ORANGE } else { PAPER };
+        let trip = format!("{time_s}  {dist_s}  ");
+        let one_w = text_width(&trip, &SMALL) + text_width(&slope, &SMALL);
+        let dist_gap = format!("{dist_s} ");
+        let line2_w = text_width(&dist_gap, &SMALL) + text_width(&slope, &SMALL);
+        let trip_w = if one_w <= s_room { one_w } else { line2_w.max(text_width(&time_s, &SMALL)) };
+        // The left end of a line of power figures `w` wide that would like to start at `x`: on their own side of the
+        // rider, short of the trip and on the page.
+        let page_w = page.w;
+        let clear = |x: i32, w: i32| {
+            if ahead {
+                x.max(right).max(trip_w + 9).min(page_w - 4 - w)
+            } else {
+                x.min(left - w).min(page_w - 9 - trip_w - w).max(4)
+            }
+        };
         let number = |v: Option<f64>| v.map_or("--".to_string(), |v| format!("{}", v.round() as i64));
         let (watts, pulse, cadence) = (number(ride.watts), format!("♥{}", number(ride.hr)), format!("{}rpm", number(ride.cadence)));
         let gap = 5;
         let watts_w = text_width(&watts, &BIG) + SMALL.width;
         let hr_cad_w = text_width(&pulse, &SMALL) + gap + text_width(&cadence, &SMALL);
         let single_w = watts_w + gap + hr_cad_w;
-        let ahead = mark > rider;
-        let (t_lo, t_room) = if ahead { (right_lo, right_room) } else { (4, left_room) };
+        let t_room = if ahead { right_room } else { left_room };
         let y = page.h - 29;
         if single_w <= t_room {
-            let wanted = mark - text_width(&watts, &BIG) / 2;
-            let hi = (t_lo + t_room - single_w).max(t_lo);
-            let x = wanted.clamp(t_lo, hi);
+            let x = clear(mark - text_width(&watts, &BIG) / 2, single_w);
             let end = page.text(&watts, x, y, &BIG, PAPER);
             let end = page.text("W", end, y + 4, &SMALL, PAPER);
             let end = page.text(&pulse, end + gap, y + 4, &SMALL, RED);
             page.text(&cadence, end + gap, y + 4, &SMALL, PAPER);
         } else {
             let block_w = watts_w.max(hr_cad_w);
-            let wanted = mark - block_w / 2;
-            let hi = (t_lo + t_room - block_w).max(t_lo);
-            let x = wanted.clamp(t_lo, hi);
+            let x = clear(mark - block_w / 2, block_w);
             let top = page.h - 40;
             let end = page.text(&watts, x, top, &BIG, PAPER);
             page.text("W", end, top + 4, &SMALL, PAPER);
@@ -112,32 +119,19 @@ mod gui_impl {
             page.text(&cadence, end + gap, y + 4, &SMALL, PAPER);
         }
 
-        // Time and distance take the other side, with the slope under the wheels; split over two lines when tight.
-        let (s_lo, s_room) = if ahead { (4, left_room) } else { (right_lo, right_room) };
-        let time_s = clock(ride.elapsed);
-        let dist_s = format!("{:.1}km", ride.distance / 1000.0);
-        let slope = format!("{:+.1}%", grade * 100.0);
-        let slope_color = if grade >= 0.04 { ORANGE } else { PAPER };
-        let trip = format!("{time_s}  {dist_s}  ");
-        let one_w = text_width(&trip, &SMALL) + text_width(&slope, &SMALL);
         if one_w <= s_room {
-            let x = if ahead { s_lo } else { (page.w - 4 - one_w).max(s_lo) };
+            let x = if ahead { 4 } else { page.w - 4 - one_w };
             let end = page.text(&trip, x, y + 4, &SMALL, MUTED);
             page.text(&slope, end, y + 4, &SMALL, slope_color);
+        } else if ahead {
+            page.text(&time_s, 4, page.h - 35, &SMALL, MUTED);
+            let end = page.text(&dist_gap, 4, y + 4, &SMALL, MUTED);
+            page.text(&slope, end, y + 4, &SMALL, slope_color);
         } else {
-            let dist_gap = format!("{dist_s} ");
-            let line2_w = text_width(&dist_gap, &SMALL) + text_width(&slope, &SMALL);
-            if ahead {
-                page.text(&time_s, s_lo, page.h - 35, &SMALL, MUTED);
-                let end = page.text(&dist_gap, s_lo, y + 4, &SMALL, MUTED);
-                page.text(&slope, end, y + 4, &SMALL, slope_color);
-            } else {
-                let right = page.w - 4;
-                page.text_right(&time_s, right, page.h - 35, &SMALL, MUTED);
-                let x2 = (right - line2_w).max(s_lo);
-                let end = page.text(&dist_gap, x2, y + 4, &SMALL, MUTED);
-                page.text(&slope, end, y + 4, &SMALL, slope_color);
-            }
+            let edge = page.w - 4;
+            page.text_right(&time_s, edge, page.h - 35, &SMALL, MUTED);
+            let end = page.text(&dist_gap, edge - line2_w, y + 4, &SMALL, MUTED);
+            page.text(&slope, end, y + 4, &SMALL, slope_color);
         }
 
         if let Some(plan) = workout {

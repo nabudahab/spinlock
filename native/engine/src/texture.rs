@@ -1,8 +1,8 @@
-//! Fixed pictures in square cells, drawn at any size and between pixels.
+//! Fixed pictures in square cells, drawn at any size with hard edges.
 //!
-//! A tree or a hedge is one picture that never changes. Each screen pixel takes the average of exactly the part of
-//! the picture it covers, so as the rider comes closer the picture grows and slides evenly: its cells keep their
-//! tones and their places, and no edge jumps by a whole pixel.
+//! A tree or a hedge is one picture that never changes. Each screen pixel shows the one cell under its middle, so
+//! every edge is sharp, and as the rider comes closer the cells keep their tones and their places. Where cells would
+//! be smaller than a pixel, blocks of 2, 4, 8... cells stand in for them, each in one tone.
 
 use crate::color::{Rgb, HAZE};
 use crate::pixels::PixelBuffer;
@@ -15,14 +15,13 @@ fn each(f: impl Fn(usize) -> f32) -> Sum {
     [f(0), f(1), f(2), f(3)]
 }
 
-/// Where a column of a picture goes: between the rows *top* and *bottom*, faded towards the haze (0 to 8, as in
-/// `tint`). A *cover* below 1 lets what is behind it through.
-#[derive(Clone, Copy)]
-pub struct Place {
-    pub top: f64,
-    pub bottom: f64,
-    pub haze: f64,
-    pub cover: f64,
+/// The fewest cells, doubling from one, that span at least a pixel when one spans *cell* pixels.
+fn block(cell: f64) -> usize {
+    let mut cells = 1;
+    while cells as f64 * cell < 1.0 && cells < 256 {
+        cells *= 2;
+    }
+    cells
 }
 
 pub struct Texture {
@@ -30,6 +29,10 @@ pub struct Texture {
     pub h: usize,
     /// For each column, the running totals of its cells from the top: h + 1 of them.
     down: Vec<Sum>,
+    /// Made of rails and posts, which stay a pixel thick: the cells from one post to the next. 0 for a solid picture.
+    posts: usize,
+    /// Cells across one post.
+    post: usize,
 }
 
 impl Texture {
@@ -48,92 +51,136 @@ impl Texture {
                 down.push(total);
             }
         }
-        Texture { w, h, down }
+        Texture { w, h, down, posts: 0, post: 0 }
     }
 
-    /// Draw the whole picture with its left edge at *left*, *cell* pixels to a cell across.
-    pub fn draw(&self, pb: &mut PixelBuffer, left: f64, cell: f64, place: Place) {
+    /// The same picture, drawn as rails and posts: each stays at least a pixel thick, until the posts stand too close
+    /// together to tell apart and only the rails go on.
+    pub fn thin(self) -> Texture {
+        let posts = (0..self.w).filter(|&x| self.begins_post(x)).count().max(1);
+        let post = (0..self.w).filter(|&x| self.is_post(x)).count() / posts;
+        Texture { posts: self.w / posts, post, ..self }
+    }
+
+    fn begins_post(&self, x: usize) -> bool {
+        self.is_post(x) && !self.is_post((x + self.w - 1) % self.w)
+    }
+
+    fn is_post(&self, x: usize) -> bool {
+        self.down[x * (self.h + 1) + self.h][3] as usize == self.h
+    }
+
+    /// Draw the whole picture with its top left corner at (*left*, *top*), *cell* pixels to a cell, faded towards the
+    /// haze (0 to 8, as in `tint`).
+    pub fn draw(&self, pb: &mut PixelBuffer, left: f64, top: f64, cell: f64, haze: f64) {
+        // Blocks are counted from the middle, so that both sides are cut alike.
+        let middle = self.w as i64 / 2;
+        let size = (block(cell) as i64).min(middle).max(1);
         let end = left + self.w as f64 * cell;
-        let mut strip = Vec::new();
-        let mut held = -1;
-        for x in (left.floor() as i64).max(0)..(end.ceil() as i64).min(pb.w) {
-            let (u0, u1) = ((x as f64 - left) / cell, ((x + 1) as f64 - left) / cell);
-            // Neighbouring pixels inside one cell are the same.
-            let inside = if u0.floor() == u1.floor() { u0 as i64 } else { -1 };
-            if inside < 0 || inside != held {
-                self.gather(u0.max(0.0), u1.min(self.w as f64), cell, &mut strip);
+        let (mut strip, mut held, mut wide) = (Vec::new(), i64::MAX, 0);
+        for x in ((left - 0.5).ceil() as i64).max(0)..((end - 0.5).ceil() as i64).min(pb.w) {
+            let at = ((((x as f64 + 0.5 - left) / cell) as i64).min(self.w as i64 - 1) - middle).div_euclid(size);
+            if at != held {
+                let columns = (middle + at * size).max(0) as usize..((middle + (at + 1) * size) as usize).min(self.w);
+                wide = columns.len();
+                self.gather(columns, &mut strip);
+                held = at;
             }
-            held = inside;
-            self.paint(pb, x, &strip, place);
+            self.paint(pb, x, &strip, wide, top, cell, size as usize, haze);
         }
     }
 
-    /// Draw screen column *x* of a wall whose picture repeats along it: the cells from *u0* to *u1*. `strip` is
-    /// working space.
-    pub fn draw_column(&self, pb: &mut PixelBuffer, x: i64, u0: f64, u1: f64, place: Place, strip: &mut Vec<Sum>) {
-        let (middle, half) = ((u0 + u1) / 2.0, ((u1 - u0).abs() / 2.0).max(0.01));
-        self.gather(middle - half, middle + half, 0.5 / half, strip);
-        self.paint(pb, x, strip, place);
+    /// Draw screen column *x* of a wall whose picture repeats along it: the column shows the cells from *u0* to *u1*,
+    /// standing between the rows *top* and *bottom*. `strip` is working space.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_column(&self, pb: &mut PixelBuffer, x: i64, u0: f64, u1: f64, top: f64, bottom: f64, haze: f64, strip: &mut Vec<Sum>) {
+        let top = top.min(bottom - 1.0);
+        let cell = (bottom - top) / self.h as f64;
+        let (from, across) = (u0.min(u1), (u1 - u0).abs().max(0.01));
+        let column = |u: f64| (u.floor() as i64).rem_euclid(self.w as i64) as usize;
+        let at = column(from + across / 2.0);
+        if self.posts > 0 {
+            // A post narrower than a pixel shows in the one pixel it begins in, while the posts stand apart; the other
+            // pixels show what hangs between them.
+            let at = if across >= self.post as f64 {
+                let apart = across * 3.0 <= self.posts as f64;
+                let mut cells = (from.ceil() as i64..(from + across).ceil() as i64).map(|u| column(u as f64));
+                let begins = cells.find(|&x| self.begins_post(x)).filter(|_| apart);
+                begins.or_else(|| (0..self.w).map(|n| (at + n) % self.w).find(|&x| !self.is_post(x))).unwrap_or(at)
+            } else {
+                at
+            };
+            self.gather(at..at + 1, strip);
+            self.paint_rails(pb, x, strip, top, cell, haze);
+        } else {
+            let wide = block(1.0 / across);
+            let at = at / wide * wide;
+            let columns = at..(at + wide).min(self.w);
+            let wide = columns.len();
+            self.gather(columns, strip);
+            self.paint(pb, x, strip, wide, top, cell, block(cell), haze);
+        }
     }
 
-    /// The running totals from the top of everything between *u0* and *u1* cells along, times *scale*.
-    fn gather(&self, u0: f64, u1: f64, scale: f64, strip: &mut Vec<Sum>) {
+    /// The running totals from the top of some columns taken together.
+    fn gather(&self, columns: std::ops::Range<usize>, strip: &mut Vec<Sum>) {
         strip.clear();
         strip.resize(self.h + 1, [0.0; 4]);
-        for i in u0.floor() as i64..u1.ceil() as i64 {
-            let share = ((u1.min((i + 1) as f64) - u0.max(i as f64)) * scale) as f32;
-            let from = i.rem_euclid(self.w as i64) as usize * (self.h + 1);
+        for x in columns {
+            let from = x * (self.h + 1);
             for (total, cell) in strip.iter_mut().zip(&self.down[from..from + self.h + 1]) {
-                *total = each(|k| total[k] + cell[k] * share);
+                *total = each(|k| total[k] + cell[k]);
             }
         }
     }
 
-    fn paint(&self, pb: &mut PixelBuffer, x: i64, strip: &[Sum], place: Place) {
-        let Place { top, bottom, haze, cover } = place;
-        let (y0, y1) = ((top.floor() as i64).max(0), (bottom.ceil() as i64).min(pb.clip_bottom));
-        if y0 >= y1 || bottom <= top {
-            return;
-        }
-        let per = (self.h as f64 / (bottom - top)) as f32; // cells to a pixel
-        let height = self.h as f32;
+    /// The tone of the cells *from*..*to* down a strip of *wide* columns, if at least a third of them are painted: enough
+    /// to keep the top of a small tree far away.
+    fn tone(strip: &[Sum], from: usize, to: usize, haze: f64, wide: usize) -> Option<Rgb> {
+        let sum = each(|k| strip[to][k] - strip[from][k]);
         let fade = (haze.clamp(0.0, 8.0) * 0.056) as f32;
-        let air = [HAZE.0 as f32, HAZE.1 as f32, HAZE.2 as f32];
-        let scale = cover as f32 / per;
-        // (cell, how far into it) at a screen row
-        let cell_at = |y: i64| {
-            let v = ((y as f64 - top) as f32 * per).clamp(0.0, height);
-            let i = (v as usize).min(self.h - 1);
-            (i, v - i as f32)
-        };
-        let total_at = |(i, f): (usize, f32)| each(|k| strip[i][k] + (strip[i + 1][k] - strip[i][k]) * f);
-        let mut from = cell_at(y0);
-        let mut above = total_at(from);
-        let mut held = usize::MAX;
-        let (mut own, mut seen) = ([0.0f32; 3], 0.0f32);
-        let mut at = pb.idx(x, y0);
-        for y in y0..y1 {
-            let to = cell_at(y + 1);
-            let below = total_at(to);
-            // Neighbouring pixels inside one cell are the same.
-            if from.0 != to.0 || held != to.0 || y + 1 == y1 {
-                let share = each(|k| (below[k] - above[k]) * scale);
-                seen = share[3].min(1.0);
-                own = [0, 1, 2].map(|k| share[k] * (1.0 - fade) + air[k] * fade * seen + 0.5);
-                held = if from.0 == to.0 { to.0 } else { usize::MAX };
+        let mix = |own: f32, air: u8| (own / sum[3] * (1.0 - fade) + air as f32 * fade + 0.5) as u8;
+        (sum[3] > 0.0 && sum[3] * 3.0 >= (wide * (to - from)) as f32).then(|| Rgb(mix(sum[0], HAZE.0), mix(sum[1], HAZE.1), mix(sum[2], HAZE.2)))
+    }
+
+    /// One screen column in blocks *wide* by *tall* cells.
+    #[allow(clippy::too_many_arguments)]
+    fn paint(&self, pb: &mut PixelBuffer, x: i64, strip: &[Sum], wide: usize, top: f64, cell: f64, tall: usize, haze: f64) {
+        let bottom = top + self.h as f64 * cell;
+        let (mut held, mut tone) = (usize::MAX, None);
+        for y in ((top - 0.5).ceil() as i64).max(0)..((bottom - 0.5).ceil() as i64).min(pb.clip_bottom) {
+            let at = (((y as f64 + 0.5 - top) / cell) as usize).min(self.h - 1) / tall;
+            if at != held {
+                tone = Self::tone(strip, at * tall, ((at + 1) * tall).min(self.h), haze, wide);
+                held = at;
             }
-            (from, above) = (to, below);
-            if seen > 0.996 {
-                pb.px[at] = Rgb(own[0] as u8, own[1] as u8, own[2] as u8);
-            } else if seen > 0.004 {
-                let (under, rest) = (pb.px[at], 1.0 - seen);
-                pb.px[at] = Rgb(
-                    (under.0 as f32 * rest + own[0]) as u8,
-                    (under.1 as f32 * rest + own[1]) as u8,
-                    (under.2 as f32 * rest + own[2]) as u8,
-                );
+            if let Some(tone) = tone {
+                pb.put(x, y, tone);
             }
-            at += pb.w as usize;
+        }
+    }
+
+    /// One screen column of rails and posts.
+    fn paint_rails(&self, pb: &mut PixelBuffer, x: i64, strip: &[Sum], top: f64, cell: f64, haze: f64) {
+        let tone = |i: usize| Self::tone(strip, i, i + 1, haze, 1);
+        let row = |i: usize| (top + i as f64 * cell).round() as i64;
+        let mut i = 0;
+        while i < self.h {
+            let from = i;
+            while i < self.h && tone(i).is_some() {
+                i += 1;
+            }
+            if i > from {
+                let first = row(from);
+                let rows = (row(i) - first).max(1);
+                for y in first.max(0)..(first + rows).min(pb.clip_bottom) {
+                    let at = from + ((y - first) * (i - from) as i64 / rows) as usize;
+                    if let Some(tone) = tone(at) {
+                        pb.put(x, y, tone);
+                    }
+                }
+            }
+            i += 1;
         }
     }
 }

@@ -15,12 +15,12 @@ use crate::facades;
 use crate::pixels::PixelBuffer;
 use crate::pymath::*;
 use crate::scenery::{
-    Beyond, Canopy, Cover, Landmark, Low, Paint, Plan, PlanKind, PlanName, PlanThing, Poles, Road, Scenery, Section, Side,
+    Beyond, Canopy, Cover, Landmark, Low, Paint, Plan, PlanKind, PlanThing, Poles, Road, Scenery, Section, Side,
 };
 use crate::sprites::{draw_tree, paint, Brush, Painter, TreeKind, CAR_TONES};
 use crate::terrain::Route;
-use crate::texture::{Place, Texture};
-use crate::view::{RoadView, NEAR};
+use crate::texture::Texture;
+use crate::view::{heading, RoadView, FAR, NEAR};
 
 pub const SLABS: [f64; 28] = [
     -8.0, 0.0, 1.6, 3.4, 5.4, 7.6, 10.0, 13.0, 16.5, 20.5, 25.0, 30.0, 36.0, 43.0, 51.0, 60.0, 70.0, 82.0, 96.0, 112.0, 130.0,
@@ -210,33 +210,6 @@ fn is_standout(kind: &str) -> bool {
         "church" | "courthouse" | "theatre" | "gas_station" | "depot" | "stadium" | "tower" | "fountain" | "firehouse" | "caboose" | "gazebo"
     )
 }
-fn is_labelled(kind: &str) -> bool {
-    matches!(
-        kind,
-        "church"
-            | "school"
-            | "water_tower"
-            | "grain_elevator"
-            | "cemetery"
-            | "theatre"
-            | "courthouse"
-            | "stadium"
-            | "bridge"
-            | "depot"
-            | "hall"
-            | "restaurant"
-            | "gas_station"
-            | "store"
-            | "tower"
-            | "fountain"
-            | "caboose"
-            | "gazebo"
-            | "shelter"
-            | "parking"
-            | "obelisk"
-    )
-}
-
 const KEYWORDS: &[(&str, &str)] = &[
     ("bell tower", "bell"),
     ("courthouse", "courthouse"),
@@ -356,7 +329,11 @@ impl Wall {
             Wall::Girder => girder_column(v),
             Wall::Woods | Wall::Facade | Wall::Shopfront => unreachable!("drawn whole, or building by building"),
         };
-        Texture::new(&if self == Wall::Woods { forest() } else { (0..self.grain().1).map(column).collect::<Vec<_>>() })
+        match self {
+            Wall::Woods => Texture::new(&forest()),
+            Wall::Corn | Wall::Parapet => Texture::new(&(0..self.grain().1).map(column).collect::<Vec<_>>()),
+            _ => Texture::new(&(0..self.grain().1).map(column).collect::<Vec<_>>()).thin(),
+        }
     }
 
     fn is_front(self) -> bool {
@@ -791,7 +768,10 @@ fn low_picture(low: Low, dim: i64) -> Rc<Texture> {
         Low::Truss => truss_column(idiv(v, 3), rgb(58, 112, 106)),
         Low::Railing | Low::Mosaic => railing_column(v, low == Low::Mosaic),
     };
-    let build = || Rc::new(Texture::new(&(0..facades::CELLS).map(column).collect::<Vec<_>>()));
+    let build = || {
+        let picture = Texture::new(&(0..facades::CELLS).map(column).collect::<Vec<_>>());
+        Rc::new(if matches!(low, Low::Hedge | Low::Parapet) { picture } else { picture.thin() })
+    };
     LOW_PICTURES.with(|cache| cache.borrow_mut().entry((low, dim)).or_insert_with(build).clone())
 }
 
@@ -849,17 +829,91 @@ fn skyline(kind: Sky, u: f64) -> (f64, f64) {
     }
 }
 
-/// The geometry of the frame: where the road's centre and edge fall at depth t.
-#[derive(Clone, Copy)]
+/// The road ahead as seen by a camera NEAR metres behind the rider, on the same line and looking the way that line
+/// runs under it. In a bend the rider is already round part of it, so rider and road move to the inside together,
+/// and each bend stays where it is on the course while the rider comes up to it.
+#[derive(Clone, Debug)]
 pub struct Geometry {
     pub wf: f64,
-    pub curve: f64,
+    /// Where the camera looks, in radians clockwise from north.
+    pub head: f64,
+    /// Pixels to a full turn of the horizon.
+    pub period: f64,
+    /// How sharply the road bends under the rider, in radians a metre, to the right.
+    pub bend: f64,
+    /// Every LOOK metres from the camera on: how far the road has turned from where the camera looks, and the sum of
+    /// that over the metres before it.
+    road: Vec<(f64, f64)>,
 }
 
+/// Metres between the points of `Geometry::road`, and between the headings it is read from.
+const LOOK: f64 = 2.0;
+const HEADINGS: f64 = 5.0;
+
 impl Geometry {
-    #[inline]
+    pub fn new(route: &Route, distance: f64, wf: f64) -> Geometry {
+        let period = fmax(260.0, 3.0 * wf);
+        // The headings are taken at fixed places on the course and followed from one to the next, so a hairpin turns
+        // the same way from wherever it is seen.
+        let camera = distance - NEAR;
+        let first = (camera / HEADINGS).floor() - 2.0;
+        let mut headings = vec![heading(route, first * HEADINGS)];
+        for n in 1..=((FAR + NEAR) / HEADINGS) as i64 + 6 {
+            let last = headings[n as usize - 1];
+            let turn = fmod_py(heading(route, (first + n as f64) * HEADINGS) - last + PI, TAU) - PI;
+            headings.push(last + turn);
+        }
+        // Averaged over 25 m, so that turning back on the spot swings the view round instead of flipping it.
+        let headings: Vec<f64> = headings.windows(5).map(|near| near.iter().sum::<f64>() / 5.0).collect();
+        let heading_at = |place: f64| {
+            let at = fmax(0.0, place / HEADINGS - first - 2.0);
+            let i = (at as usize).min(headings.len() - 2);
+            headings[i] + (headings[i + 1] - headings[i]) * (at - i as f64)
+        };
+        let head = heading_at(camera);
+        // Even a hairpin leaves the far end of the road in view.
+        let most = fmax(1e-6, 0.42 * wf * TAU / period);
+        let mut road: Vec<(f64, f64)> = Vec::new();
+        for n in 0..=((FAR + NEAR) / LOOK) as i64 {
+            let turn = most * ((heading_at(camera + n as f64 * LOOK) - head) / most).tanh();
+            let sum = road.last().map_or(0.0, |&(before, sum)| sum + (before + turn) / 2.0 * LOOK);
+            road.push((turn, sum));
+        }
+        let bend = (heading_at(distance + 8.0) - heading_at(distance - 8.0)) / 16.0;
+        Geometry { wf, head, period, bend, road }
+    }
+
+    /// How far the road has turned, in radians, *ahead* metres before the rider.
+    pub fn turn(&self, ahead: f64) -> f64 {
+        self.road[(((ahead + NEAR) / LOOK) as usize).min(self.road.len() - 1)].0
+    }
+
+    /// Screen x of the middle of the road at depth *t*. The far end keeps pace with the horizon.
     pub fn middle(&self, t: f64) -> f64 {
-        self.wf * 0.5 + self.curve * pw(1.0 - t, 2.0) * self.wf * 0.30
+        let last = self.road.len() - 1;
+        let (turn, sum) = self.road[last];
+        let far = last as f64 * LOOK;
+        // t times the sum so far, in NEAR metres
+        let aside = if t * far <= NEAR {
+            t * sum + (NEAR - t * far) * turn
+        } else {
+            let at = NEAR / (t * LOOK);
+            let i = (at as usize).min(last - 1);
+            t * (self.road[i].1 + (self.road[i + 1].1 - self.road[i].1) * (at - i as f64))
+        };
+        self.wf * 0.5 + self.period / TAU * aside / NEAR
+    }
+
+    /// Whether the sun at *sun_x* lights the left side of something standing at *x*: one with the sun beyond it is lit
+    /// from the sun's side, and with the sun behind the camera from the side away from the point opposite the sun.
+    /// So as the view turns they change over one by one, not all at once.
+    pub fn lit_left(&self, x: f64, sun_x: f64) -> bool {
+        let aside = sun_x - self.wf * 0.5;
+        if aside.abs() <= self.period / 4.0 {
+            sun_x < x
+        } else {
+            x < sun_x - self.period / 2.0 * aside.signum()
+        }
     }
 
     #[inline]
@@ -905,31 +959,6 @@ impl GroundMark {
     }
 }
 
-/// A town board or a landmark's name: (rank, ahead, x, y, text, ink, plate).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Label {
-    pub rank: i64,
-    pub ahead: f64,
-    pub x: i64,
-    pub y: i64,
-    pub text: String,
-    pub ink: Rgb,
-    pub plate: Rgb,
-}
-
-impl Label {
-    pub fn cmp_py(&self, o: &Label) -> std::cmp::Ordering {
-        self.rank
-            .cmp(&o.rank)
-            .then(self.ahead.partial_cmp(&o.ahead).unwrap_or(std::cmp::Ordering::Equal))
-            .then(self.x.cmp(&o.x))
-            .then(self.y.cmp(&o.y))
-            .then(self.text.cmp(&o.text))
-            .then(self.ink.cmp(&o.ink))
-            .then(self.plate.cmp(&o.plate))
-    }
-}
-
 /// Everything that stands up, as sorted and drawn back to front.
 #[derive(Clone, Copy, Debug)]
 pub enum Scene<'a> {
@@ -944,7 +973,6 @@ pub enum Scene<'a> {
     PlanWall { an: f64, dn: f64, un: f64, af: f64, df: f64, uf: f64, style: usize, dim: i64, floor: Option<(f64, f64)> },
     PlanTree { right: f64, seed: i64, kind: TreeKind, size: i64 },
     PlanThing { thing: &'a PlanThing },
-    PlanName { name: &'a PlanName },
 }
 
 pub struct World<'a> {
@@ -953,11 +981,13 @@ pub struct World<'a> {
     geo: Geometry,
     d: f64,
     elapsed: f64,
+    /// Screen x of the sun, off the page when it is to the side or behind.
+    sun_x: f64,
+    /// Whether the sun lights the walls on the right of the road.
     sun_left: bool,
     w: i64,
     unit: f64,
     spread: f64,
-    pub labels: Vec<Label>,
     wires: HashMap<i64, (f64, f64, f64)>,
     marks: Vec<(f64, &'a Landmark)>,
     sections: Vec<(f64, f64, &'a Section)>,
@@ -980,7 +1010,7 @@ fn planned(plan: Option<&Plan>, length: f64, distance: f64) -> bool {
 
 impl<'a> World<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(pb: &PixelBuffer, view: &'a RoadView<'a>, route: &'a Route, distance: f64, elapsed: f64, geo: Geometry, sun_left: bool) -> Self {
+    pub fn new(pb: &PixelBuffer, view: &'a RoadView<'a>, route: &'a Route, distance: f64, elapsed: f64, geo: Geometry, sun_x: f64) -> Self {
         let scene = route.scenery.as_ref().expect("a course with scenery");
         let scale = fmin(pb.w as f64 / 120.0, pb.h as f64 / 56.0);
         let plan = scene.plan.as_ref();
@@ -988,17 +1018,18 @@ impl<'a> World<'a> {
             Some(plan) if planned(Some(plan), scene.length, distance) => plan.offset(plan.station(distance, scene.length)),
             _ => 0.0,
         };
+        let sun_left = sun_x < pb.w as f64 * 0.5;
         let mut world = World {
             view,
             scene,
             geo,
             d: distance,
             elapsed,
+            sun_x,
             sun_left,
             w: pb.w,
             unit: 6.0 * scale,
             spread: 4.4 * scale,
-            labels: Vec::new(),
             wires: HashMap::new(),
             marks: scene
                 .landmarks_ahead(distance, view.far, 12.0)
@@ -1055,7 +1086,7 @@ impl<'a> World<'a> {
 
     #[inline]
     fn x(&self, t: f64, side: i64, offset: f64, width: f64) -> f64 {
-        self.geo.middle(fmin(t, 1.0)) + side as f64 * (self.geo.half(t) * width + self.spread * t * offset)
+        self.geo.middle(t) + side as f64 * (self.geo.half(t) * width + self.spread * t * offset)
     }
 
     fn section(&self, ahead: f64) -> &'a Section {
@@ -1085,7 +1116,7 @@ impl<'a> World<'a> {
     // --- sky line -----------------------------------------------------------------------------
 
     /// The far distance: a pale plain or ridge, then a nearer tree line or roofline.
-    pub fn backdrop(&self, pb: &mut PixelBuffer, hy: i64, pan: f64) {
+    pub fn backdrop(&self, pb: &mut PixelBuffer, hy: i64, pan: f64, period: f64) {
         let w = self.w;
         let look = fmin(240.0, self.view.far - 1.0);
         let ahead = self.section(look);
@@ -1117,13 +1148,15 @@ impl<'a> World<'a> {
         let wf = w as f64;
         for x in 0..w {
             let f = fmin(1.0, fmax(0.0, (x as f64 - wf * 0.42) / (wf * 0.16)));
-            let u = x as f64 + pan;
+            // The skyline goes once round the horizon and runs smoothly into its own beginning.
+            let u = fmod_py(x as f64 + pan, period);
+            let join = fmax(0.0, 1.0 - (period - u) / 40.0);
             let (mut far, mut near) = (0.0f64, 0.0f64);
             for (weight, kind) in [(1.0 - f, kinds[0]), (f, kinds[1])] {
                 if weight > 0.0 {
-                    let (a, b) = skyline(kind, u);
-                    far += weight * a;
-                    near += weight * b;
+                    let ((a, b), (c, d)) = (skyline(kind, u), skyline(kind, u - period));
+                    far += weight * (a + (c - a) * join);
+                    near += weight * (b + (d - b) * join);
                 }
             }
             let kind = if f < 0.5 { kinds[0] } else { kinds[1] };
@@ -1185,7 +1218,7 @@ impl<'a> World<'a> {
             for k in 1..count {
                 let kf = k as f64;
                 let wave = 0.5 * ((3 + 2 * k) as f64 * u + 1.9 * kf).sin() + 0.3 * ((8 + 3 * k) as f64 * u + kf).sin();
-                let bump = if wooded { imod(hash2(idiv(trunc_i(x as f64 + pan), 2), 31 + k), 2) } else { 0 };
+                let bump = if wooded { imod(hash2(idiv(trunc_i(fmod_py(x as f64 + pan, period)), 2), 31 + k), 2) } else { 0 };
                 let line = hy
                     + round_i(height as f64 * pw(kf / count as f64, 0.85) + wave * height as f64 / count as f64 * 0.42)
                     - bump;
@@ -1982,7 +2015,7 @@ impl<'a> World<'a> {
                 if depth < 2600.0 {
                     out.push((depth, Scene::Skyline { mark, ahead }));
                 }
-            } else if ahead < far && (mark.kind != "pond" || !mark.label.is_empty()) {
+            } else if ahead < far && mark.kind != "pond" && !is_sign(&mark.kind) {
                 out.push((ahead, Scene::Mark { mark }));
             }
         }
@@ -2260,12 +2293,6 @@ impl<'a> World<'a> {
                 _ => out.push((ahead, Scene::PlanThing { thing })),
             }
         }
-        for name in &plan.names {
-            let ahead = name.station - start;
-            if 6.0 < ahead && ahead < 90.0 {
-                out.push((ahead, Scene::PlanName { name }));
-            }
-        }
     }
 
     /// Draw one sprite; *ahead* is the depth it was sorted by.
@@ -2282,7 +2309,7 @@ impl<'a> World<'a> {
         let (t, y) = self.view.project(ahead);
         let level = haze_level(t);
         let m = self.unit * t;
-        if matches!(*payload, Scene::PlanTree { .. } | Scene::PlanThing { .. } | Scene::PlanName { .. }) {
+        if matches!(*payload, Scene::PlanTree { .. } | Scene::PlanThing { .. }) {
             return self.plan_thing(pb, payload, ahead, t, y, level, m);
         }
         let section = self.section(ahead);
@@ -2297,9 +2324,9 @@ impl<'a> World<'a> {
             return;
         }
         match *payload {
-            Scene::Tree { seed, kind, .. } => draw_tree(pb, x, y, m, kind, seed, haze(t), self.sun_left),
+            Scene::Tree { seed, kind, .. } => draw_tree(pb, x, y, m, kind, seed, haze(t), self.geo.lit_left(x, self.sun_x)),
             Scene::Pole { gap, .. } => self.pole(pb, x, y, m, level, ahead, side, gap),
-            Scene::Thing { painter, seed, .. } => paint(painter, &mut Brush::new(pb, x, y, m, level).sun(self.sun_left), seed, side),
+            Scene::Thing { painter, seed, .. } => paint(painter, &mut Brush::new(pb, x, y, m, level).sun(self.geo.lit_left(x, self.sun_x)), seed, side),
             _ => unreachable!(),
         }
     }
@@ -2367,7 +2394,7 @@ impl<'a> World<'a> {
             let (tall_px, first) = (tall * px_per_m + 1.0, top.max(0));
             let lead = first as f64 - (base_f + 1.0 - tall_px);
             let low = kind == Wall::Shopfront && front.is_none();
-            let column = facade_column(clip.min(base + 1) - first, tall_px, lead, v, level, low, paint, floors, dim);
+            let column = facade_column((clip.min(base + 1) - first).max(0), tall_px, lead, v, level, low, paint, floors, dim);
             for (y, tone) in (first..).zip(column) {
                 pb.put(x, y, tone);
             }
@@ -2450,10 +2477,8 @@ impl<'a> World<'a> {
         let ((t0, y0), (t1, y1)) = (self.view.project(far.0), self.view.project(near.0));
         let (x0, x1) = (far.1, near.1);
         let (left, right) = (fmin(x0, x1), fmax(x0, x1));
-        // Pieces that meet share no column. One too narrow for a column of its own is drawn as faint as it is narrow.
-        let cover = fmin(1.0, right - left);
-        let (first, last) =
-            if cover < 1.0 { let x = ((left + right) / 2.0).floor(); (x, x + 1.0) } else { ((left - 0.5).ceil(), (right - 0.5).ceil()) };
+        // A piece has the columns whose middles it covers, so pieces that meet share none and leave none out.
+        let (first, last) = ((left - 0.5).ceil(), (right - 0.5).ceil());
         let depth = far.0 - near.0;
         // (depth, how far from the far end on screen, metres ahead, cells along) at a screen x
         let at = |x: f64| {
@@ -2469,8 +2494,7 @@ impl<'a> World<'a> {
             pb.clip_bottom = self.view.clip_bottom(ahead); // each column meets the ground at its own depth
             let bottom = y0 + f * (y1 - y0) + 1.0;
             let (u0, u1) = (at(x as f64).3, at((x + 1) as f64).3);
-            let place = Place { top: bottom - height * self.unit * t, bottom, haze: haze(t), cover };
-            picture.draw_column(pb, x, fmin(u0, u1), fmax(u0, u1), place, &mut strip);
+            picture.draw_column(pb, x, u0, u1, bottom - height * self.unit * t, bottom, haze(t), &mut strip);
         }
     }
 
@@ -2512,11 +2536,11 @@ impl<'a> World<'a> {
         let edge = (corner - 0.5).ceil() as i64;
         let (first, last) = if side > 0 { (edge, self.w) } else { (0, edge) };
         let bottom = y + 1.0;
-        let place = Place { top: bottom - height * self.unit * t, bottom, haze: haze(t), cover: 1.0 };
+        let top = bottom - height * self.unit * t;
         let mut strip = Vec::new();
         for x in first.max(0)..last.min(self.w) {
             let (u0, u1) = ((x as f64 - corner).abs() / grain, ((x + 1) as f64 - corner).abs() / grain);
-            picture.draw_column(pb, x, fmin(u0, u1) + shift, fmax(u0, u1) + shift, place, &mut strip);
+            picture.draw_column(pb, x, u0 + shift, u1 + shift, top, bottom, haze(t), &mut strip);
         }
     }
 
@@ -2631,7 +2655,7 @@ impl<'a> World<'a> {
     /// Screen x of a point *right* metres to the right of a plan's centre line.
     #[inline]
     fn plan_x(&self, t: f64, right: f64) -> f64 {
-        self.geo.middle(fmin(t, 1.0)) + self.spread * t * (right - self.offset)
+        self.geo.middle(t) + self.spread * t * (right - self.offset)
     }
 
     /// A flat piece of wall from its near end to its far end: metres ahead, right and along the wall. A building's
@@ -2698,20 +2722,15 @@ impl<'a> World<'a> {
         }
     }
 
-    /// A tree, a piece of furniture, a monument or a building's name standing on a plan.
+    /// A tree, a piece of furniture or a monument standing on a plan.
     #[allow(clippy::too_many_arguments)]
     fn plan_thing(&mut self, pb: &mut PixelBuffer, payload: &Scene<'a>, ahead: f64, t: f64, y: f64, level: i64, m: f64) {
         let base = round_i(y) as f64;
-        let (ink, plate) = (rgb(244, 244, 240), rgb(30, 34, 46));
         let thing = match *payload {
-            Scene::PlanName { name } => {
-                let x = self.plan_x(t, name.right);
-                return self.label(x, base - name.height * m - 2.0, &name.label, ahead, ink, plate, 90.0, 2);
-            }
             Scene::PlanTree { right, seed, kind, size } => {
                 let x = self.plan_x(t, right);
                 if !(x < -40.0 * m - 4.0 || x > self.w as f64 + 40.0 * m + 4.0) {
-                    draw_tree(pb, x, y, m * size as f64 / 100.0, kind, seed, haze(t), self.sun_left);
+                    draw_tree(pb, x, y, m * size as f64 / 100.0, kind, seed, haze(t), self.geo.lit_left(x, self.sun_x));
                 }
                 return;
             }
@@ -2722,23 +2741,16 @@ impl<'a> World<'a> {
         if x < -40.0 * m - 4.0 || x > self.w as f64 + 40.0 * m + 4.0 {
             return;
         }
-        let tall = match thing.kind {
+        match thing.kind {
             PlanKind::Thing(painter) => {
                 if painter == Painter::Signal && ((thing.right - self.offset).abs() < 4.8 || ahead < 5.0) {
                     return;
                 }
-                let mut brush = Brush::new(pb, x, y, m * thing.size as f64 / 100.0, level).sun(self.sun_left);
+                let mut brush = Brush::new(pb, x, y, m * thing.size as f64 / 100.0, level).sun(self.geo.lit_left(x, self.sun_x));
                 brush.spin = self.elapsed;
                 paint(painter, &mut brush, thing.variant, if thing.right > self.offset { 1 } else { -1 });
-                painter.height() * m * thing.size as f64 / 100.0
             }
-            _ => {
-                self.gateway(pb, t, base, thing.right, thing.variant as f64 / 10.0, level, m);
-                7.0 * m
-            }
-        };
-        if !thing.caption.is_empty() {
-            self.label(x, base - tall - 2.0, &thing.caption, ahead, ink, plate, 150.0, 0);
+            _ => self.gateway(pb, t, base, thing.right, thing.variant as f64 / 10.0, level, m),
         }
     }
 
@@ -2751,7 +2763,7 @@ impl<'a> World<'a> {
             return;
         }
         for (px, side) in [(lx, -1i64), (rx, 1)] {
-            paint(Painter::Pier, &mut Brush::new(pb, px, base, m, level).sun(self.sun_left), 2, side);
+            paint(Painter::Pier, &mut Brush::new(pb, px, base, m, level).sun(self.geo.lit_left(px, self.sun_x)), 2, side);
         }
         let (arch_dk, arch_hi) = (tint(rgb(34, 38, 44), level), tint(rgb(206, 184, 126), level));
         let (x0, x1) = (round_i(lx), round_i(rx));
@@ -2820,38 +2832,16 @@ impl<'a> World<'a> {
                 "rail" => {
                     for side in [-1, 1] {
                         let x = self.x(t, side, 2.2, width);
-                        paint(Painter::Crossbuck, &mut Brush::new(pb, x, base, m, level).sun(self.sun_left), 0, side);
+                        paint(Painter::Crossbuck, &mut Brush::new(pb, x, base, m, level).sun(self.geo.lit_left(x, self.sun_x)), 0, side);
                     }
                 }
                 "underpass" | "overhead" => self.interstate(pb, mark, ahead, t, round_i(base) as f64, width, level),
-                "creek" | "river" => {
-                    if !mark.label.is_empty() && 8.0 < ahead && ahead < 120.0 {
-                        let x = self.x(t, 1, 2.6, width);
-                        paint(Painter::Sign, &mut Brush::new(pb, x, base, m, level).sun(self.sun_left), 2, 1);
-                        self.label(x, base - 3.4 * m, &mark.label, ahead, rgb(236, 240, 236), rgb(36, 96, 62), 95.0, 1);
-                    }
-                }
                 _ => {}
             }
             return;
         }
-        if is_sign(kind) || kind == "pond" {
-            // a named lake is announced by a board at the roadside
-            let side = if mark.side != 0 { mark.side } else { 1 };
-            let x = self.x(t, side, fmax(3.2, fmin(9.0, mark.setback as f64)), width);
-            paint(Painter::Sign, &mut Brush::new(pb, x, base, m, level).sun(self.sun_left), if kind == "town_sign" { 1 } else { 3 }, side);
-            let (ink, plate) =
-                if kind == "town_sign" { (rgb(244, 246, 244), rgb(26, 98, 60)) } else { (rgb(250, 240, 214), rgb(112, 74, 46)) };
-            self.label(x, base - 3.2 * m, &mark.label, ahead, ink, plate, 120.0, 0);
-            return;
-        }
         if self.fronted.iter().any(|f| *f == mark) {
-            // already standing in the storefront row: only its name is left to show
-            if !mark.label.is_empty() && clen(&mark.label) < 30 {
-                let x = self.x(t, mark.side, 3.0, width);
-                self.label(x, base - 9.5 * m, &mark.label, ahead, rgb(244, 244, 240), rgb(30, 34, 46), 80.0, 2);
-            }
-            return;
+            return; // stands in its storefront row already
         }
         let mut painter = Painter::get(kind).unwrap_or(Painter::House);
         if kind == "courthouse" {
@@ -2882,27 +2872,13 @@ impl<'a> World<'a> {
             return;
         }
         {
-            let mut brush = Brush::new(pb, x, base, m * scale, level).sun(self.sun_left);
+            let mut brush = Brush::new(pb, x, base, m * scale, level).sun(self.geo.lit_left(x, self.sun_x));
             brush.walls = colour(&mark.walls);
             brush.roof = colour(&mark.roof);
             brush.size = &mark.size;
             brush.floors = mark.floors;
             brush.spin = self.elapsed;
             paint(painter, &mut brush, hash2(mark.distance, mark.setback), side);
-        }
-        if !mark.label.is_empty()
-            && (special.is_some() || is_tall(kind) || (is_labelled(kind) && mark.setback < 70 && clen(&mark.label) < 30))
-        {
-            self.label(
-                x,
-                base - height * m * scale - 2.0,
-                &mark.label,
-                ahead,
-                rgb(244, 244, 240),
-                rgb(30, 34, 46),
-                if special.is_some() { 150.0 } else { 90.0 },
-                if special.is_some() { 0 } else { 2 },
-            );
         }
     }
 
@@ -2927,7 +2903,7 @@ impl<'a> World<'a> {
                 if !(-20.0 < x && x < self.w as f64 + 20.0) {
                     continue;
                 }
-                let mut b = Brush::new(pb, x, round_i(ly) as f64, lm, haze_level(lt)).sun(self.sun_left);
+                let mut b = Brush::new(pb, x, round_i(ly) as f64, lm, haze_level(lt)).sun(self.geo.lit_left(x, self.sun_x));
                 if imod(seed, 3) == 0 {
                     // a semi: a white box trailer behind a cab
                     let (a0, a1, a2) = if way > 0 { (-6.5, 0.5, 4.5) } else { (-4.5, 0.5, 6.5) };
@@ -2966,11 +2942,6 @@ impl<'a> World<'a> {
                 }
             }
         }
-        if !mark.label.is_empty() {
-            let x = self.x(t, 1, 2.0, width);
-            let lift = if overhead { 8.5 } else { 2.6 };
-            self.label(x, base - lift * self.unit * t, &mark.label, ahead, rgb(250, 250, 250), rgb(34, 64, 150), 140.0, 1);
-        }
     }
 
     /// Tall things far across the fields: sized by distance, placed by bearing.
@@ -3005,19 +2976,12 @@ impl<'a> World<'a> {
             return;
         }
         let painter = Painter::get(&mark.kind).unwrap_or(Painter::CellTower);
-        let mut brush = Brush::new(pb, x, round_i(y) as f64, size, level).sun(self.sun_left);
+        let mut brush = Brush::new(pb, x, round_i(y) as f64, size, level).sun(self.geo.lit_left(x, self.sun_x));
         brush.walls = colour(&mark.walls);
         brush.roof = colour(&mark.roof);
         brush.size = &mark.size;
         brush.floors = mark.floors;
         brush.spin = self.elapsed + mark.distance as f64;
         paint(painter, &mut brush, hash2(mark.distance, mark.setback), mark.side);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn label(&mut self, x: f64, y: f64, text: &str, ahead: f64, ink: Rgb, plate: Rgb, within: f64, rank: i64) {
-        if !text.is_empty() && 6.0 < ahead && ahead < within && 0.0 <= x && x < self.w as f64 {
-            self.labels.push(Label { rank, ahead, x: trunc_i(x), y: trunc_i(y), text: text.to_string(), ink, plate });
-        }
     }
 }

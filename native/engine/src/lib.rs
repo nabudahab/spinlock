@@ -24,10 +24,9 @@ pub mod world;
 
 pub use pixels::{Canvas, ColorMode, PixelBuffer};
 pub use ride::Ride;
-pub use screen::{render, render_world_hd};
+pub use screen::{lean_shift, render, render_world_hd, Rider, RIDER_ROWS};
 pub use terrain::{make_route, Route};
 pub use workout::{Step, Workout};
-pub use world::Label;
 
 /// Where the course tables live: `$SPINLOCK_DATA`, else the checkout's `data/`.
 pub fn default_data_dir() -> std::path::PathBuf {
@@ -47,11 +46,11 @@ pub fn render_world(route: &Route, ride: &Ride, workout: Option<&Workout>, pause
 
 /// Render only the 3D landscape (no TUI rider sprite) for the pixel-art GUI.
 pub fn render_world_landscape(route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, width: i64, height: i64, ftp: Option<f64>) -> PixelBuffer {
-    render_world_landscape_with_labels(route, ride, workout, paused, width, height, ftp).0
+    render_landscape_and_rider(route, ride, workout, paused, width, height, ftp).0
 }
 
-/// Render only the 3D landscape plus sorted street/town/landmark labels for the pixel-art GUI.
-pub fn render_world_landscape_with_labels(
+/// The landscape, and where on it the pixel-art GUI is to draw the rider, `RIDER_ROWS` above its bottom.
+pub fn render_landscape_and_rider(
     route: &Route,
     ride: &Ride,
     workout: Option<&Workout>,
@@ -59,8 +58,8 @@ pub fn render_world_landscape_with_labels(
     width: i64,
     height: i64,
     ftp: Option<f64>,
-) -> (PixelBuffer, Vec<Label>) {
+) -> (PixelBuffer, Rider) {
     let mut c = Canvas::new(width, 0);
     let step = workout.map(|w| w.at(ride.elapsed));
-    screen::render_scene_with_labels(&mut c, 0, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp), true)
+    screen::render_scene(&mut c, 0, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp), true)
 }

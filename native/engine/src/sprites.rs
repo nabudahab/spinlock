@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use crate::color::{lighten, p, rgb, shade, shade_to, tint, Rgb};
 use crate::pixels::PixelBuffer;
-use crate::pymath::{fmax, fmin, fmod_py, hash2, imod, idiv, round_i, trunc_i};
-use crate::texture::{Place, Texture};
+use crate::pymath::{fmax, fmin, fmod_py, hash2, imod, round_i, trunc_i};
+use crate::texture::Texture;
 
 pub const CAR_TONES: [Rgb; 4] = [rgb(176, 44, 44), rgb(220, 222, 226), rgb(52, 76, 128), rgb(40, 42, 48)];
 pub const GLASS: Rgb = rgb(62, 84, 104);
@@ -198,7 +198,7 @@ impl TreeKind {
             TreeKind::Maple => 21.0,
             TreeKind::Pine => 26.0,
             TreeKind::Street => 15.0,
-            TreeKind::Bush => 5.8,
+            TreeKind::Bush => 6.0,
         }
     }
 }
@@ -208,9 +208,6 @@ const DARK_T: u8 = 1;
 const MID_DARK_T: u8 = 2;
 const MID_T: u8 = 3;
 const LIT_T: u8 = 4;
-const BARK_T: u8 = 5;
-const BARK_SHADE_T: u8 = 6;
-const BARK_DEEP_T: u8 = 7;
 
 /// Pick one of the 5 neighbouring leaf tones around `base` (0..=4) for a fixed tree-space cell.
 fn leaf_cell_tone(base: u8, gx: i64, gy: i64, variant: i64) -> u8 {
@@ -228,11 +225,14 @@ fn leaf_cell_tone(base: u8, gx: i64, gy: i64, variant: i64) -> u8 {
     }
 }
 
-/// Cells of a tree's picture to one leaf block, so that a trunk can be narrower than a block.
-const FINE: i64 = 2;
+/// Leaf blocks from the top of a tree to its foot, and how many of those are trunk.
+fn trunk(kind: TreeKind) -> (f64, f64) {
+    let tall = kind.cells_high();
+    (tall, tall * if kind == TreeKind::Pine { 0.10 } else { kind.shape().1 })
+}
 
-/// A tree of leaf blocks, standing on the bottom edge of the picture with its trunk in the middle.
-fn tree_picture(kind: TreeKind, variant: i64, sun_left: bool) -> Texture {
+/// The crown of a tree, a cell to each leaf block, with the trunk at its middle.
+fn crown_picture(kind: TreeKind, variant: i64, sun_left: bool) -> Texture {
     let lit_side = if sun_left { -1.0 } else { 1.0 };
     let leaves = if kind == TreeKind::Pine { NEEDLES } else { LEAVES[variant as usize] };
     let (mut deep, mut dark, mut mid_dark, mut mid, lit) =
@@ -243,27 +243,13 @@ fn tree_picture(kind: TreeKind, variant: i64, sun_left: bool) -> Texture {
         mid_dark = mid;
         mid = shade_to(leaves[1], 0.5, leaves[2]);
     }
-    let palette = [deep, dark, mid_dark, mid, lit, BARK, BARK_SHADE, shade(BARK_SHADE, 0.25)];
-    // Everything below is in leaf blocks, from the top of the tree down and from its middle to the right.
-    let tall = kind.cells_high();
-    let (aspect, stem) = kind.shape();
+    let palette = [deep, dark, mid_dark, mid, lit];
+    // From the top of the tree down and from its middle to the right.
     let pine = kind == TreeKind::Pine;
-    let trunk = if pine { tall * 0.10 } else { tall * stem };
+    let (tall, trunk) = trunk(kind);
     let crown = if pine { tall - trunk } else { tall - trunk * 0.72 };
-    let half = if pine { tall * 0.21 } else { crown / 2.0 * aspect };
+    let half = if pine { tall * 0.21 } else { crown / 2.0 * kind.shape().0 };
     let reach = (half * 1.15).ceil() as i64 + 1;
-    let (w, h) = (2 * reach * FINE, round_i(tall * FINE as f64));
-    let mut columns = vec![vec![None; h as usize]; w as usize];
-
-    let thick = round_i(tall * if pine { 0.04 } else { 0.06 } * FINE as f64).max(2);
-    let left = idiv(w - thick, 2);
-    for n in 0..thick {
-        let from_sun = if sun_left { n } else { thick - 1 - n };
-        let tone = if from_sun == 0 { BARK_T } else if from_sun == thick - 1 && thick > 2 { BARK_DEEP_T } else { BARK_SHADE_T };
-        for y in h - round_i(trunk * FINE as f64)..h {
-            columns[(left + n) as usize][y as usize] = Some(palette[tone as usize]);
-        }
-    }
 
     let mut blobs = BLOBS;
     for (n, blob) in blobs.iter_mut().enumerate() {
@@ -308,14 +294,12 @@ fn tree_picture(kind: TreeKind, variant: i64, sun_left: bool) -> Texture {
         // A few blocks are missing round the rim.
         hit.filter(|_| nearest <= 0.86 || imod(hash2(gx * 13 + variant * 7, gy * 17 + variant), 4) != 0)
     };
-    for (x, column) in columns.iter_mut().enumerate() {
-        let gx = idiv(x as i64, FINE) - reach;
-        for (y, cell) in column.iter_mut().enumerate() {
-            let gy = idiv(y as i64, FINE);
-            if let Some(base) = leaf(gx, gy) {
-                *cell = Some(palette[leaf_cell_tone(base, gx, gy, variant) as usize]);
-            }
-        }
+    let cell = |gx, gy| leaf(gx, gy).map(|base| palette[leaf_cell_tone(base, gx, gy, variant) as usize]);
+    let mut columns: Vec<Vec<_>> = (-reach..reach).map(|gx| (0..crown.ceil() as i64).map(|gy| cell(gx, gy)).collect()).collect();
+    // No clear margins, which would thin out the blocks that stand in for a tree far away.
+    while columns.len() > 2 && [&columns[0], &columns[columns.len() - 1]].iter().all(|edge| edge.iter().all(|c| c.is_none())) {
+        columns.pop();
+        columns.remove(0);
     }
     Texture::new(&columns)
 }
@@ -324,7 +308,7 @@ thread_local! {
     static TREES: RefCell<HashMap<(TreeKind, i64, bool), Rc<Texture>>> = RefCell::new(HashMap::new());
 }
 
-/// A tree standing at (*x*, *base*), at *m* pixels to the metre. It takes any size and place, between pixels too.
+/// A tree standing at (*x*, *base*), at *m* pixels to the metre.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind, seed: i64, haze: f64, sun_left: bool) {
     let tall = match kind {
@@ -336,16 +320,39 @@ pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind
     };
     let h = tall * m;
     let key = (kind, imod(seed, 3), sun_left);
-    let picture = TREES.with(|cache| cache.borrow_mut().entry(key).or_insert_with(|| Rc::new(tree_picture(key.0, key.1, key.2))).clone());
+    let picture = TREES.with(|cache| cache.borrow_mut().entry(key).or_insert_with(|| Rc::new(crown_picture(key.0, key.1, key.2))).clone());
     if kind != TreeKind::Bush {
         // The shadow fades in as the tree comes near.
         let dark = 0.38 * ((h - 8.0) / 6.0).clamp(0.0, 1.0);
         let away = if sun_left { h * 0.14 } else { -h * 0.14 };
         pb.fill_ellipse(x + away, base + 0.6, h * 0.30, fmax(1.0, h * 0.045), tint(rgb(26, 58, 34), round_i(haze)), dark);
     }
-    let cell = h / picture.h as f64;
-    let place = Place { top: base + 1.0 - h, bottom: base + 1.0, haze, cover: 1.0 };
-    picture.draw(pb, x + 0.5 - picture.w as f64 / 2.0 * cell, cell, place);
+    // Each edge is drawn where it truly falls. Snapping the tree to whole pixels first would set its edges back and
+    // forth as it grows.
+    let foot = round_i(base) + 1;
+    let (tall, trunk) = trunk(kind);
+    let cell = h / tall;
+    if trunk > 0.0 && h >= 2.0 {
+        let thick = round_i(h * if kind == TreeKind::Pine { 0.04 } else { 0.06 }).max(1);
+        let left = round_i(x + 0.5 - thick as f64 / 2.0);
+        for n in 0..thick {
+            let from_sun = if sun_left { n } else { thick - 1 - n };
+            let tone = if thick == 1 {
+                BARK_SHADE
+            } else if from_sun * 3 < thick {
+                BARK
+            } else if from_sun * 3 < thick * 2 || thick == 2 {
+                BARK_SHADE
+            } else {
+                shade(BARK_SHADE, 0.25)
+            };
+            let tone = tint(tone, round_i(haze));
+            for y in (foot - round_i(trunk * cell).max(1)).max(0)..foot {
+                pb.set_px(left + n, y, tone);
+            }
+        }
+    }
+    picture.draw(pb, x + 0.5 - picture.w as f64 / 2.0 * cell, base + 1.0 - h, cell, haze);
 }
 
 // --- painters -------------------------------------------------------------------------------
@@ -434,7 +441,6 @@ painters! {
     Vehicles = "vehicles" (2.5, 2.0, 17),
     Flagpole = "flagpole" (0.5, 8, 1.8),
     Crossbuck = "crossbuck" (0.0, 4.0, 1.0),
-    Sign = "sign" (0.0, 4.0, 1.0),
     Bridge = "bridge" (0.0, 4.0, 1.0),
     Pool = "pool" (0.0, 4.0, 1.0),
     Fence = "fence" (0.0, 4.0, 1.0),
@@ -1495,20 +1501,6 @@ pub fn paint(painter: Painter, b: &mut Brush, seed: i64, side: i64) {
             b.line(-1.0, 3.8, 1.0, 2.6, rgb(240, 240, 236));
             b.disc(-0.5, 2.1, 0.22, 0.22, rgb(200, 40, 40));
             b.disc(0.5, 2.1, 0.22, 0.22, rgb(200, 40, 40));
-        }
-        Sign => {
-            // seed 1: town board, 2: creek marker, 3: park board
-            let post = rgb(150, 152, 156);
-            if seed == 1 || seed == 3 {
-                let plate = if seed == 1 { rgb(26, 98, 60) } else { rgb(112, 74, 46) };
-                b.r#box(-1.2, 0.0, -1.0, 2.9, post);
-                b.r#box(1.0, 0.0, 1.2, 2.9, post);
-                b.r#box(-1.5, 1.6, 1.5, 3.0, plate);
-                b.r#box(-1.5, 2.9, 1.5, 3.0, lighten(plate, 0.6));
-            } else {
-                b.r#box(-0.07, 0.0, 0.07, 3.2, post);
-                b.r#box(-0.9, 2.8, 0.9, 3.3, rgb(28, 104, 64));
-            }
         }
         Bridge | Pool | Fence | Other | Pond => {}
     }

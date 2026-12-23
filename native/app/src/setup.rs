@@ -31,23 +31,22 @@ struct Place {
     key: &'static str,
     /// Metres from the start.
     at: f64,
-    name: &'static str,
     /// Where the menu picture zooms in, for a sight beside the road.
     close: Option<(f64, f64)>,
 }
 
-const fn place(key: &'static str, at: f64, name: &'static str) -> Place {
-    Place { key, at, name, close: None }
+const fn place(key: &'static str, at: f64) -> Place {
+    Place { key, at, close: None }
 }
 
 const PLACES: [Place; 7] = [
-    place("kerber", 1605.0, "The bend at the top of the climb"),
-    place("late-for-class", 1385.0, "Engineering Fountain on the Purdue Mall"),
-    place("nicotine", 29830.0, "Downtown Attica"),
-    place("sugar-crash", 21030.0, "The last corner of the Bean Blossom climb"),
-    place("excommunicated", 81100.0, "Through the wind farms"),
-    Place { close: Some((0.5, 0.3)), ..place("advanced", 4158.0, "The old dump truck in Max, Indiana") },
-    place("random", 5000.0, "Random hills in the middle of nowhere"),
+    place("kerber", 1605.0),
+    place("late-for-class", 1385.0),
+    place("nicotine", 29830.0),
+    place("sugar-crash", 21030.0),
+    place("excommunicated", 81100.0),
+    Place { close: Some((0.5, 0.3)), ..place("advanced", 4158.0) },
+    place("random", 5000.0),
 ];
 
 /// A connected trainer and the heart-rate strap paired with it.
@@ -253,9 +252,9 @@ impl Garage {
 
             let (gap, columns) = (6, COLUMNS as i32);
             let wide = (w - 8 - gap * (columns - 1)) / columns;
-            let tall = (wide * 3 / 4).min((h - 38) / 2 - 25);
+            let tall = (wide * 3 / 4).min((h - 28) / 2 - 25);
             let step = tall + 25;
-            let top = 24 + (h - 38 - step * 2).max(0) / 2;
+            let top = 24 + (h - 28 - step * 2).max(0) / 2;
             let page = ui.page();
             page.text("Pick a course", 6, 6, &BIG, PAPER);
             for i in 0..count {
@@ -280,7 +279,6 @@ impl Garage {
                 }
                 page.text(&fit(short_name(i), wide), x, y + tall + 3, &SMALL, if i == pick { ORANGE } else { PAPER });
             }
-            ui.canvas().text_center(PLACES[pick].name, h - 12, &SMALL, MUTED);
             if let Some(ride) = saved {
                 ui.button(Btn::Resume, w - 92, 5, 86, &resume_label(ride), Look::Plain);
             }

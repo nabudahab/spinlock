@@ -20,7 +20,7 @@ A roadside is written `cover/beyond/edge/trees`, for example `corn/open/5/line`:
 `canopy` is `open`, `partial` or `tunnel`. `road` is `path`, `lane` (unmarked chipseal), `road`
 (asphalt with a centre line), `highway`, `street` or `avenue` (kerbs and pavements) or `brick`
 (a brick-paved street). `poles` says which side the utility poles run on. `name` is the road's
-name, shown in the profile bar.
+name, for telling the rows apart; it is not shown on a ride.
 
 A landmark has a distance along the lap, a side, a setback from the road edge in metres, and a
 `kind` that picks its drawing in `native/engine/src/sprites.rs`. `walls` and `roof` are plain colour words
@@ -28,9 +28,8 @@ as a scout wrote them (`red brick`, `tan metal`, `grey shingle`); `colour` in `n
 them into paint. Junctions, railway crossings and creeks are landmarks with an empty side, and so
 are interstates: `underpass` where the course bridges one (both carriageways and their traffic are
 drawn below the deck) and `overhead` where one bridges the course.
-A `label` is drawn as a caption when the rider is close: town boards, creek
-markers and the names of buildings a local would know. A side street's `label` is its name in the
-table; the street is drawn without a sign or a caption. A named building that stands in a row of
+A `label` says which place a row stands for, and picks the drawing of a landmark such as a courthouse or a
+theatre. No names are shown on a ride, and town boards, park signs and creek markers are not drawn. A named building that stands in a row of
 storefronts is drawn as part of the row, in its own colours. Storefront rows are one and two
 storeys high unless within 1.5 km of a city centre, with shops on both sides for 400 m or more; only
 near such a centre does a town on the horizon show a skyline of blocks, and elsewhere it is low
@@ -55,12 +54,13 @@ across the view. Every place in it is given as a station (metres
 along the lap, as everywhere else) and metres to the right of that line; left is negative. The
 rider does not have to keep to the line: the plan records how far right of it the rider is, so the
 path can swerve round a fountain while the fountain's round basin stays round. The view is drawn
-from the rider's own line, so the rider is in the middle of it; outside a plan the view is from the
-middle of the road and the rider is to the right. On State Street that line is the separated bike
+from a camera 10 m behind the rider on the rider's own line, so on a straight the rider is in the middle of it;
+outside a plan the camera follows the middle of the road and the rider is to the right. In a bend the camera still
+looks the way the line runs under it, so the rider is already round part of the bend, to its inside. On State Street that line is the separated bike
 path beside the road. While a plan lasts,
 the 3D view draws the ground and everything standing on it from the plan, and skips the landmarks,
 roadside trees and poles of the other two tables. Those tables still give the far backdrop, the
-plain views and the name in the profile bar, so a plan's stretch keeps its roadside rows; give them
+plain views, so a plan's stretch keeps its roadside rows; give them
 a cover that raises no wall of its own, such as `campus`.
 
 Each row of `plans.csv.gz` has a `kind`. Lengths are in decimetres unless noted.
@@ -74,8 +74,8 @@ Each row of `plans.csv.gz` has a `kind`. Lengths are in decimetres unless noted.
 | `w` | `a`, `b` one end (station, right), `c`, `d` the other end, `e` distance along the wall, `style`, `label` floor | a flat piece of outside wall, at most 6 m long; the elevation of its ground floor, and after a `/` how far the ground falls below that along the building |
 | `m` | `a`, `b` one end (station, right), `c`, `d` the other end, `e` width, all in cm, `style` | paint on the road: `yellow` or `white`, then `solid`, `double`, `dash`, `zebra` (bars along the ride) or `ladder` (bars across it) |
 | `t` | `a` station, `b` right, `c` seed, `d` size %, `style` kind | a tree: `oak`, `maple`, `street`, `pine` or `bush` |
-| `p` | `a` station, `b` right, `c` variant, `d` size %, `style` painter, `label` caption | a thing drawn by a painter from `native/engine/src/sprites.rs`, or `gateway` |
-| `n` | `a` station, `b` right, `c` height, `label` | where a building's name is shown |
+| `p` | `a` station, `b` right, `c` variant, `d` size %, `style` painter, `label` caption | a thing drawn by a painter from `native/engine/src/sprites.rs`, or `gateway`; the caption is not shown |
+| `n` | `a` station, `b` right, `c` height, `label` | where a building's name belongs; not drawn |
 
 A ground row is written as runs of one letter and a count of cells, such as `g84c6g38`. The letters
 are `c` concrete walk, `a` asphalt, `g` grass, `p` tan pavers, `k` brick pavers, `b` concrete bike
@@ -100,9 +100,10 @@ moves. The flecks of a flower bed, of mulch or of shrubs keep their places too, 
 that none falls between two rows of pixels.
 
 Each kind of tree, and each hedge, fence, railing, field of corn and edge of a wood, is one fixed picture in
-square cells (`native/engine/src/texture.rs`). A pixel takes the average of the part of the picture it covers, at the
-picture's exact size and place, so a tree grows and slides evenly as the rider comes closer: its leaves never change
-their pattern, and its edges move by less than a pixel at a time. Far off the cells blend into calm tones.
+square cells (`native/engine/src/texture.rs`). A pixel shows the one cell under its middle, so every edge is hard, and
+as the rider comes closer the leaves never change their pattern. Where cells would be smaller than a pixel, blocks of
+2, 4, 8 or more stand in for them in one tone each; rails and posts stay at least a pixel thick, and posts that would
+stand less than three pixels apart are left out.
 
 A wall's `style` is `material/roof/storeys/front/accent`; the last two may be left out. The material
 is `brick`, `limestone` or six hex digits, the roof `tile`, `slate` or `flat`, and the accent the
