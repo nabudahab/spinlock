@@ -128,6 +128,16 @@ class IndianaCourseTests(unittest.TestCase):
         self.assertGreaterEqual(len(houses), 10)
         self.assertIn("MAX", [mark.label for _, mark in marks])
 
+    def test_roof_beyond_left_edge_does_not_paint_first_column(self):
+        pb = PixelBuffer(8, 4)
+        blank = [row[:] for row in pb.px]
+        brush = Brush(pb, -5.0, 6.0, 1.0, 0)
+        brush.roof_shape(-2, 2, 0, 4, (200, 0, 0))
+        self.assertEqual(pb.px, blank)
+        brush.roof_shape(-6, 6, 0, 4, (200, 0, 0))
+        self.assertNotEqual(pb.px[6][0], blank[6][0])
+        self.assertEqual(pb.px[3][0], blank[3][0])
+
     def test_scenery_wrap_and_sprite_geometry_fixes(self):
         scene = make_route("kerber", 0).scenery
         self.assertEqual(scene.at(-1e-16), scene.at(0))

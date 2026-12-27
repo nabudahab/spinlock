@@ -44,7 +44,7 @@ The scripts need `numpy`, `rasterio`, `pyproj` and `Pillow`, which the game itse
 | Step | Script | Source | Gives |
 | --- | --- | --- | --- |
 | 1 | `landcover.py` | ESA WorldCover 2021 (10 m) and USDA Cropland Data Layer 2024 (30 m) | cover at ten distances from 9 to 170 m on each side, every 25 m of road; which fields are corn, soybean, wheat or hay |
-| 2 | `buildings.py` | Microsoft Global ML Building Footprints | every building within 300 m: side, setback, area, long and short side, roundness |
+| 2 | `buildings.py` | Microsoft Global ML Building Footprints | side, setback, area, long and short sides and roundness of every building whose centre lies within 220 m |
 | 3 | `osm.py` | OpenStreetMap via Overpass | road class and name, bridges, junctions, railways, creeks, named places and points of interest |
 | 4 | `ribbon.py sheets` | USGS NAIP aerial imagery | scouting sheets: the road straightened so it always runs left to right, with the rider's left on top, a kilometre scale and every footprint tagged |
 | 5 | scouts | the sheets, close-ups (`ribbon.py look`), geotagged Wikimedia Commons photographs (`photos.py`) | what a rider sees: storefront rows, canopy, fences, barn and roof colours, road surface, pole side, names |

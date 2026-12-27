@@ -192,10 +192,10 @@ def make_route(kind: str, seed: int) -> Route:
 def advance(speed_mps: float, power_w: float, grade: float, mass_kg: float,
             dt: float, cda: float = 0.32) -> tuple[float, float]:
     """Integrate forward speed / distance; mass is rider + bike, grade a fraction, CdA in m²."""
-    if mass_kg <= 0:
+    if not math.isfinite(mass_kg) or mass_kg <= 0:
         raise ValueError("Combined mass must be positive")
     speed = max(0.0, speed_mps)
-    if dt <= 0:
+    if not math.isfinite(dt) or dt <= 0:
         return speed, 0.0
 
     # Force balance: drivetrain power (97% eff), rolling resistance (Crr=0.004), gravity and aero drag (air 1.225 kg/m³).

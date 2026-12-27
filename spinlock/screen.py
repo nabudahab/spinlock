@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import sys
+from types import SimpleNamespace
 
 from .sprites import draw_tree, hash2
 from .world import World, haze_level
@@ -534,7 +535,7 @@ def world_labels(route, ride, width, rows):
     ph = rows * 2
     d = ride.distance
     road_view, _, _, middle, half = _world_geometry(route, d, width, ph)
-    stub = type("Size", (), {"w": width, "h": ph})()
+    stub = SimpleNamespace(w=width, h=ph)
     return World(stub, road_view, route, d, ride.elapsed, middle, half, True).collect_labels()
 
 
@@ -686,13 +687,14 @@ def _render_world_hd(c, top, H, route, ride, paused, step=None, workout=None, ft
     tree_scale = 5.0 * min(W / 120, ph / 56)
 
     for ahead, kind, data in sprites:
+        pb.clip_bottom = road_view.clip_bottom(ahead)
+        if kind == "scene":
+            world.draw(ahead, data)  # mapped scenery projects its own geometry
+            continue
         t, y = road_view.project(ahead)
         base_y = round(y)
-        pb.clip_bottom = road_view.clip_bottom(ahead)
         mid, wide = middle(t), half(t)
-        if kind == "scene":
-            world.draw(ahead, data)
-        elif kind == "tree":
+        if kind == "tree":
             side, is_oak, offset, seed = data
             draw_tree(pb, mid + side * (wide + offset * t * 3.0 + 2.5), base_y, t * tree_scale,
                       "oak" if is_oak else "pine", seed, haze_level(t), sun_left)
@@ -992,7 +994,7 @@ def _elevation_profile(route, w):
 def _workout_bars(workout, w, ftp):
     """Cache sampled workout power bars and zone colours for (workout, w, ftp)."""
     global _WORKOUT_CACHE
-    key = (id(workout), workout.name, workout.duration, w, ftp)
+    key = (workout, w, ftp)
     if _WORKOUT_CACHE and _WORKOUT_CACHE[0] == key:
         return _WORKOUT_CACHE[1]
     values = tuple(workout.at(workout.duration * i / w).watts or 0 for i in range(w))
@@ -1061,7 +1063,7 @@ def _render_ascii_fallback(route, ride, workout, mode, paused, w, height, target
     if step and workout and step.index is not None and step.index + 1 < len(workout.steps):
         nxt = workout.steps[step.index + 1]
         if step.remaining * max(ride.speed, 5.0) < 90:
-            label = f" {nxt.label.upper()} "
+            label = f" {clean(nxt.label).upper()} "
             c.put(max(0, w // 2 - len(label) // 2 - 2), 1 + max(1, hy - 2), f"+={label}=+")
 
     rider = ("   .___.   ", "   (=-=)   ", "  ./#::\\.  ", "  (|#::|)  ", "   \\#|:/   ", "   /:::\\   ", "  || * ||  ")
@@ -1140,7 +1142,8 @@ def render(route, ride, workout, mode, paused, width, height, color=False, targe
         if step:
             effort = f"{target} W" if target is not None else "self-paced"
             rows.append((f"{clock(math.ceil(step.remaining))}  {effort}  {step.label}", GOLD))
-        rows.append(("[space] pause  [q] save  [f] finish", DIM))
+        hint = "P pause  Q save  F finish" if w < 35 else "[space] pause  [q] save  [f] finish"
+        rows.append((hint, DIM))
         rows = rows[:max(1, height - 2)] if len(rows) >= height else rows
         c = Canvas(w, len(rows))
         for y, (text, fg) in enumerate(rows):
@@ -1262,17 +1265,25 @@ class Terminal:
             return ""
         if os.name == "nt":
             import msvcrt
-            return msvcrt.getwch() if msvcrt.kbhit() else ""
+            if not msvcrt.kbhit():
+                return ""
+            key = msvcrt.getwch()
+            if key in ("\x00", "\xe0"):
+                msvcrt.getwch()  # the second code can be P (down) or Q (Page Down)
+                return ""
+            return key
         import select
         fd = sys.stdin.fileno()
         if not select.select([fd], [], [], 0)[0]:
             return ""
         ch = os.read(fd, 1).decode("ascii", "ignore")
         if ch == "\x1b":
-            # Drain any immediately queued CSI/escape bytes so arrow/function keys cannot leak 'p'/'q'.
-            while select.select([fd], [], [], 0)[0]:
-                if not os.read(fd, 1):
-                    break
+            # Consume one arrow/function key. Leave the following ride command queued.
+            if select.select([fd], [], [], 0)[0] and os.read(fd, 1) in (b"[", b"O"):
+                while select.select([fd], [], [], 0)[0]:
+                    byte = os.read(fd, 1)
+                    if not byte or b"@" <= byte <= b"~":
+                        break
             return ""
         return ch
 

@@ -113,16 +113,12 @@ def claim_resume(held, selected, args):
     saved = journal.read(path)
     if journal.identity(saved) != journal.identity(selected):
         raise ValueError(f"{path.name} changed after it was chosen. Choose the ride again.")
-    gpx = saved.gpx
-    # A copied or renamed journal still names the original GPX, which another ride may be recording.
-    if gpx == path or gpx.with_suffix(journal.SUFFIX) != path:
-        raise ValueError(f"{path.name} was renamed. Resume a journal under its own name.")
     if saved.finished:
         raise ValueError(f"The workout in {path} is already complete.")
     if saved.expired:
         raise ValueError(f"{path.name} started too long ago to continue.")
     if not saved.owns_gpx():
-        raise ValueError(f"{gpx.name} belongs to another ride. Spinlock will not replace it.")
+        raise ValueError(f"Spinlock cannot replace {saved.gpx.name}. Check whether it is linked or belongs to another ride.")
     # A Settings edit in another window may have changed these since the ride was chosen.
     args.ftp, args.mass = saved.settings["ftp"], saved.settings["mass"]
     args.cda = saved.settings.get("cda", config.FALLBACK_CDA)
@@ -271,6 +267,8 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
 
     def record(now):
         nonlocal last_sample, last_time
+        # A failed GPX write must not append the same sample again in the final flush.
+        last_sample = ride.elapsed
         offset = ride.elapsed - resumed_at if args.fast else now - start_clock
         stamp = origin + timedelta(seconds=offset)
         if last_time is None or (stamp - last_time).total_seconds() >= 0.001:
@@ -278,7 +276,6 @@ async def ride_loop(args, route, workout, trainer, log, ride, screen, journal_lo
                 journal_log.append(stamp, ride, log.new_segment)
             log.append(stamp, route.at(ride.distance), ride)
             last_time = stamp
-        last_sample = ride.elapsed
 
     def draw(mode, target):
         source = "DEMO" if sensors else "LIVE"

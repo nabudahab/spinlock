@@ -2,7 +2,7 @@
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from math import exp, sin
+from math import exp, isfinite, sin
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -23,11 +23,17 @@ class Ride:
     def tick(self, route, mass, seconds, telemetry, cda=0.32):
         """Advance physics and route counters by *seconds* using latest (W, rpm, bpm)."""
         self.watts, self.cadence, self.hr = telemetry
-        grade = route.at(self.distance).grade
-        self.speed, traveled = advance(self.speed, self.watts or 0, grade, mass, seconds, cda)
-        self.gain += route.gain_between(self.distance, self.distance + traveled)
-        self.distance += traveled
-        self.elapsed += seconds
+        if not isfinite(seconds) or seconds <= 0 or seconds - 0.25 == seconds:
+            return
+        # Resample the grade through slow frames, just as in a fast demo ride.
+        while seconds > 0:
+            dt = min(seconds, 0.25)
+            grade = route.at(self.distance).grade
+            self.speed, traveled = advance(self.speed, self.watts or 0, grade, mass, dt, cda)
+            self.gain += route.gain_between(self.distance, self.distance + traveled)
+            self.distance += traveled
+            self.elapsed += dt
+            seconds -= dt
 
 
 class DemoSensors:
@@ -39,10 +45,12 @@ class DemoSensors:
         self.pulse = 105.0
 
     def read(self, elapsed, seconds, target, grade):
+        seconds = max(0, seconds) if isfinite(seconds) else 0
         effort = target if target is not None else 151 + 25 * sin(elapsed / 31) + 150 * grade
         self.power += (effort - self.power) * (1 - exp(-seconds / 3))
         self.pulse += (min(176, 83 + self.power * 0.31) - self.pulse) * (1 - exp(-seconds / 35))
-        return round(self.power + 2 * sin(elapsed)), round(82 + 4 * sin(elapsed / 9)), round(self.pulse)
+        watts = max(0, round(self.power + 2 * sin(elapsed)))
+        return watts, round(82 + 4 * sin(elapsed / 9)), round(self.pulse)
 
 
 def utc_stamp(when):
@@ -63,19 +71,24 @@ class GpxLog:
         self.count = 0
         self.new_segment = False
 
+    @staticmethod
+    def preamble(start):
+        """The bytes through the ride's start time, including any interrupted header's prefix."""
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1" creator="Spinlock" '
+            'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">\n'
+            f'<metadata><time>{utc_stamp(start)}</time></metadata>\n'
+        ).encode("ascii")
+
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive create ("xb") guarantees we never overwrite an existing ride file.
         # A resumed ride rebuilds its own GPX from the journal, so it replaces it.
         self.file = self.path.open("wb" if self.replace else "xb")
         try:
-            self.file.write((
-                '<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1" creator="Spinlock" '
-                'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">\n'
-                f'<metadata><time>{utc_stamp(self.start)}</time></metadata>\n'
-                f'<trk><name>{escape(self.name)}</name><type>cycling</type><trkseg>\n'
-            ).encode("utf-8"))
+            self.file.write(self.preamble(self.start))
+            self.file.write(f'<trk><name>{escape(self.name)}</name><type>cycling</type><trkseg>\n'.encode("utf-8"))
             self._close_xml()
         except BaseException:
             self.file.close()

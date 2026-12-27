@@ -20,6 +20,11 @@ class Step:
     flat_road: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.label, str):
+            raise ValueError("Invalid step label")
+        if not self.label.isprintable():
+            # FIT labels also appear on terminal arches, including in the native renderer.
+            object.__setattr__(self, "label", "".join(c if c.isprintable() else " " for c in self.label))
         if not math.isfinite(self.duration) or self.duration <= 0:
             raise ValueError("Workout step duration must be positive and finite")
         if (self.start_watts is None) != (self.end_watts is None):
@@ -47,7 +52,10 @@ class Workout:
     def __post_init__(self):
         if not self.steps or len(self.steps) > MAX_STEPS:
             raise ValueError("Workout must contain between 1 and 10000 steps")
-        object.__setattr__(self, "_ends", tuple(accumulate(s.duration for s in self.steps)))
+        ends = tuple(accumulate(s.duration for s in self.steps))
+        if not math.isfinite(ends[-1]) or any(a >= b for a, b in zip(ends, ends[1:])):
+            raise ValueError("Workout duration exceeds the supported range")
+        object.__setattr__(self, "_ends", ends)
 
     @property
     def duration(self) -> float:
@@ -256,7 +264,7 @@ def load_workout(name_or_path: str, ftp: int) -> Workout:
         case ".zwo":
             try:
                 return _zwo(path, ftp)
-            except ET.ParseError as exc:
+            except (ET.ParseError, LookupError) as exc:
                 raise ValueError(f"Invalid ZWO file: {exc}") from exc
         case ".fit":
             return _fit(path, ftp)

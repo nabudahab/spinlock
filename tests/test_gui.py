@@ -191,6 +191,17 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(asyncio.run(window.prompt("Value", "detail")), "7")
             self.assertTrue(pg.event.peek(pg.QUIT))
 
+    def test_closing_settings_also_stops_the_paused_ride(self):
+        from spinlock.gui import Window, pg
+
+        with patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            window = Window(options().parse_args(["--gui"]))
+            self.addCleanup(window.close)
+            pg.event.post(pg.event.Event(pg.QUIT))
+            asyncio.run(asyncio.wait_for(window.settings(riding=True), 1))
+            self.assertTrue(window.closed)
+            self.assertEqual(window.key(), "q")
+
     def test_without_native_library(self):
         from spinlock.gui import launch
 

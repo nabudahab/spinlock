@@ -49,7 +49,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(json.loads(config.path().read_text())["theme"], "night")
 
     def test_bad_values_and_files_are_reported(self):
-        for name, value in (("ftp", "250.5"), ("ftp", "0"), ("rider_kg", ""), ("cda", "fast"), ("bike_kg", True)):
+        for name, value in (("ftp", "250.5"), ("ftp", "0"), ("rider_kg", ""), ("cda", "fast"), ("bike_kg", True),
+                            ("ftp", 10**400)):
             with self.subTest(name=name, value=value), self.assertRaises(ValueError):
                 config.check(name, value)
         self.assertIsNone(config.check("ftp", " "))

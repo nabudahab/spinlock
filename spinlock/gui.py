@@ -52,7 +52,7 @@ def native_engine():
     for candidate in candidates:
         try:
             engine = Engine(candidate)
-        except OSError:
+        except (OSError, AttributeError):  # missing library or incompatible native symbols
             continue
         if engine.landscape_supported:
             engine.KEEP = 1
@@ -234,6 +234,8 @@ class Window:
 
     def action(self):
         """One user action per tick. Preserve queued input following that action."""
+        if self.closed:  # a nested dialog may have consumed the close event
+            return "quit"
         while event := pg.event.poll():
             if self.window_event(event):
                 continue
@@ -389,8 +391,8 @@ class Window:
         self.text(f"{route.at(ride.distance).grade:+.1%} grade", 640, 548, 19)
         self.text(f"{ride.gain:.0f} m climbed", 640, 576, 18, MUTED)
         self.gear("settings", (752, 554, 34, 34))
-        self.button("pause", (794, 544, 62, 26), "Resume" if paused else "Pause")
-        self.button("finish", (864, 544, 82, 26), "Finish")
+        self.button("pause", (794, 544, 76, 26), "Resume" if paused else "Pause")
+        self.button("finish", (878, 544, 68, 26), "Finish")
         self.button("save", (794, 573, 152, 26), "Save for later")
         if paused or workout:
             step = workout.at(ride.elapsed) if workout else None
@@ -433,7 +435,7 @@ class Window:
         self.present()
 
     def text_block(self, text, x, y):
-        font = pg.font.Font(None, 25)
+        font = self.font(25)
         line = ""
         for word in text.split():
             if font.size(line + " " + word)[0] > W-2*x:
@@ -647,7 +649,7 @@ class Window:
             self.text(hints[name], 490, y + 14, 19, MUTED)
         try:
             account = strava.load()
-            shown = f"On: {account['athlete']}" if strava.linked(account) else "Set up"
+            shown = f"On: {account.get('athlete') or 'your Strava account'}" if strava.linked(account) else "Set up"
         except strava.StravaError:
             shown = "Needs attention"
         self.text("Strava", 24, 372, 25)
@@ -737,10 +739,12 @@ class Window:
             path = await self.choose("Select a saved ride", entries, "SAVED RIDES")
             if path == "cancel":
                 return None
+            selected = None
             try:
+                selected = path.lstat()
                 saved = journal.read(path)
                 detail = saved.summary()
-                actions = [] if saved.finished else [("Resume ride", "resume")]
+                actions = [] if saved.finished or saved.expired else [("Resume ride", "resume")]
                 actions.append(("Finish ride and export GPX", "finish"))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 detail = f"Cannot read ride: {exc}"
@@ -773,7 +777,11 @@ class Window:
                                                 "SAVED RIDES", f"{path.name} will be deleted. Any GPX is kept.")
                     if confirm == "remove":
                         with journal.claim(path):
-                            path.unlink(missing_ok=True)
+                            current = path.lstat()
+                            if (selected is None or not os.path.samestat(selected, current)
+                                    or selected.st_size != current.st_size or selected.st_mtime_ns != current.st_mtime_ns):
+                                raise ValueError("This ride changed. Select it again.")
+                            path.unlink()
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.notice("Cannot update ride", exc, "Back")
                 await self.dismiss()
@@ -783,7 +791,7 @@ class Window:
         self.header("STRAVA")
         self.text("Strava uploads", 24, 58, 42)
         if strava.linked(data):
-            self.text(f"Connected as {data['athlete']}", 24, 118, 34, MINT)
+            self.text(f"Connected as {data.get('athlete') or 'your Strava account'}", 24, 118, 34, MINT)
             self.text_block("Rides upload when you finish them. Demo rides never do. If an upload fails, the GPX stays "
                             "in exports/ and spinlock --strava-upload FILE sends it later.", 24, 162)
             self.text("Auto-upload", 24, 262, 25)

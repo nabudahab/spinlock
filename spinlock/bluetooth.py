@@ -314,6 +314,11 @@ class Trainer:
                 await self._io(self._client.write_gatt_char(CONTROL, data, response=True),
                                f"FTMS write 0x{opcode:02x}")
                 result = await asyncio.wait_for(future, IO_TIMEOUT)
+                # Loss can arrive after the indication but before the write coroutine returns.
+                if not self.connected:
+                    raise TrainerError("Trainer disconnected during control operation.")
+                if self.control_lost:
+                    raise TrainerError(self.control_issue or "Trainer control permission lost.")
                 if result != 1:
                     description = _FTMS_ERRORS.get(result, f"code {result}")
                     if result == 5:

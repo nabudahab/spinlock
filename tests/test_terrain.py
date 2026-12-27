@@ -1,8 +1,8 @@
 import math
 import unittest
 
-from spinlock.ride import Ride
-from spinlock.terrain import COURSE_KM, advance, make_route
+from spinlock.ride import DemoSensors, Ride
+from spinlock.terrain import COURSE_KM, Route, advance, make_route
 
 
 class RouteTests(unittest.TestCase):
@@ -87,6 +87,20 @@ class RouteTests(unittest.TestCase):
 
 
 class PhysicsTests(unittest.TestCase):
+    def test_long_tick_resamples_grade(self):
+        route = Route("Descent to flat", [(0, 0, 0, 10), (20, 0, 0, 8), (500, 0, 0, 8)])
+        ride = Ride(distance=5, speed=5)
+        ride.tick(route, 85, 10, (0, 0, 100))
+        self.assertLess(ride.speed, 7)
+        self.assertLess(ride.distance, 80)
+        for dt in (-1, math.inf, math.nan):
+            ride.tick(route, 85, dt, (0, 0, 100))
+            self.assertEqual(ride.elapsed, 10)
+
+    def test_demo_zero_power_target_never_gives_negative_watts(self):
+        watts, _, _ = DemoSensors().read(4.5, 40, 0, 0)
+        self.assertEqual(watts, 0)
+
     def test_launch_and_coasting_from_rest(self):
         self.assertEqual(advance(0, 0, 0, 85, 1), (0, 0))
         self.assertEqual(advance(0, 0, 0.08, 85, 1), (0, 0))

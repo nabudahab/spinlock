@@ -199,6 +199,21 @@ class TrainerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(bt.TrainerError, "permission lost"):
                 await trainer.set_power(155)
 
+    async def test_permission_loss_after_acknowledgement_stops_the_command(self):
+        async with bt.Trainer("Bike") as trainer:
+            bike, = MockClient.instances
+            await trainer.set_power(150)
+            write = MockClient.write_gatt_char
+
+            async def lose_control(client, uuid, data, response):
+                await write(client, uuid, data, response)
+                client.callbacks[bt.STATUS](None, b"\xff")
+
+            with patch.object(MockClient, "write_gatt_char", lose_control):
+                with self.assertRaisesRegex(bt.TrainerError, "permission lost"):
+                    await trainer.set_power(155)
+            self.assertTrue(trainer.control_lost)
+
     async def test_disconnect_during_command(self):
         async with bt.Trainer("Bike") as trainer:
             bike, = MockClient.instances

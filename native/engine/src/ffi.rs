@@ -75,8 +75,13 @@ pub struct SlRide {
 }
 
 impl SlRide {
-    fn ride(&self) -> Ride {
-        Ride {
+    fn ride(&self) -> Result<Ride, String> {
+        if !self.distance.is_finite() || self.distance.abs() >= 2f64.powi(53)
+            || !self.elapsed.is_finite() || !self.speed.is_finite() || !self.gain.is_finite()
+        {
+            return Err("invalid ride position, clock, speed or gain".into());
+        }
+        Ok(Ride {
             elapsed: self.elapsed,
             distance: self.distance,
             gain: self.gain,
@@ -84,7 +89,7 @@ impl SlRide {
             watts: opt(self.watts),
             cadence: opt(self.cadence),
             hr: opt(self.hr),
-        }
+        })
     }
 }
 
@@ -130,6 +135,9 @@ pub unsafe extern "C" fn sl_route_from_points(
         if pts.is_null() {
             return Err("unexpected NULL points".into());
         }
+        if n > isize::MAX as usize / std::mem::size_of::<[f64; 4]>() {
+            return Err("too many route points".into());
+        }
         let flat = std::slice::from_raw_parts(pts, n * 4);
         let points = flat.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
         let mut route = Route::new(text(name)?, points)?;
@@ -157,7 +165,7 @@ pub unsafe extern "C" fn sl_route_length(route: *const Route) -> f64 {
 pub unsafe extern "C" fn sl_route_points(route: *const Route, out: *mut f64, cap: usize) -> usize {
     let Some(route) = route.as_ref() else { return 0 };
     if !out.is_null() {
-        let out = std::slice::from_raw_parts_mut(out, cap * 4);
+        let out = std::slice::from_raw_parts_mut(out, cap.min(route.points.len()) * 4);
         for (dst, p) in out.chunks_exact_mut(4).zip(&route.points) {
             dst.copy_from_slice(p);
         }
@@ -192,6 +200,9 @@ pub unsafe extern "C" fn sl_workout_new(
         if n > 0 && (labels.is_null() || durations.is_null() || start_watts.is_null() || end_watts.is_null() || flat_road.is_null()) {
             return Err("unexpected NULL workout array".into());
         }
+        if n > 10_000 {
+            return Err("Workout has more than 10000 steps".into());
+        }
         let mut steps = Vec::with_capacity(n);
         for i in 0..n {
             steps.push(Step {
@@ -223,6 +234,14 @@ fn color_mode(color: i32) -> ColorMode {
     }
 }
 
+/// Validate sizes before allocating a canvas or computing a byte count for a foreign caller.
+fn frame_bytes(width: i64, rows: i64) -> Result<usize, String> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&rows) {
+        return Err("frame dimensions must be between 1 and 8192".into());
+    }
+    Ok((width * rows * 6) as usize)
+}
+
 /// One frame of the ride screen (`screen.render`). `color` is 0 plain, 1 256-colour, 2 truecolor.
 /// Returns the frame text (NUL-terminated, length in `out_len`) or NULL on error.
 ///
@@ -246,7 +265,8 @@ pub unsafe extern "C" fn sl_render(
 ) -> *const c_char {
     guard(ptr::null(), || {
         let route = route.as_ref().ok_or("unexpected NULL route")?;
-        let ride = ride.as_ref().ok_or("unexpected NULL ride")?.ride();
+        let ride = ride.as_ref().ok_or("unexpected NULL ride")?.ride()?;
+        frame_bytes(width, height)?;
         let frame = crate::screen::render(
             route,
             &ride,
@@ -274,7 +294,7 @@ pub unsafe extern "C" fn sl_render(
 
 /// Render only the 3D world of a scene `height` rows tall into `out` as RGB bytes, row by row
 /// (`width * height * 2` pixels). Returns the number of pixel rows, or -1 on error, or the negated
-/// pixel count needed when `cap` (in bytes) is too small.
+/// byte count needed when `cap` (in bytes) is too small.
 ///
 /// # Safety
 /// `route` and `ride` must be valid; `workout` may be NULL; `out` must have room for `cap` bytes.
@@ -314,11 +334,8 @@ pub unsafe extern "C" fn sl_render_world_layer(
 ) -> i64 {
     guard(-1, || {
         let route = route.as_ref().ok_or("unexpected NULL route")?;
-        let ride = ride.as_ref().ok_or("unexpected NULL ride")?.ride();
-        if width < 1 || height < 1 {
-            return Err("the world needs a positive size".into());
-        }
-        let need = (width * height * 2 * 3) as usize;
+        let ride = ride.as_ref().ok_or("unexpected NULL ride")?.ride()?;
+        let need = frame_bytes(width, height)?;
         if cap < need || out.is_null() {
             return Ok(-(need as i64));
         }
@@ -406,6 +423,10 @@ pub unsafe extern "C" fn sl_paint(
         let name = text(name)?;
         let painter = crate::sprites::Painter::get(name).ok_or(format!("no painter {name}"))?;
         let size = text(size)?;
+        let need = frame_bytes(width, rows)?;
+        if cap < need || out.is_null() {
+            return Ok(-(need as i64));
+        }
         let mut pb = crate::pixels::PixelBuffer::new(width, rows);
         {
             let mut brush = crate::sprites::Brush::new(&mut pb, x, base, m, level).sun(sun_left != 0);
@@ -448,8 +469,26 @@ pub unsafe extern "C" fn sl_tree(
             "street" => TreeKind::Street,
             other => return Err(format!("no tree kind {other}")),
         };
+        let need = frame_bytes(width, rows)?;
+        if cap < need || out.is_null() {
+            return Ok(-(need as i64));
+        }
         let mut pb = crate::pixels::PixelBuffer::new(width, rows);
         crate::sprites::draw_tree(&mut pb, x, base, m, kind, seed, level, sun_left != 0);
         copy_out(&pb, out, cap)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_sizes_are_checked_before_allocating() {
+        assert_eq!(frame_bytes(80, 24), Ok(80 * 24 * 6));
+        for size in [-1, 0, i64::MAX] {
+            assert!(frame_bytes(size, 1).is_err());
+            assert!(frame_bytes(1, size).is_err());
+        }
+    }
 }

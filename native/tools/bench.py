@@ -11,6 +11,7 @@ the ride goes.
 """
 import argparse
 import gc
+import math
 import os
 import sys
 import time
@@ -49,6 +50,10 @@ def main():
     parser.add_argument("--sizes", type=sizes, default=sizes("120x30,80x16,180x45"))
     parser.add_argument("--courses", default=",".join(COURSES))
     args = parser.parse_args()
+    if not math.isfinite(args.every) or args.every <= 0:
+        parser.error("--every must be a positive, finite distance")
+    if any(len(size) != 2 or min(size) <= 0 for size in args.sizes):
+        parser.error("--sizes needs positive WIDTHxHEIGHT pairs")
     engine = spinlock_native.engine()
     routes = [make_route(kind, 7) for kind in args.courses.split(",")]
     clock = time.perf_counter

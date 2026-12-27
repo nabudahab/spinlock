@@ -96,8 +96,10 @@ impl<'a> Brush<'a> {
         let tone = tint(v, self.level);
         for y in top.max(0)..pb.clip_bottom.min(bottom + 1) {
             let f = (bottom - y) as f64 / rows as f64;
-            let a = round_i(left + shrink_l * f).max(0);
-            let b = pb.w.min(round_i(right - shrink_r * f).max(a + 1));
+            // Give the ridge a pixel before clipping, so offscreen roofs stay offscreen.
+            let a = round_i(left + shrink_l * f);
+            let b = pb.w.min(round_i(right - shrink_r * f).max(a.saturating_add(1)));
+            let a = a.max(0);
             if b > a {
                 pb.fill_row(y, a, b, tone);
             }

@@ -423,6 +423,21 @@ class StravaTests(Folder):
         with self.assertRaisesRegex(strava.StravaError, "Connect again"):
             strava.upload(self.ride())
 
+    def test_bad_replies_and_interrupted_downloads_are_reported(self):
+        self.link()
+        for reply in ([], {}, {"error": {"message": "bad data"}}, http.client.IncompleteRead(b"")):
+            with self.subTest(reply=reply):
+                self.serve(reply)
+                with self.assertRaises(strava.StravaError):
+                    strava.upload(self.ride())
+
+    def test_invalid_token_reply_does_not_replace_the_saved_login(self):
+        snapshot = self.link()
+        self.serve({**TOKENS, "expires_at": None})
+        with self.assertRaises(strava.StravaError):
+            strava.access_token(dict(snapshot), refresh=True)
+        self.assertEqual(strava.load(), snapshot)
+
     def test_rate_limit_and_network_errors_are_friendly(self):
         self.link()
         self.serve(429, urllib.error.URLError("Name or service not known"), 503)

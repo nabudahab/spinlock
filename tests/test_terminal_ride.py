@@ -6,13 +6,13 @@ from contextlib import redirect_stdout, redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from xml.etree import ElementTree as ET
 
 from spinlock.__main__ import RideControl, main, preflight, ride_loop
 from spinlock.bluetooth import TrainerError
 from spinlock.ride import GpxLog, Ride
-from spinlock.screen import _RoadView, render
+from spinlock.screen import Terminal, _RoadView, render
 from spinlock.terrain import Route, make_route
 from spinlock.workouts import Step, Workout, load_workout
 
@@ -79,6 +79,7 @@ class TerminalRideTests(unittest.TestCase):
                 self.assertLess(max(map(len, lines)), width)
                 self.assertIn("--", image)
                 self.assertIn("pause", image)
+                self.assertIn("finish", image)
         self.assertIn("PROFILE", image)
         self.assertIn("110 W", image)
         self.assertIn("POWER", image)
@@ -123,6 +124,34 @@ class TerminalRideTests(unittest.TestCase):
         ramp_frame = render(route, Ride(elapsed=30, distance=100, speed=8.0, watts=200), ramp, "DEMO / ERG",
                             False, 120, 36, "rgb", target=200)
         self.assertIn("Z1 REC", ramp_frame)  # 200 / 400 = 0.50 -> Z1 (not Z4 at fallback 200)
+
+    def test_workout_banners_keep_imported_labels_on_one_line(self):
+        workout = Workout("Plan", (Step("Start", 10, 100, 100), Step("GO\nGO\x1b[31m", 10, 210, 210)))
+        route = make_route("kerber", 0)
+        for color in (False, "rgb"):
+            frame = render(route, Ride(elapsed=9, distance=1000, speed=5.5), workout,
+                           "DEMO", False, 120, 40, color)
+            self.assertEqual(len(frame.splitlines()), 39)
+            self.assertNotIn("\x1b[31M", frame)
+
+    def test_windows_navigation_keys_do_not_pause_or_save(self):
+        import sys
+        keys = iter(["\xe0", "P", "\x00", "Q", "f"])
+        console = SimpleNamespace(kbhit=lambda: True, getwch=lambda: next(keys))
+        terminal = Terminal(enabled=False)
+        terminal.active = True
+        with patch.dict(sys.modules, msvcrt=console), patch.object(os, "name", "nt"):
+            self.assertEqual([terminal.key() for _ in range(3)], ["", "", "f"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX input")
+    def test_ride_key_queued_after_navigation_is_preserved(self):
+        terminal = Terminal(enabled=False)
+        terminal.active = True
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as source, os.fdopen(write, "wb") as sink, patch("sys.stdin", source):
+            sink.write(b"\x1b[A\x1bOQq")
+            sink.flush()
+            self.assertEqual([terminal.key() for _ in range(3)], ["", "", "q"])
 
     def test_cli_rejects_invalid_ftp_without_workout(self):
         with redirect_stderr(io.StringIO()):

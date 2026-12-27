@@ -80,6 +80,66 @@ class JournalTests(unittest.TestCase):
         self.assertGreater(len(final_stamps), len(stamps))
         self.assertEqual(segments, 3)
 
+    def test_gpx_write_failure_does_not_repeat_a_journal_sample(self):
+        with patch("spinlock.ride.GpxLog.append", side_effect=[None, OSError("disk full"), None]):
+            code, err = quiet([*RIDE, "--duration", "3", "--output", str(self.output)])
+        self.assertEqual(code, 1)
+        self.assertIn("disk full", err)
+        self.assertEqual([s.elapsed for s in journal.read(self.spin).samples], [0, 1])
+
+    def test_bad_header_is_reported_without_starting_a_ride(self):
+        import zlib
+
+        for raw in (b'{}', b'{"start": "2026-12-11"}'):
+            header = zlib.compress(raw)
+            self.spin.write_bytes(journal.MAGIC + journal.HEADER_SIZE.pack(len(header)) + header)
+            code, err = quiet(["--resume", str(self.spin), "--fast", "--duration", "1"])
+            self.assertEqual(code, 1)
+            self.assertIn("damaged header", err)
+            self.assertFalse(self.output.exists())
+
+    def test_resume_and_export_preserve_an_unrelated_file(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "2", "--output", str(self.output)])[0], 0)
+        for content in (b"other data", b"<document>", b"<gpx><metadata><time>other</time></metadata></gpx>"):
+            self.output.write_bytes(content)
+            with self.subTest(content=content):
+                code, _ = quiet(["--resume", str(self.spin), "--fast", "--duration", "1"])
+                self.assertEqual(code, 1)
+                with self.assertRaises(ValueError):
+                    journal.export_saved(self.spin)
+                self.assertEqual(self.output.read_bytes(), content)
+                self.assertTrue(self.spin.exists())
+
+    def test_linked_backup_is_identified_and_preserved(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "2", "--output", str(self.output)])[0], 0)
+        backup = self.output.with_name("backup.gpx")
+        try:
+            backup.hardlink_to(self.output)
+        except OSError:
+            self.skipTest("Hard links unavailable")
+        original = backup.read_bytes()
+        code, err = quiet(["--resume", str(self.spin), "--fast", "--duration", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("linked", err)
+        with self.assertRaisesRegex(ValueError, "linked"):
+            journal.export_saved(self.spin)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertTrue(self.spin.exists())
+
+    def test_resuming_does_not_follow_a_link_in_place_of_the_export(self):
+        self.assertEqual(quiet([*RIDE, "--duration", "2", "--output", str(self.output)])[0], 0)
+        other = self.output.with_name("other.gpx")
+        self.output.rename(other)
+        try:
+            self.output.symlink_to(other)
+        except OSError:
+            self.skipTest("Symlinks unavailable")
+        original = other.read_bytes()
+        code, _ = quiet(["--resume", str(self.spin), "--fast", "--duration", "1"])
+        self.assertEqual(code, 1)
+        self.assertEqual(other.read_bytes(), original)
+        self.assertTrue(self.spin.exists())
+
     def test_a_torn_tail_is_dropped_and_new_samples_stay_aligned(self):
         self.assertEqual(quiet([*RIDE, "--duration", "20", "--output", str(self.output)])[0], 0)
         intact = journal.read(self.spin).samples
@@ -321,6 +381,27 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("kept for the ride journal", err)
         self.assertFalse(self.spin.exists())
+
+    @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
+    def test_remove_refuses_a_journal_changed_during_confirmation(self):
+        from unittest.mock import AsyncMock
+        from spinlock.gui import Window
+
+        self.spin.write_bytes(b"damaged")
+        with patch.dict(os.environ, SDL_VIDEODRIVER="dummy"):
+            window = Window(options().parse_args(["--gui"]))
+        self.addCleanup(window.close)
+        actions = iter([self.spin, "remove", "remove", "cancel"])
+
+        async def choose(title, *args):
+            if title == "Remove this cached ride?":
+                self.spin.write_bytes(b"replacement")
+            return next(actions)
+
+        with patch("spinlock.journal.cached_rides", return_value=[("Ride", self.spin)]), \
+             patch.object(window, "choose", choose), patch.object(window, "dismiss", AsyncMock()):
+            asyncio.run(asyncio.wait_for(window.saved_rides(), 10))
+        self.assertEqual(self.spin.read_bytes(), b"replacement")
 
     @unittest.skipUnless(find_spec("pygame"), "install the gui extra for SDL tests")
     def test_manage_cached_rides_from_the_window(self):

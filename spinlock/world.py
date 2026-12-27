@@ -10,7 +10,7 @@ Distances are in metres. `t` is the perspective factor of a point ahead of the r
 from functools import lru_cache
 import math
 
-from .sprites import CAR_PAINT, CAR_TONES, PAINT, PAINTERS, Brush, colour, draw_tree, hash2, lighten, shade, tint
+from .sprites import CAR_TONES, PAINT, PAINTERS, Brush, colour, draw_tree, hash2, lighten, shade, tint
 
 NEAR = 10.0
 SLABS = (-8.0, 0, 1.6, 3.4, 5.4, 7.6, 10, 13, 16.5, 20.5, 25, 30, 36, 43, 51, 60, 70, 82, 96, 112, 130,

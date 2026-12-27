@@ -116,8 +116,9 @@ class Brush:
         px = pb.px
         for y in range(max(0, top), min(pb.clip_bottom, bottom + 1)):
             f = (bottom - y) / rows
-            a = max(0, int(round(left + shrink_l * f)))
+            a = int(round(left + shrink_l * f))
             b = min(pb.w, max(int(round(right - shrink_r * f)), a + 1))
+            a = max(0, a)
             if b > a:
                 px[y][a:b] = [tone] * (b - a)
 

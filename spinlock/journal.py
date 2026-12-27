@@ -13,14 +13,15 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import struct
 from tempfile import TemporaryDirectory, mkstemp
 from xml.etree import ElementTree as ET
 import zlib
 
 from .ride import GpxLog, Ride, utc_stamp
-from .terrain import make_route
-from .workouts import Step, Workout
+from .terrain import COURSES, make_route
+from .workouts import MAX_WATTS, Step, Workout
 
 MAGIC = b"SPNL\x01"
 SUFFIX = ".spin"
@@ -95,6 +96,9 @@ class Journal:
         A journal copied beside another ride's GPX of the same name must never overwrite it.
         """
         try:
+            info = self.gpx.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return False  # never truncate a shared file or follow a replacement symlink
             file = self.gpx.open("rb")
         except FileNotFoundError:
             return True
@@ -111,8 +115,12 @@ class Journal:
                         return (element.text or "").strip() == utc_stamp(self.start)
                     else:
                         path.pop()
-            except ET.ParseError:
-                return True  # torn or empty before its start time: the rebuild this journal exists for
+            except (ET.ParseError, LookupError):
+                # Only a torn GPX header is recoverable. An unrelated file can fail XML parsing too.
+                file.seek(0)
+                header = GpxLog.preamble(self.start)
+                prefix = file.read(len(header))
+                return header.startswith(prefix) or prefix == b"<gpx"
         return False
 
     @property
@@ -135,6 +143,32 @@ class Journal:
                 f"  |  {ride.distance / 1000:.2f} km")
 
 
+def _check_header(saved):
+    """Check recovery data before choosing sensors or opening an export for writing."""
+    data = saved.settings
+    mass, cda = data["mass"], data.get("cda", 0.32)
+    if (saved.start.tzinfo is None or not isinstance(data["name"], str)
+            or data["route"] not in COURSES or type(data["seed"]) is not int
+            or type(data["demo"]) is not bool
+            or type(mass) not in (int, float) or not math.isfinite(mass) or mass <= 0
+            or type(cda) not in (int, float) or not 0 < cda <= 2):
+        raise ValueError("Invalid ride settings")
+    ftp = data["ftp"]
+    if ftp is not None and (type(ftp) is not int or not 0 < ftp <= MAX_WATTS):
+        raise ValueError("Invalid FTP")
+    if not data["demo"] and (not isinstance(data["trainer"], str) or not data["trainer"]):
+        raise ValueError("Missing trainer")
+    if any(value is not None and not isinstance(value, str) for value in (data["source"], data.get("hr"))):
+        raise ValueError("Invalid source")
+    if not data["demo"] and "hr" not in data:
+        raise ValueError("Missing heart-rate setting")
+    fields = data.get("from_settings", [])
+    if not isinstance(fields, list) or any(key not in ("ftp", "mass", "cda") for key in fields):
+        raise ValueError("Invalid settings")
+    if bool(saved.workout) != bool(data["source"]):
+        raise ValueError("Inconsistent workout")
+
+
 def read(path: Path) -> Journal:
     """Read a journal, keeping every whole record before any torn or zero-filled tail."""
     path = Path(path)
@@ -146,14 +180,19 @@ def read(path: Path) -> Journal:
         if not 0 < size <= MAX_HEADER:
             raise ValueError(f"{path} has a damaged header.")
         try:
-            settings = json.loads(zlib.decompress(file.read(size)))
-        except (zlib.error, ValueError) as exc:
+            raw = file.read(size)
+            if len(raw) != size:
+                raise ValueError("Truncated header")
+            settings = json.loads(zlib.decompress(raw))
+            saved = Journal(path, settings, [], file.tell())
+            _check_header(saved)
+            target = saved.gpx
+        except (zlib.error, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
             raise ValueError(f"{path} has a damaged header.") from exc
-        if not isinstance(settings, dict):
-            raise ValueError(f"{path} has a damaged header.")
-        start = file.tell()
+        if target == path or target.with_suffix(SUFFIX) != path:
+            raise ValueError(f"{path.name} was renamed. The journal and its export must share a filename stem.")
         body = file.read()
-    samples = []
+    samples = saved.samples
     wall = elapsed = distance = climb = -1
     for offset in range(0, len(body) - RECORD.size + 1, RECORD.size):
         sync, flags, wall_ms, active_ms, mm, cm, speed, watts, cadence, hr = RECORD.unpack_from(body, offset)
@@ -164,14 +203,15 @@ def read(path: Path) -> Journal:
         samples.append(Sample(wall_ms / 1000, active_ms / 1000, mm / 1000, cm / 100, speed / 1000,
                               _decode(watts, MISSING16), _decode(cadence, MISSING8), _decode(hr, MISSING8),
                               bool(flags & SEGMENT)))
-    return Journal(path, settings, samples, start)
+    return saved
 
 
 def replay(journal: Journal, route, log):
     """Rewrite every saved sample into a fresh GPX log; positions come from the course."""
+    start = journal.start
     for sample in journal.samples:
         log.new_segment = log.new_segment or sample.segment
-        log.append(journal.start + timedelta(seconds=sample.wall), route.at(sample.distance), sample)
+        log.append(start + timedelta(seconds=sample.wall), route.at(sample.distance), sample)
 
 
 def sync_dir(folder):
@@ -272,10 +312,8 @@ def export_saved(path, *, completed_only=False, expired_only=False, expect=None)
         if not saved.samples:
             raise ValueError("This ride has no samples to export.")
         target = saved.gpx
-        if target == path or target.with_suffix(SUFFIX) != path:
-            raise ValueError("The journal and its export must share a filename stem.")
         if not saved.owns_gpx():
-            raise ValueError(f"{target.name} belongs to another ride. Spinlock will not replace it.")
+            raise ValueError(f"Spinlock cannot replace {target.name}. Check whether it is linked or belongs to another ride.")
         if not _export_is_complete(target, saved):
             route = make_route(saved.settings["route"], saved.settings["seed"])
             with TemporaryDirectory(dir=path.parent) as tmp:

@@ -16,6 +16,7 @@ Run it from the checkout with the Python that runs the tests.
 import argparse
 import csv
 import ctypes
+import math
 import os
 import random
 import sys
@@ -57,8 +58,9 @@ def frames(route, every, index0=0):
                     speed=SPEEDS[i % 5], watts=WATTS[i % 5], cadence=CADENCE[i % 5], hr=HEART[i % 5])
         plan = (workout if i % 6 == 1 else ramps) if i % 3 == 1 else None
         target = plan.at(ride.elapsed).watts if plan else None
-        ftp = (None, 250, 200)[i % 3] if plan else (None, 230)[i % 2]
-        yield i, ride, plan, i % 7 == 3, target, ftp, COLORS[i % 3]
+        # Workout frames occur every third sample. Vary their FTP and colour independently.
+        ftp = (None, 250, 200)[(i // 3) % 3] if plan else (None, 230)[i % 2]
+        yield i, ride, plan, i % 7 == 3, target, ftp, COLORS[(i + i // 3) % 3]
         d += every
         i += 1
 
@@ -201,6 +203,10 @@ def main():
     parser.add_argument("--seeds", type=int, default=40, help="rolling-route seeds to compare")
     parser.add_argument("--dump", help="write the first mismatching frames here")
     args = parser.parse_args()
+    if not math.isfinite(args.every) or args.every <= 0:
+        parser.error("--every must be a positive, finite distance")
+    if any(len(size) != 2 or min(size) <= 0 for size in args.sizes):
+        parser.error("--sizes needs positive WIDTHxHEIGHT pairs")
     engine = spinlock_native.engine()
     print(f"engine {engine.version}, Python {sys.version.split()[0]}")
 

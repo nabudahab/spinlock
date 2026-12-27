@@ -9,8 +9,10 @@ would have to sit on the same disk, so encryption would only hide the tokens, no
 import base64
 import gzip
 import html
+import http.client
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -37,6 +39,7 @@ ACTIVITY = "https://www.strava.com/activities/"
 SCOPE = "read,activity:write"  # read: the athlete's name for "Connected as"
 TIMEOUT = 60
 POLL_TIMEOUT = 15  # a status check is small; keep Esc from waiting long on one
+BAD_REPLY = "Strava sent a reply Spinlock cannot read. Try again later."
 RELINK = "Strava no longer accepts Spinlock's access. Connect again in Settings > Strava."
 UPLOAD_BOX = "Keep the \"Upload your activities from Spinlock to Strava\" box ticked."
 
@@ -53,6 +56,10 @@ def path() -> Path:
     return config.directory() / FILE
 
 
+def _valid_expiry(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
 def load() -> dict:
     """The saved keys and tokens, or {} before setup."""
     file = path()
@@ -64,6 +71,13 @@ def load() -> dict:
         raise StravaError(f"Cannot read {file}: {exc}. Delete it and set up Strava again.") from None
     if not isinstance(data, dict):
         raise StravaError(f"{file} must hold a JSON object. Delete it and set up Strava again.")
+    if linked(data):
+        fields = ("client_id", "client_secret", "refresh_token")
+        if not all(isinstance(data.get(k), str) and data[k] for k in fields):
+            raise StravaError(f"Incomplete Strava login in {file}. Set up Strava again.")
+        # The refresh token can repair a missing or malformed cached access token.
+        if not isinstance(data.get("access_token"), str) or not _valid_expiry(data.get("expires_at")):
+            data["expires_at"] = 0
     return data
 
 
@@ -162,21 +176,26 @@ def _call(url, form=None, body=None, kind=None, token=None, basic=None, timeout=
             reply = response.read()
     except urllib.error.HTTPError as exc:
         raise _refused(exc) from None
-    except (urllib.error.URLError, OSError) as exc:
+    except (http.client.HTTPException, OSError) as exc:
         reason = getattr(exc, "reason", None) or exc
         raise StravaError(f"Could not reach Strava ({reason}). Check the internet connection.") from None
     try:
-        return json.loads(reply or b"{}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise StravaError("Strava sent a reply Spinlock cannot read. Try again later.") from None
+        data = json.loads(reply or b"{}")
+    except ValueError:
+        raise StravaError(BAD_REPLY) from None
+    if not isinstance(data, dict):
+        raise StravaError(BAD_REPLY)
+    return data
 
 
 def _tokens(reply):
     """The token fields of a token reply."""
-    try:
-        return {key: reply[key] for key in ("access_token", "refresh_token", "expires_at")}
-    except (KeyError, TypeError):
-        raise StravaError("Strava sent a reply Spinlock cannot read. Try again later.") from None
+    for key in ("access_token", "refresh_token"):
+        if not isinstance(reply.get(key), str) or not reply[key]:
+            raise StravaError(BAD_REPLY)
+    if not _valid_expiry(reply.get("expires_at")):
+        raise StravaError(BAD_REPLY)
+    return {key: reply[key] for key in ("access_token", "refresh_token", "expires_at")}
 
 
 def _refused(exc):
@@ -190,12 +209,14 @@ def _refused(exc):
         detail = reply.get("message", "")
         detail += "".join(f"; {e.get('resource', '')} {e.get('field', '')} {e.get('code', '')}".rstrip()
                           for e in reply.get("errors") or [])
-    except (OSError, ValueError, AttributeError):
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
         detail = exc.reason
     return StravaError(f"Strava refused the request (HTTP {exc.code}: {detail}).", exc.code)
 
 
 def _scopes(text):
+    if not isinstance(text, str):
+        raise StravaError(BAD_REPLY)
     return set(re.split(r"[,\s]+", text or "")) - {""}
 
 
@@ -292,6 +313,9 @@ class Login:
         if "scope" in reply and "activity:write" not in _scopes(reply["scope"]):
             raise StravaError(f"Strava did not grant permission to upload rides. Connect again. {UPLOAD_BOX}")
         athlete = reply.get("athlete") or {}
+        if not isinstance(athlete, dict) or any(not isinstance(athlete.get(k) or "", str)
+                                               for k in ("firstname", "lastname")):
+            raise StravaError(BAD_REPLY)
         name = " ".join(filter(None, (athlete.get("firstname"), athlete.get("lastname"))))
         with locked():
             try:
@@ -313,7 +337,7 @@ def access_token(data, refresh=False):
     """A current access token, refreshed and saved when it has less than ten minutes left."""
     if not linked(data):
         raise StravaError("Strava is not connected. Connect it in Settings > Strava.")
-    if refresh or data.get("expires_at", 0) - 600 < time.time():
+    if refresh or not data.get("access_token") or data.get("expires_at", 0) < time.time() + 600:
         refresh_token = data["refresh_token"]
         try:
             reply = _call(TOKEN, {"client_id": data["client_id"], "client_secret": data["client_secret"],
@@ -402,7 +426,7 @@ def ride_name(gpx: Path):
                 if path == ["gpx", "trk", "name"]:
                     return element.text or ""  # the track's own name, never a metadata or waypoint name
                 path.pop()
-    except ET.ParseError:
+    except (ET.ParseError, LookupError, ValueError):
         return None
     return None
 
@@ -447,17 +471,25 @@ def upload(gpx, patience=120, stop=None) -> str:
     deadline = time.monotonic() + patience
     while True:
         if error := status.get("error"):
+            if not isinstance(error, str):
+                raise StravaError(BAD_REPLY)
             if "duplicate" in error.lower():
                 found = re.search(r"activit(?:y|ies)\D{0,3}(\d+)", error)
                 url = ACTIVITY + found.group(1) if found else "https://www.strava.com/athlete/training"
                 raise StravaError("This ride is already on Strava.", url=url)
             raise StravaError(f"Strava could not import the ride: {html.unescape(re.sub('<[^>]+>', '', error))}")
         if status.get("activity_id"):
-            return ACTIVITY + str(status["activity_id"])
+            activity_id = str(status["activity_id"])
+            if not activity_id.isdecimal():
+                raise StravaError(BAD_REPLY)
+            return ACTIVITY + activity_id
+        upload_id = status.get("id_str") or status.get("id")
+        if not str(upload_id).isdecimal():
+            raise StravaError(BAD_REPLY)
         # Strava asks for at most one status check a second.
         if time.monotonic() > deadline or stop.wait(2):
             raise StravaError("Strava is still processing the ride. It should appear in your feed shortly.")
-        status = _api(data, f"{UPLOADS}/{status.get('id_str') or status['id']}", stop=stop, timeout=POLL_TIMEOUT)
+        status = _api(data, f"{UPLOADS}/{upload_id}", stop=stop, timeout=POLL_TIMEOUT)
 
 
 def link_terminal():
@@ -491,4 +523,5 @@ def link_terminal():
             print("On another device the last page will not load. That is expected: copy its address.")
             reply = input("Paste the address from the browser > ")
         data = login.finish(reply)
-    print(f"Connected as {data['athlete']}. Finished rides upload automatically.")
+    setting = "Finished rides upload automatically." if data["auto_upload"] else "Auto-upload is off."
+    print(f"Connected as {data['athlete']}. {setting}")

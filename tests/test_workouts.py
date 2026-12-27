@@ -92,6 +92,14 @@ class WorkoutTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 load_workout(self.zwo(body), 200)
 
+    def test_invalid_encoding_and_overflowing_workout_duration(self):
+        plan = self.root / "ride.zwo"
+        plan.write_bytes(b'<?xml version="1.0" encoding="unknown"?><workout_file/>')
+        with self.assertRaisesRegex(ValueError, "Invalid ZWO"):
+            load_workout(str(plan), 200)
+        with self.assertRaisesRegex(ValueError, "duration"):
+            load_workout(self.zwo('<FreeRide Duration="1e308"/>' * 2), 200)
+
     def test_fit_binary_absolute_relative_repeat_free_ride(self):
         # Raw uint32 duration_value is milliseconds. Absolute watts have +1000.
         warmup = {"duration_type": "time", "duration_value": 60000, "target_type": "power",

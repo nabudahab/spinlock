@@ -148,11 +148,16 @@ pub struct Side {
 impl Side {
     /// `Side.parse("cover/beyond/edge/trees")`.
     pub fn parse(text: &str) -> Result<Side, String> {
-        let mut parts: Vec<&str> = text.split('/').collect();
-        parts.extend(["", "", ""]);
-        let (cover, beyond, edge, trees) = (parts[0], parts[1], parts[2], parts[3]);
+        let mut parts = text.split('/');
+        let cover = parts.next().unwrap_or_default();
+        let beyond = parts.next().unwrap_or_default();
+        let edge = parts.next().unwrap_or_default();
+        let trees = parts.next().unwrap_or_default();
         let beyond = if beyond.is_empty() { "open" } else { beyond };
         let edge = if edge.is_empty() { 5.0 } else { edge.trim().parse::<f64>().map_err(|e| format!("edge {edge:?}: {e}"))? };
+        if !edge.is_finite() || edge < 0.0 {
+            return Err(format!("invalid roadside edge {edge}"));
+        }
         Ok(Side { cover: Cover::parse(cover), beyond: Beyond::parse(beyond), edge, line: trees == "line" })
     }
 }
@@ -242,6 +247,11 @@ impl Scenery {
             sections.push((0, Section::default()));
         }
         let starts: Vec<f64> = sections.iter().map(|(s, _)| *s as f64).collect();
+        if !length.is_finite() || length <= 0.0 || starts[0] != 0.0 || starts[starts.len() - 1] >= length
+            || starts.windows(2).any(|pair| pair[1] <= pair[0])
+        {
+            return Err("roadside sections must increase from zero and start within the lap".into());
+        }
         let sections: Vec<Section> = sections.into_iter().map(|(_, s)| s).collect();
         landmarks.sort_by_key(|m| m.distance); // stable, like sorted()
         let stations = landmarks.iter().map(|m| m.distance as f64).collect();
@@ -337,10 +347,12 @@ pub fn read_csv(text: &str) -> Vec<Vec<String>> {
                 row.push(std::mem::take(&mut field));
                 at_start = true;
             }
-            '\r' => {}
-            '\n' => {
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
                 row.push(std::mem::take(&mut field));
-                if !(row.len() == 1 && row[0].is_empty()) {
+                if row.len() > 1 || !at_start {
                     rows.push(std::mem::take(&mut row));
                 } else {
                     row.clear();
@@ -353,7 +365,7 @@ pub fn read_csv(text: &str) -> Vec<Vec<String>> {
             }
         }
     }
-    if !field.is_empty() || !row.is_empty() {
+    if !at_start || !row.is_empty() {
         row.push(field);
         rows.push(row);
     }
@@ -445,4 +457,23 @@ pub fn load_scenery(data: &Path, slug: &str, length: f64) -> Result<Scenery, Str
         });
     }
     Scenery::new(length, sections, marks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_keeps_quoted_fields_and_recognizes_line_endings() {
+        let rows = read_csv("a,\"b\nc\"\rd,e\r\n\n\"\"\n\"\"");
+        assert_eq!(rows, [vec!["a", "b\nc"], vec!["d", "e"], vec![""], vec![""]]);
+    }
+
+    #[test]
+    fn invalid_roadside_spans_are_rejected() {
+        assert!(Scenery::new(0.0, vec![], vec![]).is_err());
+        let sections = vec![(0, Section::default()), (20, Section::default()), (10, Section::default())];
+        assert!(Scenery::new(100.0, sections, vec![]).is_err());
+        assert!(Side::parse("woods/open/NaN").is_err());
+    }
 }
