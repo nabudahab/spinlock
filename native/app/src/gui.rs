@@ -72,7 +72,7 @@ mod gui_impl {
         let right_room = page.w - 4 - straight - CLEAR - BEND;
         let tilt = lean_shift(place.lean, 26) as i32;
         let (left, right) = (place.x.round() as i32 - CLEAR + tilt.min(0), place.x.round() as i32 + CLEAR + tilt.max(0));
-        // Time and distance take the other side, with the slope under the wheels; split over two lines when tight.
+        // Time and distance take the other side, with the slope under the wheels; stack the figures when space is tight.
         // The sides swap with the dot halfway, not with the rider, who moves about in the bends.
         let ahead = mark > page.w / 2;
         let s_room = if ahead { left_room } else { right_room };
@@ -84,7 +84,13 @@ mod gui_impl {
         let one_w = text_width(&trip, &SMALL) + text_width(&slope, &SMALL);
         let dist_gap = format!("{dist_s} ");
         let line2_w = text_width(&dist_gap, &SMALL) + text_width(&slope, &SMALL);
-        let trip_w = if one_w <= s_room { one_w } else { line2_w.max(text_width(&time_s, &SMALL)) };
+        let trip_w = if one_w <= s_room {
+            one_w
+        } else if line2_w <= s_room {
+            line2_w.max(text_width(&time_s, &SMALL))
+        } else {
+            [&time_s, &dist_s, &slope].iter().map(|s| text_width(s, &SMALL)).max().unwrap()
+        };
         // The left end of a line of power figures `w` wide that would like to start at `x`: on their own side of the
         // rider, short of the trip and on the page.
         let page_w = page.w;
@@ -123,6 +129,12 @@ mod gui_impl {
             let x = if ahead { 4 } else { page.w - 4 - one_w };
             let end = page.text(&trip, x, y + 4, &SMALL, MUTED);
             page.text(&slope, end, y + 4, &SMALL, slope_color);
+        } else if line2_w > s_room {
+            // Cumulative distance grows across laps. Give it its own line clear of the rider.
+            for (i, (text, color)) in [(&time_s, MUTED), (&dist_s, MUTED), (&slope, slope_color)].into_iter().enumerate() {
+                let x = if ahead { 4 } else { page.w - 4 - text_width(text, &SMALL) };
+                page.text(text, x, page.h - 45 + i as i32 * 10, &SMALL, color);
+            }
         } else if ahead {
             page.text(&time_s, 4, page.h - 35, &SMALL, MUTED);
             let end = page.text(&dist_gap, 4, y + 4, &SMALL, MUTED);
@@ -138,7 +150,9 @@ mod gui_impl {
             draw_block(page, plan, ride.elapsed);
         }
         if let Some(mode) = now.details {
-            page.text(&fit(&route.name, (page.w - 134).max(40)), 4, btn_y + 2, &SMALL, PAPER);
+            let lap = (ride.distance / route.length) as u64 + 1;
+            let title = format!("Lap {lap}  {}", route.name);
+            page.text(&fit(&title, (page.w - 134).max(40)), 4, btn_y + 2, &SMALL, PAPER);
             let speed = format!("{:.1}km/h  {:.0}m climbed", ride.speed * 3.6, ride.gain);
             page.text(&speed, 4, btn_y + 16, &SMALL, MUTED);
             page.text(mode, 4, btn_y + 27, &SMALL, MINT);
@@ -176,7 +190,7 @@ mod gui_impl {
         }
         let after = match workout.steps.get(index + 1) {
             Some(next) => format!("then {}{}", next.label, watts(next.start_watts)),
-            None => "then finish".to_string(),
+            None => "then free ride".to_string(),
         };
         let left_w = text_width(&left, font);
         let note_room = (page.w - 8 - left_w).min(page.w / 2).max(20);
@@ -216,6 +230,17 @@ mod gui_impl {
         SensorReadings,
         Sensors,
         Workout,
+        NewWorkout,
+        WorkoutName,
+        WorkoutBlock(usize),
+        WorkoutPrev,
+        WorkoutNext,
+        WorkoutDuration,
+        WorkoutTarget,
+        WorkoutFree,
+        WorkoutAdd,
+        WorkoutDelete,
+        WorkoutSave,
         FtpDown,
         FtpUp,
         Resume,
@@ -233,10 +258,11 @@ mod gui_impl {
         Done,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Input {
         Press(Btn),
         Key(KeyCode),
+        Text(Btn, String),
         /// The window was closed. `Ui::closed` stays true from here on.
         Close,
     }
@@ -308,16 +334,21 @@ mod gui_impl {
                 return;
             }
             if let Ok(mut buf) = surf.buffer_mut() {
-                let (dw, pitch) = (size.width as usize, self.pitch as usize);
-                let row_len = self.page.w as usize;
+                let detail = self.page.detail as usize;
+                let (dw, pitch) = (size.width as usize, self.pitch as usize / detail);
+                let row_len = self.page.w as usize * detail;
                 for (y, rows) in buf.chunks_mut(dw * pitch).enumerate() {
                     // Between a resize and the next frame the page can be too small for the window.
-                    let from = y.min(self.page.h as usize - 1) * row_len;
+                    let from = y.min(self.page.h as usize * detail - 1) * row_len;
                     let source = &self.page.pixels[from..from + row_len];
                     // Stretch the row once, then copy it down.
                     let (first, copies) = rows.split_at_mut(dw);
-                    for (x, block) in first.chunks_mut(pitch).enumerate() {
-                        block.fill(source[x.min(row_len - 1)]);
+                    if pitch == 1 && dw <= row_len {
+                        first.copy_from_slice(&source[..dw]);
+                    } else {
+                        for (x, block) in first.chunks_mut(pitch).enumerate() {
+                            block.fill(source[x.min(row_len - 1)]);
+                        }
                     }
                     for row in copies.chunks_exact_mut(dw) {
                         row.copy_from_slice(first);
@@ -327,11 +358,11 @@ mod gui_impl {
             }
         }
 
-        fn begin_with(&mut self, grid: fn(u32, u32) -> (u32, i32, i32)) {
+        fn begin_with(&mut self, grid: fn(u32, u32) -> (u32, i32, i32, i32)) {
             if let Some(size) = self.window.as_ref().map(|w| w.inner_size()).filter(|s| s.width > 0 && s.height > 0) {
-                let (pitch, w, h) = grid(size.width, size.height);
+                let (pitch, w, h, detail) = grid(size.width, size.height);
                 self.pitch = pitch;
-                self.page.resize(w, h);
+                self.page.resize(w, h, detail);
             }
             self.buttons.clear();
         }
@@ -417,6 +448,9 @@ mod gui_impl {
                         KeyCode::Tab => {
                             self.stirred = Instant::now();
                             self.move_focus();
+                            if let Some(field @ (Btn::WorkoutDuration | Btn::WorkoutTarget)) = self.focus {
+                                self.inputs.push_back(Input::Press(field));
+                            }
                         }
                         KeyCode::Enter | KeyCode::NumpadEnter => {
                             if let Some(button) = self.focus.filter(|f| self.buttons.iter().any(|(b, _)| b == f)) {
@@ -425,7 +459,15 @@ mod gui_impl {
                                 self.inputs.push_back(Input::Key(KeyCode::Enter));
                             }
                         }
-                        _ => self.inputs.push_back(Input::Key(code)),
+                        _ => {
+                            let field = self.focus.filter(|b| matches!(b, Btn::WorkoutName | Btn::WorkoutDuration | Btn::WorkoutTarget));
+                            let text = event.text.filter(|s| s.chars().any(|c| !c.is_control()));
+                            if let (Some(field), Some(text)) = (field, text) {
+                                self.inputs.push_back(Input::Text(field, text.to_string()));
+                            } else {
+                                self.inputs.push_back(Input::Key(code));
+                            }
+                        }
                     }
                 }
                 WindowEvent::RedrawRequested => self.present(),
@@ -495,8 +537,7 @@ mod gui_impl {
 
         /// Keep the scenery just drawn as the backdrop of the screens that follow.
         pub fn keep_backdrop(&mut self) {
-            let Canvas { w, h, ref pixels } = self.shell.page;
-            self.shell.backdrop = Some(Canvas { w, h, pixels: pixels.clone() });
+            self.shell.backdrop = Some(self.shell.page.clone());
         }
 
         /// Start a page of text over the dimmed backdrop.
@@ -505,7 +546,7 @@ mod gui_impl {
             self.shell.show_cursor(true);
             let page = &mut self.shell.page;
             match &self.shell.backdrop {
-                Some(back) if (back.w, back.h) == (page.w, page.h) => {
+                Some(back) if (back.w, back.h, back.detail) == (page.w, page.h, page.detail) => {
                     page.pixels.copy_from_slice(&back.pixels);
                     page.dim(0, 0, page.w, page.h, 0.78);
                 }
@@ -681,10 +722,9 @@ mod gui_impl {
         }
     }
 
-    /// Ride until Finish, Save or the end of the workout. True when the ride is finished.
+    /// Ride through lap and workout boundaries until Finish, Save or the requested time limit.
     pub fn run_gui_ride(ui: &mut Ui, mut state: GuiRideState<'_>) -> Result<bool, String> {
-        let end_elapsed = (state.ride.elapsed + state.duration.unwrap_or(f64::INFINITY))
-            .min(state.workout.map_or(f64::INFINITY, Workout::duration));
+        let end_elapsed = state.ride.elapsed + state.duration.unwrap_or(f64::INFINITY);
         let mut sensors = DemoSensors::default();
         if let Some(w) = state.ride.watts {
             sensors.power = w;
@@ -716,7 +756,7 @@ mod gui_impl {
             let mode = if paused {
                 "PAUSED".to_string()
             } else {
-                let step = state.workout.map(|w| w.at(state.ride.elapsed));
+                let step = state.workout.filter(|w| state.ride.elapsed < w.duration()).map(|w| w.at(state.ride.elapsed));
                 let grade = state.route.at(state.ride.distance).grade;
                 let (mode, target) = match control.apply(step.as_ref(), grade, state.ride.elapsed) {
                     Ok(applied) => applied,
@@ -745,13 +785,14 @@ mod gui_impl {
                 format!("{} / {mode}", if state.trainer.is_some() { "LIVE" } else { "DEMO" })
             };
 
+            let active = state.workout.filter(|w| state.ride.elapsed < w.duration());
             let details = paused || ui.shell.stirred.elapsed() < LINGER;
             ui.shell.begin_ride();
             ui.shell.show_cursor(details);
             draw_ride(&mut ui.shell.page, &Moment {
                 route: state.route,
                 ride: state.ride,
-                workout: state.workout,
+                workout: active,
                 ftp: state.ftp,
                 paused,
                 crank,
@@ -759,7 +800,7 @@ mod gui_impl {
             });
             if details {
                 let right = ui.shell.page.w - 4;
-                let btn_y = if state.workout.is_some() { 30 } else { 10 };
+                let btn_y = if active.is_some() { 30 } else { 10 };
                 ui.button(Btn::Pause, right - 122, btn_y, 40, if paused { "Resume" } else { "Pause" }, Look::Plain);
                 ui.button(Btn::Finish, right - 80, btn_y, 40, "Finish", Look::Primary);
                 ui.button(Btn::Save, right - 38, btn_y, 38, "Save", Look::Plain);
@@ -810,7 +851,7 @@ mod gui_impl {
     /// Ride without a window, for smoke tests with `SDL_VIDEODRIVER=dummy`.
     pub fn run_headless_gui(mut state: GuiRideState<'_>) -> Result<bool, String> {
         let mut page = Canvas::new();
-        page.resize(RIDE_W, RIDE_H);
+        page.resize(RIDE_W, RIDE_H, 4);
         let mut sensors = DemoSensors::default();
         let mut control = RideControl::new(state.trainer);
         let unasked = if state.workout.is_some() { f64::INFINITY } else { 1.0 };
@@ -888,7 +929,7 @@ mod gui_impl {
                 let route = make_route(Path::new(""), key, 425).unwrap();
                 for (w, h) in [(RIDE_W, RIDE_H), (350, 500), (366, 155)] {
                     let mut page = Canvas::new();
-                    page.resize(w, h);
+                    page.resize(w, h, 1);
                     for dist_frac in [0.15, 0.85] {
                         for (elapsed, paused) in [(4123.0, false), (295.0, true)] {
                             let ride = Ride {

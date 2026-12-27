@@ -1,13 +1,124 @@
-//! Load built-in intervals, Zwift (.zwo), or Garmin FIT (.fit) cycling workouts without external crates.
+//! Load cycling workouts and save locally created workouts as Zwift (.zwo) files.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{ErrorKind, Write as _};
 use std::path::Path;
 
 use spinlock_engine::workout::{Step, Workout};
 
 pub const MAX_STEPS: usize = 10_000;
 pub const MAX_WATTS: i64 = 32_767;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub seconds: u32,
+    pub percent: Option<u32>,
+}
+
+pub fn save_workout(name: &str, blocks: &[Block], ftp: i64) -> Result<String, String> {
+    save_workout_in(&crate::config::directory().join("workouts"), name, blocks, ftp)
+}
+
+fn save_workout_in(dir: &Path, name: &str, blocks: &[Block], ftp: i64) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || matches!(name, "." | "..") {
+        return Err("Enter a workout name.".into());
+    }
+    if name.len() > 200 || name.chars().any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}')) {
+        return Err("Use a workout name of at most 200 bytes without control characters.".into());
+    }
+    if !(1..=MAX_WATTS).contains(&ftp) {
+        return Err(format!("FTP must be from 1 to {MAX_WATTS} W."));
+    }
+    if blocks.is_empty() || blocks.len() > MAX_STEPS {
+        return Err(format!("Add between 1 and {MAX_STEPS} workout blocks."));
+    }
+
+    let title = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut xml = format!("<workout_file>\n  <name>{title}</name>\n  <sportType>bike</sportType>\n  <workout>\n");
+    for (index, &Block { seconds, percent }) in blocks.iter().enumerate() {
+        if seconds == 0 {
+            return Err(format!("Block {} must last at least one second.", index + 1));
+        }
+        if let Some(percent) = percent {
+            let power = f64::from(percent) / 100.0;
+            if power * ftp as f64 > MAX_WATTS as f64 {
+                return Err(format!("Block {} exceeds {MAX_WATTS} W at your FTP.", index + 1));
+            }
+            writeln!(xml, "    <SteadyState Duration=\"{seconds}\" Power=\"{power}\"/>").unwrap();
+        } else {
+            writeln!(xml, "    <FreeRide Duration=\"{seconds}\"/>").unwrap();
+        }
+    }
+    xml.push_str("  </workout>\n</workout_file>\n");
+
+    let stem: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    let stem = stem.trim_matches(['.', ' ']);
+    let stem = if stem.is_empty() { "Workout" } else { stem };
+    let device = stem.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || device.strip_prefix("COM").or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit() || matches!(n, "¹" | "²" | "³"));
+    let stem = if reserved { format!("_{stem}") } else { stem.to_owned() };
+    if dir.to_str().is_none() {
+        return Err("The saved workouts folder path must be valid UTF-8.".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let staged = dir.join(format!(".workout-{}-{stamp}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&staged)
+        .map_err(|e| format!("Cannot start saving workout: {e}"))?;
+    let written = file.write_all(xml.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+
+    // Publish the complete file without replacing an existing path.
+    let result = written.and_then(|_| {
+        let mut number = 1u64;
+        loop {
+            let filename = if number == 1 { format!("{stem}.zwo") } else { format!("{stem} ({number}).zwo") };
+            let path = dir.join(filename);
+            match fs::hard_link(&staged, &path) {
+                Ok(()) => return Ok(path.into_os_string().into_string().expect("UTF-8 path")),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    });
+    let _ = fs::remove_file(staged);
+    result.map_err(|e| format!("Cannot save workout in {}: {e}", dir.display()))
+}
+
+pub fn saved_workouts() -> Result<Vec<String>, String> {
+    saved_workouts_in(&crate::config::directory().join("workouts"))
+}
+
+fn saved_workouts_in(dir: &Path) -> Result<Vec<String>, String> {
+    let read_error = |e| format!("Cannot read saved workouts in {}: {e}", dir.display());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(read_error(e)),
+    };
+    let mut workouts = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(read_error)?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("zwo"))
+            && entry.file_type().map_err(read_error)?.is_file()
+        {
+            if let Ok(path) = path.into_os_string().into_string() {
+                workouts.push(path);
+            }
+        }
+    }
+    workouts.sort();
+    Ok(workouts)
+}
 
 pub(crate) fn make_step(label: impl Into<String>, duration: f64, start: Option<f64>, end: Option<f64>, flat_road: bool) -> Result<Step, String> {
     if !duration.is_finite() || duration <= 0.0 {
@@ -618,6 +729,41 @@ fn load_fit(path: &Path, ftp: f64) -> Result<Workout, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_workouts_roundtrip_without_replacing_files() {
+        let dir = std::env::temp_dir().join(format!("spinlock-save-workout-test-{}", std::process::id()));
+        assert!(saved_workouts_in(&dir).unwrap().is_empty());
+        let blocks = [Block { seconds: 30, percent: Some(85) }, Block { seconds: 60, percent: None }];
+        let name = "../Mix & <go>";
+        let first = save_workout_in(&dir, name, &blocks, 200).unwrap();
+        let second = save_workout_in(&dir, name, &blocks[..1], 200).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(Path::new(&first).parent(), Some(dir.as_path()));
+        let loaded = load_workout(&first, 300).unwrap();
+        assert_eq!(loaded.name, name);
+        assert_eq!(loaded.duration(), 90.0);
+        assert_eq!(loaded.at(0.0).watts, Some(255));
+        assert_eq!(loaded.at(30.0).watts, None);
+        fs::write(dir.join("ignore.txt"), "").unwrap();
+        fs::create_dir(dir.join("ignore.zwo")).unwrap();
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(saved_workouts_in(&dir).unwrap(), expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_blocks_are_rejected_before_saving() {
+        let dir = std::env::temp_dir().join(format!("spinlock-invalid-workout-test-{}", std::process::id()));
+        let steady = Block { seconds: 30, percent: Some(100) };
+        assert!(save_workout_in(&dir, " ", &[steady], 200).is_err());
+        assert!(save_workout_in(&dir, "Test", &[], 200).is_err());
+        assert!(save_workout_in(&dir, "Test", &[steady], 0).is_err());
+        assert!(save_workout_in(&dir, "Test", &[Block { seconds: 0, ..steady }], 200).is_err());
+        assert!(save_workout_in(&dir, "Test", &[Block { percent: Some(u32::MAX), ..steady }], 200).is_err());
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn malformed_workouts_return_errors_without_panicking() {

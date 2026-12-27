@@ -417,7 +417,7 @@ pub struct Plan {
 const PLAN_SLIDE: f64 = 8.0;
 
 /// Metres of its start that a plan covering the whole lap repeats after its end: as far as a rider sees.
-const PLAN_REPEAT: f64 = 380.0;
+const PLAN_REPEAT: f64 = crate::view::FAR + 20.0;
 
 impl Plan {
     /// In a plan that covers the whole lap, stand a copy of what is at its start after its end, for a rider

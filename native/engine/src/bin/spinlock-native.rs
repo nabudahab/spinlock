@@ -226,12 +226,13 @@ fn demo(args: &[String]) {
                 _ => {}
             }
         }
-        let step = workout.as_ref().map(|w: &Workout| w.at(ride.elapsed));
+        let active = workout.as_ref().filter(|w| ride.elapsed < w.duration());
+        let step = active.map(|w| w.at(ride.elapsed));
         let target = step.as_ref().and_then(|s| s.watts);
         let (cols, rows) = terminal_size();
         let start = Instant::now();
         let mode = if paused { "PAUSED" } else if target.is_some() { "ERG" } else { "SIM" };
-        let text = render(&route, &ride, workout.as_ref(), &format!("DEMO / {mode}"), paused, cols, rows, color, target, None);
+        let text = render(&route, &ride, active, &format!("DEMO / {mode}"), paused, cols, rows, color, target, None);
         draw_ms.push(start.elapsed().as_secs_f64() * 1e3);
         // This standalone demo has no ride journal.
         let text = if cols <= 35 {
@@ -252,7 +253,7 @@ fn demo(args: &[String]) {
             let grade = route.at(ride.distance).grade;
             let telemetry = sensors.read(ride.elapsed, dt, target.map(|t| t as f64), grade);
             ride.tick(&route, 83.0, dt, telemetry);
-            if ride.elapsed >= seconds || workout.as_ref().is_some_and(|w| ride.elapsed >= w.duration()) {
+            if ride.elapsed >= seconds || (saved.is_none() && workout.as_ref().is_some_and(|w| ride.elapsed >= w.duration())) {
                 break;
             }
         }

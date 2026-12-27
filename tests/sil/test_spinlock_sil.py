@@ -70,6 +70,7 @@ class ManagedSpinlock:
             [str(SPINLOCK_BIN), *args],
             cwd=str(REPO_ROOT),
             env=make_env(config_dir, extra_env),
+            stdin=subprocess.DEVNULL,
             stdout=self._out_f,
             stderr=self._err_f,
         )
@@ -976,7 +977,7 @@ def test_pty_pause_resume_and_finish(ctx: SilContext) -> None:
     ctx.emu.set("CADENCE", 176)
     cur = ctx.emu.cursor()
 
-    zwo = write_zwo(out / "long.zwo", "Pause Test", '    <SteadyState Duration="60" Power="1.00"/>')
+    zwo = write_zwo(out / "pause.zwo", "Pause Test", '    <SteadyState Duration="5" Power="1.00"/>')
     gpx = out / "paused.gpx"
     master_fd, slave_fd = pty.openpty()
     output_chunks: list[bytes] = []
@@ -1020,8 +1021,11 @@ def test_pty_pause_resume_and_finish(ctx: SilContext) -> None:
         # Must re-send target power AND Start/Resume after unpausing!
         ctx.emu.wait_event(lambda e: e.get("event") == "ftms_power" and e.get("watts") == 200, timeout=8, after=rcur)
         ctx.emu.wait_event(lambda e: e.get("action") == "start" and e.get("result") == 1, timeout=8, after=rcur)
-        time.sleep(2.2)
-        os.write(master_fd, b"f")  # Finish!
+        # The final power target gives way to grade control until the rider chooses Finish.
+        ctx.emu.wait_event(lambda e: e.get("event") == "ftms_sim" and e.get("result") == 1, timeout=8, after=rcur)
+        time.sleep(1.2)
+        assert proc.poll() is None, "The last interval ended the interactive ride"
+        os.write(master_fd, b"f")
         proc.wait(timeout=15)
     finally:
         if proc.poll() is None:
@@ -1034,8 +1038,8 @@ def test_pty_pause_resume_and_finish(ctx: SilContext) -> None:
     assert gpx.exists() and not gpx.with_suffix(".spin").exists(), "Finish should remove .spin journal"
     parsed = parse_gpx(gpx)
     assert parsed["segments"] >= 2, f"Expected >=2 GPX track segments after pause/resume: {parsed['segments']}"
-    # Wall span includes the 2s pause (~6.4s), and the gap between seg 0 end and seg 1 start must be >= 1.5s (no points while paused)
-    assert parsed["span_s"] >= 5.5, f"Expected GPX wall span including pause >= 5.5s, got {parsed['span_s']:.2f}s"
+    # Five seconds of intervals, a two-second pause and a final stretch of free riding.
+    assert parsed["span_s"] >= 7.5, f"Expected the recording to continue past the workout, got {parsed['span_s']:.2f}s"
     seg0 = [p for p in parsed["points"] if p["seg"] == 0]
     seg1 = [p for p in parsed["points"] if p["seg"] == 1]
     assert seg0 and seg1, parsed["points"]

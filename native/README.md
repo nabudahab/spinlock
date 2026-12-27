@@ -7,10 +7,11 @@
   integration), workout state machine, pixel-art 3D world and sprites, and terminal
   half-block/plain-ASCII renderer. It has no external dependencies.
 - `app/` (`spinlock`): the standalone CLI, raw-mode terminal UI (`tui.rs`), pixel-art GUI
-  (`gui.rs` for the window and ride, `setup.rs` for the course menu, ride setup and sensors, `canvas.rs` for drawing and
+  (`gui.rs` for the window and ride, `setup.rs` for the course menu, ride setup and sensors,
+  `setup/workout_editor.rs` for creating interval workouts, `canvas.rs` for drawing and
   `font.rs` for the bitmap fonts, using `winit` and `softbuffer`), screen keep-awake (`awake.rs`), FTMS/HR Bluetooth client (`bluetooth.rs`,
   using `btleplug`), config and single-instance lock (`config.rs`), `VirtualRide` GPX writer
-  (`gpx.rs`), binary `.spin` ride journal (`journal.rs`), ZWO/FIT workout loaders (`workouts.rs`),
+  (`gpx.rs`), binary `.spin` ride journal (`journal.rs`), ZWO/FIT workout loading and local ZWO storage (`workouts.rs`),
   and Strava OAuth/upload client (`strava.rs`).
 
 ```

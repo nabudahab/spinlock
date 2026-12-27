@@ -45,7 +45,7 @@ lawns, plazas and walks that meet at a fountain. Such a stretch is drawn from a 
 On Late for Class the plan is the whole lap: State Street up Chauncey Hill to campus, Purdue's Memorial,
 Centennial, Purdue and Stadium Malls, Northwestern Avenue, Wiggins Street, the old US 231 bridge, Third
 Street past the courthouse in downtown Lafayette and the Columbia Street bridge. It begins and ends in the middle
-of that bridge, 750 m before the start line. In a plan as long as the lap, what stands in its first 380 m
+of that bridge, 750 m before the start line. In a plan as long as the lap, what stands in its first 740 m
 is also drawn past its end, so a rider sees on from one lap into the next.
 
 A plan is laid out along a smooth centre line: off the malls it follows the course but leaves out its
@@ -54,7 +54,7 @@ across the view. Every place in it is given as a station (metres
 along the lap, as everywhere else) and metres to the right of that line; left is negative. The
 rider does not have to keep to the line: the plan records how far right of it the rider is, so the
 path can swerve round a fountain while the fountain's round basin stays round. The view is drawn
-from a camera 10 m behind the rider on the rider's own line, so on a straight the rider is in the middle of it;
+from a camera 12 m behind the rider on the rider's own line, so on a straight the rider is in the middle of it;
 outside a plan the camera follows the middle of the road and the rider is to the right. In a bend the camera still
 looks the way the line runs under it, so the rider is already round part of the bend, to its inside. On State Street that line is the separated bike
 path beside the road. While a plan lasts,
@@ -100,10 +100,13 @@ moves. The flecks of a flower bed, of mulch or of shrubs keep their places too, 
 that none falls between two rows of pixels.
 
 Each kind of tree, and each hedge, fence, railing, field of corn and edge of a wood, is one fixed picture in
-square cells (`native/engine/src/texture.rs`). A pixel shows the one cell under its middle, so every edge is hard, and
-as the rider comes closer the leaves never change their pattern. Where cells would be smaller than a pixel, blocks of
-2, 4, 8 or more stand in for them in one tone each; rails and posts stay at least a pixel thick, and posts that would
-stand less than three pixels apart are left out.
+square cells (`native/engine/src/texture.rs`). Up close, each leaf cell has a sharp edge. Farther away, a pixel
+averages the cells that project into it, keeping the pattern steady as the tree grows. Rails and posts stay at
+least a pixel thick. Posts less than three pixels apart are left out.
+
+The renderer follows the road and its scenery for 720 m, including the start of the next lap. The grade and
+bends determine how much road is visible. Haze grows with distance from the rider, leaving nearby trees and
+buildings in full colour. Tall landmarks such as turbines and water towers can appear up to 2.6 km away.
 
 A wall's `style` is `material/roof/storeys/front/accent`; the last two may be left out. The material
 is `brick`, `limestone` or six hex digits, the roof `tile`, `slate` or `flat`, and the accent the

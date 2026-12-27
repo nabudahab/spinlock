@@ -1,7 +1,6 @@
-//! The window's page, drawn on the world's own pixel grid: scenery, text and lines all use the same square
-//! pixels, and the page grows to fill whatever shape the window has.
+//! A page of square pixels. The landscape uses a finer grid than the rider and controls.
 
-use spinlock_engine::{lean_shift, render_landscape_and_rider, Ride, Rider, Route, Workout, RIDER_ROWS};
+use spinlock_engine::{lean_shift, render_scaled_landscape, Ride, Rider, Route, Workout, RIDER_ROWS};
 
 use crate::font::{Font, BIG, SMALL};
 
@@ -67,49 +66,53 @@ fn wrap(text: &str, room: usize) -> Vec<String> {
     lines
 }
 
+#[derive(Clone)]
 pub struct Canvas {
     pub w: i32,
     pub h: i32,
+    /// Landscape pixels along one side of a UI pixel.
+    pub detail: i32,
     pub pixels: Vec<u32>,
 }
 
 impl Canvas {
     pub fn new() -> Self {
-        Self { w: MIN_W, h: MIN_H, pixels: vec![INK; (MIN_W * MIN_H) as usize] }
+        Self { w: MIN_W, h: MIN_H, detail: 1, pixels: vec![INK; (MIN_W * MIN_H) as usize] }
     }
 
-    fn grid_for(width: u32, height: u32, min_w: i32, min_h: i32) -> (u32, i32, i32) {
-        let pitch = (width / min_w as u32).min(height / min_h as u32).max(1);
-        (pitch, (width.div_ceil(pitch) as i32).max(min_w), (height.div_ceil(pitch) as i32).max(min_h))
+    // Aim for 960×600 scenery on a 16:10 screen, with both grids aligned to whole display pixels.
+    fn grid_for(width: u32, height: u32, min_w: i32, min_h: i32) -> (u32, i32, i32, i32) {
+        let scenery = ((width + 480) / 960).min((height + 300) / 600).max(1);
+        let detail = (width / min_w as u32 / scenery).min(height / min_h as u32 / scenery).max(1);
+        let pitch = scenery * detail;
+        let w = (width.div_ceil(pitch) as i32).max(min_w);
+        let h = (height.div_ceil(pitch) as i32).max(min_h);
+        (pitch, w, h, detail as i32)
     }
 
-    /// Window pixels per page pixel, and the page size that covers a window of this size for menus and setup.
-    pub fn grid(width: u32, height: u32) -> (u32, i32, i32) {
+    /// Window pixels per UI pixel, page size, and landscape pixels per UI pixel.
+    pub fn grid(width: u32, height: u32) -> (u32, i32, i32, i32) {
         Self::grid_for(width, height, MIN_W, MIN_H)
     }
 
-    /// Window pixels per page pixel, and the page size that covers a window of this size during a ride.
-    pub fn ride_grid(width: u32, height: u32) -> (u32, i32, i32) {
+    pub fn ride_grid(width: u32, height: u32) -> (u32, i32, i32, i32) {
         Self::grid_for(width, height, RIDE_W, RIDE_H)
     }
 
-    pub fn resize(&mut self, w: i32, h: i32) {
-        if (w, h) != (self.w, self.h) {
-            (self.w, self.h) = (w, h);
-            self.pixels = vec![INK; (w * h) as usize];
-        }
+    pub fn resize(&mut self, w: i32, h: i32, detail: i32) {
+        (self.w, self.h, self.detail) = (w, h, detail);
+        self.pixels.resize((w * h * detail * detail) as usize, INK);
     }
 
     fn put(&mut self, x: i32, y: i32, color: u32) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h {
-            self.pixels[(y * self.w + x) as usize] = color;
-        }
+        self.fill(x, y, 1, 1, color);
     }
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        let (x0, x1) = (x.clamp(0, self.w), (x + w).clamp(0, self.w));
-        for row in y.max(0)..(y + h).min(self.h) {
-            let start = (row * self.w) as usize;
+        let d = self.detail;
+        let (x0, x1) = (x.clamp(0, self.w) * d, (x + w).clamp(0, self.w) * d);
+        for row in y.max(0) * d..(y + h).min(self.h) * d {
+            let start = (row * self.w * d) as usize;
             self.pixels[start + x0 as usize..start + x1 as usize].fill(color);
         }
     }
@@ -118,9 +121,10 @@ impl Canvas {
     pub fn dim(&mut self, x: i32, y: i32, w: i32, h: i32, amount: f32) {
         let keep = ((1.0 - amount) * 256.0) as u32;
         let mix = |p: u32, shift: u32| (((p >> shift) & 255) * keep + ((INK >> shift) & 255) * (256 - keep)) >> 8;
-        for row in y.max(0)..(y + h).min(self.h) {
-            for col in x.max(0)..(x + w).min(self.w) {
-                let p = &mut self.pixels[(row * self.w + col) as usize];
+        let d = self.detail;
+        for row in y.max(0) * d..(y + h).min(self.h) * d {
+            for col in x.max(0) * d..(x + w).min(self.w) * d {
+                let p = &mut self.pixels[(row * self.w * d + col) as usize];
                 *p = (mix(*p, 16) << 16) | (mix(*p, 8) << 8) | mix(*p, 0);
             }
         }
@@ -180,32 +184,37 @@ impl Canvas {
 
     /// Fill the page with the course ahead. Returns where on it the rider goes.
     pub fn world(&mut self, route: &Route, ride: &Ride, workout: Option<&Workout>, paused: bool, ftp: Option<f64>) -> Rider {
-        let rows = (self.h as i64 + 1) / 2;
-        let (scene, rider) = render_landscape_and_rider(route, ride, workout, paused, self.w as i64, rows, ftp);
+        let d = self.detail as i64;
+        let rows = (self.h as i64 * d + 1) / 2;
+        let (scene, rider) = render_scaled_landscape(route, ride, workout, paused, self.w as i64 * d, rows, ftp, d);
         for (to, from) in self.pixels.iter_mut().zip(&scene.px) {
             *to = pack((from.0, from.1, from.2));
         }
-        rider
+        Rider { x: rider.x / d as f64, straight: rider.straight / d as f64, ..rider }
     }
 
     /// A `w` by `h` picture of the course from `distance`. `close` zooms in on half the view, with
     /// its top left corner that far across and down the page.
-    pub fn picture(route: &Route, distance: f64, w: i32, h: i32, close: Option<(f64, f64)>) -> Self {
+    pub fn picture(route: &Route, distance: f64, w: i32, h: i32, detail: i32, close: Option<(f64, f64)>) -> Self {
         let zoom = if close.is_some() { 2 } else { 1 };
-        let mut view = Self { w: w * zoom, h: h * zoom, pixels: vec![INK; (w * h * zoom * zoom) as usize] };
+        let mut view = Self::new();
+        view.resize(w * zoom, h * zoom, detail);
         view.world(route, &Ride { distance, ..Ride::default() }, None, true, None);
         let Some((across, down)) = close else { return view };
-        let (x, y) = ((view.w as f64 * across) as i32, (view.h as f64 * down) as i32);
-        let row = |r: i32| ((y + r) * view.w + x) as usize;
-        let pixels = (0..h).flat_map(|r| view.pixels[row(r)..row(r) + w as usize].iter().copied()).collect();
-        Self { w, h, pixels }
+        let stride = view.w * detail;
+        let x = (stride as f64 * across) as i32;
+        let y = ((view.h * detail) as f64 * down) as i32;
+        let row = |r: i32| ((y + r) * stride + x) as usize;
+        let pixels = (0..h * detail).flat_map(|r| view.pixels[row(r)..row(r) + (w * detail) as usize].iter().copied()).collect();
+        Self { w, h, detail, pixels }
     }
 
     pub fn paste(&mut self, picture: &Canvas, x: i32, y: i32) {
-        for row in 0..picture.h {
-            for col in 0..picture.w {
-                self.put(x + col, y + row, picture.pixels[(row * picture.w + col) as usize]);
-            }
+        let d = self.detail;
+        debug_assert_eq!(d, picture.detail);
+        for (i, row) in picture.pixels.chunks_exact((picture.w * d) as usize).enumerate() {
+            let offset = ((y * d + i as i32) * self.w * d + x * d) as usize;
+            self.pixels[offset..offset + row.len()].copy_from_slice(row);
         }
     }
 
@@ -297,18 +306,37 @@ mod tests {
 
     #[test]
     fn page_fills_the_window_with_whole_pixels() {
-        assert_eq!(Canvas::grid(960, 600), (3, 320, 200));
-        assert_eq!(Canvas::grid(1920, 1200), (6, 320, 200));
-        assert_eq!(Canvas::grid(3840, 2400), (12, 320, 200));
-        assert_eq!(Canvas::ride_grid(960, 600), (4, 240, 150));
-        assert_eq!(Canvas::ride_grid(1920, 1200), (8, 240, 150));
-        assert_eq!(Canvas::ride_grid(3840, 2400), (16, 240, 150));
+        assert_eq!(Canvas::grid(960, 600), (3, 320, 200, 3));
+        assert_eq!(Canvas::grid(1920, 1200), (6, 320, 200, 3));
+        assert_eq!(Canvas::grid(3840, 2400), (12, 320, 200, 3));
+        assert_eq!(Canvas::ride_grid(960, 600), (4, 240, 150, 4));
+        assert_eq!(Canvas::ride_grid(1920, 1200), (8, 240, 150, 4));
+        assert_eq!(Canvas::ride_grid(3840, 2400), (16, 240, 150, 4));
         for (w, h) in [(1853, 1131), (3440, 1440), (2560, 1080), (700, 1000), (200, 100)] {
-            let (pitch, cw, ch) = Canvas::grid(w, h);
+            let (pitch, cw, ch, detail) = Canvas::grid(w, h);
+            assert_eq!(pitch % detail as u32, 0);
             assert!(cw as u32 * pitch >= w && ch as u32 * pitch >= h && cw >= MIN_W && ch >= MIN_H);
-            let (rpitch, rw, rh) = Canvas::ride_grid(w, h);
+            let (rpitch, rw, rh, detail) = Canvas::ride_grid(w, h);
+            assert_eq!(rpitch % detail as u32, 0);
             assert!(rw as u32 * rpitch >= w && rh as u32 * rpitch >= h && rw >= RIDE_W && rh >= RIDE_H);
         }
+    }
+
+    #[test]
+    fn course_previews_retain_landscape_pixels_under_the_controls() {
+        let route = spinlock_engine::make_route(std::path::Path::new(""), "kerber", 0).unwrap();
+        let picture = Canvas::picture(&route, 1200.0, 70, 48, 3, Some((0.5, 0.3)));
+        let mut page = Canvas::new();
+        page.resize(MIN_W, MIN_H, 3);
+        page.paste(&picture, 10, 20);
+        for (i, row) in picture.pixels.chunks_exact(70 * 3).enumerate() {
+            let at = (60 + i) * MIN_W as usize * 3 + 30;
+            assert_eq!(&page.pixels[at..at + row.len()], row);
+        }
+        assert!(picture.pixels.chunks_exact(3).any(|p| p[0] != p[1]));
+        assert_eq!(page.horizon(&route, route.length - 0.1), MIN_W - 1);
+        assert_eq!(page.horizon(&route, route.length), 0);
+        assert_eq!(page.horizon(&route, route.length * 2.0 + 0.1), 0);
     }
 
     #[test]

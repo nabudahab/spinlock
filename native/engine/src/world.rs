@@ -22,9 +22,9 @@ use crate::terrain::Route;
 use crate::texture::Texture;
 use crate::view::{heading, RoadView, FAR, NEAR};
 
-pub const SLABS: [f64; 28] = [
+pub const SLABS: [f64; 31] = [
     -8.0, 0.0, 1.6, 3.4, 5.4, 7.6, 10.0, 13.0, 16.5, 20.5, 25.0, 30.0, 36.0, 43.0, 51.0, 60.0, 70.0, 82.0, 96.0, 112.0, 130.0,
-    152.0, 178.0, 208.0, 244.0, 286.0, 336.0, 420.0,
+    152.0, 178.0, 208.0, 244.0, 286.0, 336.0, 420.0, 504.0, 604.0, FAR,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,7 +254,10 @@ fn classic(v: Rgb) -> bool {
 
 /// How far something at depth *t* has faded into the haze, from 0 (near) to 8.
 pub fn haze(t: f64) -> f64 {
-    pw(fmax(0.0, 1.0 - t * 2.2), 1.6) * 8.0
+    // Keep contrast along the road. The air thickens towards the end of the sight line.
+    let distance = NEAR * (1.0 / t - 1.0);
+    let f = ((distance - 20.0) / (FAR - 20.0)).clamp(0.0, 1.0);
+    8.0 * f * (1.5 - 0.5 * f)
 }
 
 pub fn haze_level(t: f64) -> i64 {
@@ -791,40 +794,44 @@ enum Sky {
     Open,
 }
 
-/// Heights of the far and the near horizon layer at column *u*, as fractions of the sky.
-fn skyline(kind: Sky, u: f64) -> (f64, f64) {
-    let step = floordiv_py(u, 8.0) as i64;
-    let wide = floordiv_py(u, 14.0) as i64;
-    let roll = 0.5 + 0.30 * (wide as f64 * 0.45).sin() + 0.20 * (wide as f64 * 1.1 + 1.3).sin();
-    let canopy = imod(hash2(step, 29), 3) as f64 / 2.0;
+/// Overlapping crowns fixed to bearings around the horizon. A crown can extend past north.
+fn canopy(turn: f64, count: i64) -> f64 {
+    let u = turn * count as f64;
+    let mut top: f64 = 0.0;
+    for n in u.floor() as i64 - 1..=u.floor() as i64 + 1 {
+        let seed = hash2(n.rem_euclid(count), count);
+        let dx = u - n as f64 - 0.3 - (seed & 7) as f64 * 0.055;
+        let height = 0.55 + ((seed >> 3) & 15) as f64 * 0.03;
+        top = top.max(height - dx * dx * 0.92);
+    }
+    top
+}
+
+/// Heights as fractions of the sky. The hill, the tree line and the rooftops repeat once per turn.
+fn skyline(kind: Sky, turn: f64, step: i64, crown: f64) -> (f64, f64) {
+    let angle = TAU * turn;
+    let roll = 0.5 + 0.3 * (5.0 * angle).sin() + 0.2 * (12.0 * angle + 1.3).sin();
+    let plain = 0.025 + 0.025 * roll;
     match kind {
-        Sky::Woods => (0.04 + 0.02 * roll, 0.11 + 0.05 * canopy + 0.03 * roll),
-        Sky::Treeline => (0.035 + 0.02 * roll, 0.055 + 0.035 * canopy),
-        Sky::Hill => (0.09 + 0.05 * roll, 0.08 + 0.04 * canopy + 0.04 * (wide as f64 * 0.6 + 0.8).sin()),
+        Sky::Woods => (0.105 + 0.09 * roll, 0.065 + 0.056 * crown + 0.045 * roll),
+        Sky::Treeline => (0.05 + 0.045 * roll, 0.025 + 0.048 * crown + 0.018 * roll),
+        Sky::Hill => (0.095 + 0.085 * roll, 0.06 + 0.04 * crown + 0.035 * (7.0 * angle + 0.8).sin()),
         Sky::Campus => {
             let k = hash2(step, 17);
-            if imod(k, 5) < 3 {
-                (0.04 + 0.02 * roll, 0.065 + 0.03 * canopy)
-            } else {
-                (0.04 + 0.02 * roll, 0.055 + 0.025 * imod(k, 3) as f64)
-            }
+            (plain, if k % 5 < 3 { 0.055 + 0.035 * crown } else { 0.055 + 0.025 * (k % 3) as f64 })
         }
         Sky::Town => {
             let k = hash2(step, 9);
-            (0.04, 0.05 + 0.055 * imod(k, 4) as f64 / 3.0 + if imod(k, 19) == 0 { 0.05 } else { 0.0 })
+            (plain, 0.05 + 0.055 * (k % 4) as f64 / 3.0 + if k % 19 == 0 { 0.05 } else { 0.0 })
         }
         Sky::Village => {
             let k = hash2(step, 13);
-            if imod(k, 5) < 2 {
-                (0.03, 0.055 + 0.03 * canopy)
-            } else {
-                (0.03, 0.04 + 0.02 * imod(k, 3) as f64)
-            }
+            (plain, if k % 5 < 2 { 0.04 + 0.035 * crown } else { 0.04 + 0.02 * (k % 3) as f64 })
         }
-        Sky::Water => (0.03 + 0.015 * roll, if (wide as f64 * 0.55 + 2.0).sin() > 0.25 { 0.025 } else { 0.0 }),
+        Sky::Water => (plain, 0.02 * (0.25 + (6.0 * angle + 2.0).sin()).max(0.0)),
         Sky::Open => {
-            let clump = (wide as f64 * 0.8).sin() + (wide as f64 * 0.35 + 2.0).sin();
-            (0.03 + 0.015 * roll, if clump > 0.6 { 0.04 + 0.025 * canopy } else { 0.018 })
+            let clump = (9.0 * angle).sin() + (4.0 * angle + 2.0).sin();
+            (plain, 0.012 + (0.01 + 0.038 * crown) * (clump - 0.25).clamp(0.0, 1.0))
         }
     }
 }
@@ -1148,16 +1155,14 @@ impl<'a> World<'a> {
         let wf = w as f64;
         for x in 0..w {
             let f = fmin(1.0, fmax(0.0, (x as f64 - wf * 0.42) / (wf * 0.16)));
-            // The skyline goes once round the horizon and runs smoothly into its own beginning.
-            let u = fmod_py(x as f64 + pan, period);
-            let join = fmax(0.0, 1.0 - (period - u) / 40.0);
-            let (mut far, mut near) = (0.0f64, 0.0f64);
-            for (weight, kind) in [(1.0 - f, kinds[0]), (f, kinds[1])] {
-                if weight > 0.0 {
-                    let ((a, b), (c, d)) = (skyline(kind, u), skyline(kind, u - period));
-                    far += weight * (a + (c - a) * join);
-                    near += weight * (b + (d - b) * join);
-                }
+            let turn = fmod_py(x as f64 + pan, period) / period;
+            let step = (turn * 180.0) as i64;
+            let crown = canopy(turn, 208) * 0.8 + canopy(turn, 533) * 0.2;
+            let (mut far, mut near) = skyline(kinds[0], turn, step, crown);
+            if f > 0.0 && kinds[0] != kinds[1] {
+                let (a, b) = skyline(kinds[1], turn, step, crown);
+                far += (a - far) * f;
+                near += (b - near) * f;
             }
             let kind = if f < 0.5 { kinds[0] } else { kinds[1] };
             let (far, near) = (round_i(far * hy as f64), round_i(near * hy as f64));
@@ -1165,7 +1170,6 @@ impl<'a> World<'a> {
             for y in (hy - far).max(0)..hy - near {
                 pb.put(x, y, ridge);
             }
-            let step = floordiv_py(u, 8.0) as i64;
             let body = match kind {
                 Sky::Campus => {
                     let k = hash2(step, 17);
@@ -1187,9 +1191,12 @@ impl<'a> World<'a> {
                 Sky::Woods => rgb(104, 144, 128),
                 _ => rgb(118, 154, 138),
             };
-            let crest = shade_to(body, 0.25, rgb(196, 218, 224));
+            let crest = shade_to(body, 0.17, rgb(196, 218, 224));
+            let lower = round_i(near as f64 * 0.26 + canopy(turn, 143) * hy as f64 * 0.05).min(near);
+            let shade = shade_to(body, 0.28, rgb(52, 106, 94));
             for y in (hy - near).max(0)..hy {
-                pb.put(x, y, if y == hy - near { crest } else { body });
+                let tone = if y == hy - near { crest } else if y >= hy - lower { shade } else { body };
+                pb.put(x, y, tone);
             }
         }
     }
@@ -1536,7 +1543,7 @@ impl<'a> World<'a> {
                         }
                     }
                     let line = 1i64.max(trunc_i(m * 0.25));
-                    if style.edges && t > 0.05 {
+                    if style.edges && wide >= 4.0 {
                         let white = tint(rgb(234, 234, 226), level);
                         for x in 0i64.max(left + line)..w.min(left + 2 * line) {
                             pb.put(x, py, white);
@@ -2121,12 +2128,10 @@ impl<'a> World<'a> {
                     }
                     let tree = |offset, kind| Scene::Tree { side, offset, seed, kind };
                     if cover == Cover::Woods {
-                        if ahead < 190.0 || imod(seed, 2) == 0 {
-                            let off = fmax(2.0, spec.edge + imod(seed >> 4, 6) as f64 - 1.0);
-                            if !self.blocked_decor(ahead, side, off) {
-                                let kind = if imod(seed, 7) == 0 { TreeKind::Pine } else { TreeKind::Oak };
-                                out.push((ahead, tree(off, kind)));
-                            }
+                        let off = fmax(2.0, spec.edge + imod(seed >> 4, 6) as f64 - 1.0);
+                        if !self.blocked_decor(ahead, side, off) {
+                            let kind = if imod(seed, 7) == 0 { TreeKind::Pine } else { TreeKind::Oak };
+                            out.push((ahead, tree(off, kind)));
                         }
                     } else if spec.line && imod(seed, 2) == 0 {
                         let off = fmax(2.0, spec.edge * 0.5 + 1.5);
@@ -2262,7 +2267,8 @@ impl<'a> World<'a> {
                 }
                 continue;
             }
-            for pair in SLABS.windows(2) {
+            let first = SLABS.partition_point(|&edge| edge <= an).saturating_sub(1);
+            for pair in SLABS[first..].windows(2).take_while(|pair| pair[0] < af) {
                 let (a, b) = (fmax(an, pair[0]), fmin(fmin(af, pair[1]), far));
                 if b - a <= 1e-6 {
                     continue;
@@ -2291,9 +2297,7 @@ impl<'a> World<'a> {
             }
             match thing.kind {
                 PlanKind::Tree(kind) => {
-                    if kind != TreeKind::Bush || ahead < 150.0 {
-                        out.push((ahead, Scene::PlanTree { right: thing.right, seed: thing.variant, kind, size: thing.size }));
-                    }
+                    out.push((ahead, Scene::PlanTree { right: thing.right, seed: thing.variant, kind, size: thing.size }));
                 }
                 _ => out.push((ahead, Scene::PlanThing { thing })),
             }

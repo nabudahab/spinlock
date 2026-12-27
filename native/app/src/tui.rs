@@ -64,22 +64,28 @@ impl Terminal {
         }
     }
 
+    /// Key controls can stay active when the ride summary is redirected.
+    pub fn interactive(&self) -> bool {
+        #[cfg(unix)]
+        let ready = self.saved_termios.is_some();
+        #[cfg(not(unix))]
+        let ready = io::stdin().is_terminal();
+        self.enabled && ready
+    }
+
     pub fn key(&self) -> Option<char> {
-        if !self.enabled {
+        if !self.interactive() {
             return None;
         }
         #[cfg(unix)]
         {
-            if self.saved_termios.is_none() {
-                return None;
-            }
             let mut buf = [0u8; 1];
             if io::stdin().read(&mut buf).unwrap_or(0) == 1 {
                 return Some((buf[0] as char).to_ascii_lowercase());
             }
         }
         #[cfg(windows)]
-        if io::stdin().is_terminal() {
+        {
             extern "C" {
                 fn _kbhit() -> i32;
                 fn _getch() -> i32;

@@ -1,8 +1,7 @@
 //! Fixed pictures in square cells, drawn at any size with hard edges.
 //!
-//! A tree or a hedge is one picture that never changes. Each screen pixel shows the one cell under its middle, so
-//! every edge is sharp, and as the rider comes closer the cells keep their tones and their places. Where cells would
-//! be smaller than a pixel, blocks of 2, 4, 8... cells stand in for them, each in one tone.
+//! Magnified cells keep their original edges. In the distance each pixel combines only the cells
+//! that project into it, so approaching a tree never switches its entire crown to a new pattern.
 
 use crate::color::{Rgb, HAZE};
 use crate::pixels::PixelBuffer;
@@ -15,13 +14,17 @@ fn each(f: impl Fn(usize) -> f32) -> Sum {
     [f(0), f(1), f(2), f(3)]
 }
 
-/// The fewest cells, doubling from one, that span at least a pixel when one spans *cell* pixels.
-fn block(cell: f64) -> usize {
-    let mut cells = 1;
-    while cells as f64 * cell < 1.0 && cells < 256 {
-        cells *= 2;
+/// A screen pixel covers the cell under its centre up close, and a span of cell centres at a distance.
+#[inline]
+fn footprint(pixel: i64, origin: f64, cell: f64, count: usize) -> std::ops::Range<usize> {
+    let start = (pixel as f64 - origin) / cell;
+    if cell >= 1.0 {
+        let at = ((start + 0.5 / cell) as usize).min(count - 1);
+        return at..at + 1;
     }
-    cells
+    let from = ((start + 0.5) as usize).min(count - 1);
+    let to = ((start + 1.0 / cell + 0.5) as usize).clamp(from + 1, count);
+    from..to
 }
 
 pub struct Texture {
@@ -73,20 +76,38 @@ impl Texture {
     /// Draw the whole picture with its top left corner at (*left*, *top*), *cell* pixels to a cell, faded towards the
     /// haze (0 to 8, as in `tint`).
     pub fn draw(&self, pb: &mut PixelBuffer, left: f64, top: f64, cell: f64, haze: f64) {
-        // Blocks are counted from the middle, so that both sides are cut alike.
-        let middle = self.w as i64 / 2;
-        let size = (block(cell) as i64).min(middle).max(1);
-        let end = left + self.w as f64 * cell;
-        let (mut strip, mut held, mut wide) = (Vec::new(), i64::MAX, 0);
-        for x in ((left - 0.5).ceil() as i64).max(0)..((end - 0.5).ceil() as i64).min(pb.w) {
-            let at = ((((x as f64 + 0.5 - left) / cell) as i64).min(self.w as i64 - 1) - middle).div_euclid(size);
-            if at != held {
-                let columns = (middle + at * size).max(0) as usize..((middle + (at + 1) * size) as usize).min(self.w);
-                wide = columns.len();
-                self.gather(columns, &mut strip);
-                held = at;
+        // Near the camera one leaf covers many pixels. Paint each cell once as a rectangle.
+        if cell >= 1.0 {
+            let edge = |at: f64| (at - 0.5).ceil() as i64;
+            let mut x0 = edge(left).clamp(0, pb.w);
+            for (i, strip) in self.down.chunks_exact(self.h + 1).enumerate() {
+                let x1 = edge(left + (i + 1) as f64 * cell).clamp(0, pb.w);
+                if x1 > x0 {
+                    let mut y0 = edge(top).max(0);
+                    for j in 0..self.h {
+                        if y0 >= pb.clip_bottom {
+                            break;
+                        }
+                        let y1 = edge(top + (j + 1) as f64 * cell).clamp(0, pb.clip_bottom);
+                        if let Some(tone) = Self::tone(strip, j, j + 1, haze, 1) {
+                            for y in y0..y1 {
+                                pb.fill_row(y, x0, x1, tone);
+                            }
+                        }
+                        y0 = y1;
+                    }
+                }
+                x0 = x1;
             }
-            self.paint(pb, x, &strip, wide, top, cell, size as usize, haze);
+            return;
+        }
+        let end = left + self.w as f64 * cell;
+        let mut strip = Vec::new();
+        for x in ((left - 0.5).ceil() as i64).max(0)..((end - 0.5).ceil() as i64).min(pb.w) {
+            let columns = footprint(x, left, cell, self.w);
+            let wide = columns.len();
+            self.gather(columns, &mut strip);
+            self.paint(pb, x, &strip, wide, top, cell, haze);
         }
     }
 
@@ -113,12 +134,14 @@ impl Texture {
             self.gather(at..at + 1, strip);
             self.paint_rails(pb, x, strip, top, cell, haze);
         } else {
-            let wide = block(1.0 / across);
-            let at = at / wide * wide;
-            let columns = at..(at + wide).min(self.w);
-            let wide = columns.len();
-            self.gather(columns, strip);
-            self.paint(pb, x, strip, wide, top, cell, block(cell), haze);
+            let (start, wide) = if across <= 1.0 {
+                (at, 1)
+            } else {
+                let n = (from + across).round() - from.round();
+                (column(from.round()), (n as usize).clamp(1, self.w))
+            };
+            self.gather(start..start + wide, strip);
+            self.paint(pb, x, strip, wide, top, cell, haze);
         }
     }
 
@@ -127,7 +150,7 @@ impl Texture {
         strip.clear();
         strip.resize(self.h + 1, [0.0; 4]);
         for x in columns {
-            let from = x * (self.h + 1);
+            let from = (x % self.w) * (self.h + 1);
             for (total, cell) in strip.iter_mut().zip(&self.down[from..from + self.h + 1]) {
                 *total = each(|k| total[k] + cell[k]);
             }
@@ -143,16 +166,16 @@ impl Texture {
         (sum[3] > 0.0 && sum[3] * 3.0 >= (wide * (to - from)) as f32).then(|| Rgb(mix(sum[0], HAZE.0), mix(sum[1], HAZE.1), mix(sum[2], HAZE.2)))
     }
 
-    /// One screen column in blocks *wide* by *tall* cells.
+    /// One screen column, with each row sampled over its own span of cells.
     #[allow(clippy::too_many_arguments)]
-    fn paint(&self, pb: &mut PixelBuffer, x: i64, strip: &[Sum], wide: usize, top: f64, cell: f64, tall: usize, haze: f64) {
+    fn paint(&self, pb: &mut PixelBuffer, x: i64, strip: &[Sum], wide: usize, top: f64, cell: f64, haze: f64) {
         let bottom = top + self.h as f64 * cell;
-        let (mut held, mut tone) = (usize::MAX, None);
+        let (mut held, mut tone) = (0..0, None);
         for y in ((top - 0.5).ceil() as i64).max(0)..((bottom - 0.5).ceil() as i64).min(pb.clip_bottom) {
-            let at = (((y as f64 + 0.5 - top) / cell) as usize).min(self.h - 1) / tall;
-            if at != held {
-                tone = Self::tone(strip, at * tall, ((at + 1) * tall).min(self.h), haze, wide);
-                held = at;
+            let rows = footprint(y, top, cell, self.h);
+            if rows != held {
+                tone = Self::tone(strip, rows.start, rows.end, haze, wide);
+                held = rows;
             }
             if let Some(tone) = tone {
                 pb.put(x, y, tone);
@@ -182,5 +205,27 @@ impl Texture {
             }
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distant_pixels_take_only_their_share_of_a_picture() {
+        let colors = [Rgb(12, 86, 34), Rgb(172, 132, 16), Rgb(6, 82, 40)];
+        let cells: Vec<_> = colors.iter().flat_map(|&c| vec![vec![Some(c); 3]; 3]).collect();
+        let mut frame = PixelBuffer::new(3, 1);
+        Texture::new(&cells).draw(&mut frame, 0.0, 0.0, 1.0 / 3.0, 0.0);
+        assert_eq!(frame.px[..3], colors);
+    }
+
+    #[test]
+    fn a_minified_wall_samples_across_the_seam() {
+        let columns = [20, 80, 220, 40].map(|r| vec![Some(Rgb(r, 0, 0))]);
+        let mut frame = PixelBuffer::new(1, 1);
+        Texture::new(&columns).draw_column(&mut frame, 0, -1.0, 1.0, 0.0, 1.0, 0.0, &mut Vec::new());
+        assert_eq!(frame.get(0, 0), Rgb(30, 0, 0));
     }
 }

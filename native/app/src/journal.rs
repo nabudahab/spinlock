@@ -132,14 +132,6 @@ impl Journal {
         self.start().map(|s| Timestamp::now().diff_secs(s) > MAX_WALL_SECS).unwrap_or(true)
     }
 
-    pub fn finished(&self) -> bool {
-        if let (Some(w), Some(last)) = (self.workout(), self.samples.last()) {
-            last.elapsed >= w.duration()
-        } else {
-            false
-        }
-    }
-
     pub fn ride(&self) -> Ride {
         match self.samples.last() {
             None => Ride::default(),
@@ -345,10 +337,10 @@ pub fn busy(path: &Path) -> bool {
     claim(path).is_err()
 }
 
-pub fn export_saved(path: &Path, completed_only: bool, expired_only: bool) -> Result<Option<PathBuf>, String> {
+pub fn export_expired(path: &Path) -> Result<Option<PathBuf>, String> {
     let _guard = claim(path)?;
     let saved = read(path)?;
-    if (completed_only && !saved.finished()) || (expired_only && !saved.expired()) {
+    if !saved.expired() {
         return Ok(None);
     }
     let route = make_route(&spinlock_engine::default_data_dir(), saved.route_slug(), saved.seed())?;
@@ -367,11 +359,6 @@ pub fn latest(folder: &Path) -> Option<Journal> {
             continue;
         }
         let Ok(saved) = read(&path) else { continue };
-        if saved.finished() {
-            // Recheck completion under the lock before exporting.
-            let _ = export_saved(&path, true, false);
-            continue;
-        }
         let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
         if latest.is_some() && modified <= newest {
             continue;
@@ -600,6 +587,25 @@ mod tests {
         assert_eq!(j.samples[0].hr, Some(140));
         let _ = fs::remove_file(&spin);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_ride_saved_after_the_last_interval_still_resumes() {
+        let dir = std::env::temp_dir().join(format!("spinlock-extra-laps-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ride.spin");
+        let start = Timestamp::now();
+        let workout = Workout::intervals(200.0);
+        let settings = settings_map("kerber", "Kerber", 1, Some(&workout), None, Some(200), 83.0, 0.32, true, None, None, &dir.join("ride.gpx"), start);
+        let mut writer = JournalWriter::create(path.clone(), settings).unwrap();
+        let ride = Ride { elapsed: workout.duration() + 15.0, distance: 14_000.0, gain: 145.0, ..Ride::default() };
+        writer.append(start.add_secs(ride.elapsed), &ride, false).unwrap();
+        drop(writer);
+        assert_eq!(latest(&dir).unwrap().ride(), ride);
+        let saved = crate::find_resumable(path.to_str().unwrap()).unwrap();
+        assert_eq!(saved.ride(), ride);
+        assert_eq!(saved.workout().unwrap().duration(), workout.duration());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

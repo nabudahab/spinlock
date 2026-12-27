@@ -138,6 +138,44 @@ fn full_lap_plan_replaces_generic_storefronts() {
 }
 
 #[test]
+fn sight_line_reaches_through_the_next_lap() {
+    use spinlock_engine::view::{RoadView, FAR, NEAR};
+    use spinlock_engine::world::{haze, SLABS};
+
+    let flat = spinlock_engine::Route::new("Flat", vec![[0.0; 4], [1500.0, 0.0, 0.0, 0.0]]).unwrap();
+    let road = RoadView::new(&flat, 1400.0, 600);
+    assert!(road.depths.last().copied().unwrap() > 600.0);
+    assert!(SLABS.last().copied().unwrap() >= road.far);
+    let fade = |distance| haze(NEAR / (NEAR + distance));
+    assert!(fade(100.0) < 2.0 && fade(100.0) < fade(400.0) && fade(400.0) < fade(FAR));
+
+    let route = make_route(&data(), "late-for-class", 0).unwrap();
+    let plan = route.scenery.as_ref().unwrap().plan.as_ref().unwrap();
+    let first = plan.things.iter().filter(|t| t.station < plan.start + FAR).count();
+    let repeated = plan.things.iter().filter(|t| t.station >= plan.end && t.station < plan.end + FAR).count();
+    assert!(first > 0);
+    assert_eq!(repeated, first);
+}
+
+#[test]
+fn a_lap_keeps_speed_time_and_climbing_on_every_course() {
+    for &(key, _) in COURSES {
+        let route = make_route(&data(), key, 425).unwrap();
+        for lap in [1, 2] {
+            let line = route.length * lap as f64;
+            let mut rider = Ride { distance: line - 0.5, gain: route.gain_between(0.0, line - 0.5), ..ride(0.0) };
+            rider.tick(&route, 83.0, 0.25, (Some(230.0), Some(90.0), None));
+            assert!(rider.distance > line && rider.speed > 0.0, "{key}, lap {lap}");
+            assert_eq!(rider.elapsed, 321.25);
+            assert!((rider.gain - route.gain_between(0.0, rider.distance)).abs() < 1e-6);
+            let at = route.at(rider.distance);
+            let again = route.at(rider.distance - line);
+            assert!((at.elevation - again.elevation).abs() < 1e-6 && (at.grade - again.grade).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
 fn walls_meet_the_ground_in_one_line() {
     // A long wall runs beside the rider on the right of Third Street: from one column of pixels to the next, its
     // foot moves by a few rows at most, never by a whole piece of wall.

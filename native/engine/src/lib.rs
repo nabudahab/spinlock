@@ -59,7 +59,23 @@ pub fn render_landscape_and_rider(
     height: i64,
     ftp: Option<f64>,
 ) -> (PixelBuffer, Rider) {
+    render_scaled_landscape(route, ride, workout, paused, width, height, ftp, 1)
+}
+
+/// Render scenery with `detail` landscape pixels per rider pixel. Width and returned positions are
+/// landscape pixels, and height is in half-block rows.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scaled_landscape(
+    route: &Route,
+    ride: &Ride,
+    workout: Option<&Workout>,
+    paused: bool,
+    width: i64,
+    height: i64,
+    ftp: Option<f64>,
+    detail: i64,
+) -> (PixelBuffer, Rider) {
     let mut c = Canvas::new(width, 0);
     let step = workout.map(|w| w.at(ride.elapsed));
-    screen::render_scene(&mut c, 0, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp), true)
+    screen::render_scene(&mut c, 0, height, route, ride, paused, step.as_ref(), workout, screen::effective_ftp(workout, ftp), Some(detail.max(1)))
 }

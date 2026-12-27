@@ -22,7 +22,7 @@ Ride six Indiana courses or a seeded random circuit as a standalone native Rust 
 
 ## Pixel-art GUI
 
-Run `spinlock` to open the native graphical window (`winit` + `softbuffer`) on the course menu, which shows a picture from every course. Pick one with the mouse or the arrow keys and **Enter**. On the setup screen that follows, select **Connect sensors** to pair a trainer and heart-rate strap, and choose a free ride or intervals with your FTP. Once a trainer is connected, its live power, cadence and heart rate appear there and **Start ride** begins. The sensors stay connected from ride to ride, with the resistance off in between, and Spinlock [remembers them](#pair-a-trainer). **Demo ride** needs no trainer, and **Resume** carries on the latest saved ride. After each ride the window returns to the setup, and **All courses** or **Esc** goes back to the menu. The mouse, or **Tab** and **Enter**, operate every button. `spinlock --gui --route nicotine` skips the menu.
+Run `spinlock` to open the native graphical window (`winit` + `softbuffer`) on the course menu, which shows a picture from every course. Pick one with the mouse or the arrow keys and **Enter**. On the setup screen that follows, select **Connect sensors** to pair a trainer and heart-rate strap, and choose a free ride, pick intervals or select **New workout** to make your own. Once a trainer is connected, its live power, cadence and heart rate appear there and **Start ride** begins. The sensors stay connected from ride to ride, with the resistance off in between, and Spinlock [remembers them](#pair-a-trainer). **Demo ride** needs no trainer, and **Resume** carries on the latest saved ride. After each ride the window returns to the setup, and **All courses** or **Esc** goes back to the menu. The mouse, or **Tab** and **Enter**, operate every button. `spinlock --gui --route nicotine` skips the menu.
 
 With `--gui` and one of `--demo`, `--trainer` or `--resume`, the window opens straight into the ride:
 
@@ -30,9 +30,11 @@ With `--gui` and one of `--demo`, `--trainer` or `--resume`, the window opens st
     spinlock --gui --demo --route kerber --workout intervals --ftp 230 --gui-stats
     spinlock --gui --trainer "Trainer name" --hr "Strap name" --workout intervals --ftp 230
 
-The world fills the whole window, at any size and shape. Scenery, text and lines share one pixel grid, with 240×150 as the smallest ride page (320×200 on menus and setup screens), and the type is the public-domain X11 "fixed" font. The GUI targets 60 FPS during a ride. The camera trails the rider along the course, so in a bend the rider leans and moves to the inside together with the road; on roads the rider keeps to the right-hand lane, and on ground-plan stretches such as the Purdue campus to the mapped path.
+The world fills the whole window, at any size and shape. On an open stretch you can see up to 720 m along the road. Tall landmarks appear farther away. On a 1920×1200 display the landscape uses 960×600 pixels. The rider and controls use a separate 240×150 grid so they stay easy to see. Menus and setup screens use at least 320×200 pixels. The type is the public-domain X11 "fixed" font. The GUI targets 60 FPS during a ride. Course previews use the same detailed scenery. The camera trails the rider along the course, so in a bend the rider leans and moves to the inside together with the road; on roads the rider keeps to the right-hand lane, and on ground-plan stretches such as the Purdue campus to the mapped path.
 
-The lap runs along the bottom edge as a thin elevation line with a dot at your position. Power, heart rate and cadence follow the dot and keep clear of the rider as far as the page allows, with ride time, distance and the grade under you on the other side; the grade turns orange from 4%. During a workout the top edge fills as the block runs, with its time left and target watts at the tip; the time grows for the last ten seconds and the next block is named for the last fifteen. Move the mouse to see the course name, speed, climbing and the **Pause**, **Finish** and **Save** buttons. They hide again after three seconds and stay while paused. The screen stays awake for the whole ride, in the terminal view too.
+Crossing the line starts the next lap without a prompt. Time, distance, climbing and workout progress carry on, and the whole ride stays in one recording.
+
+The lap runs along the bottom edge as a thin elevation line with a dot at your position. Power, heart rate and cadence follow the dot and keep clear of the rider as far as the page allows, with ride time, distance and the grade under you on the other side; the grade turns orange from 4%. During a workout the top edge fills as the block runs, with its time left and target watts at the tip; the time grows for the last ten seconds and the next block is named for the last fifteen. Move the mouse to see the lap number, course name, speed, climbing and the **Pause**, **Finish** and **Save** buttons. They hide again after three seconds and stay while paused. The screen stays awake for the whole ride, in the terminal view too.
 
 Keyboard controls in the GUI: **Space**, **P** or **Esc** pauses or resumes, **F** finishes and exports the GPX, **Q** saves for later, and **F11** toggles fullscreen. `--gui-stats` prints frame rate every five seconds. For an offscreen smoke test, set `SDL_VIDEODRIVER=dummy` and supply `--demo --duration 1`.
 
@@ -125,15 +127,26 @@ Choose a course in the menu or pass its key to `--route`. Distances and climbing
 
     spinlock --demo --route nicotine
 
-For a random countryside circuit, choose **Random route** (`random`). On its setup screen, select **Seed** or just type a number to ride a certain route, or **New route** for another random one; on the command line, use `--seed`. It is no real place, so its map position circles 0°N 0°E, in the open sea. Every course supports continuous laps. Recent scenery updates include a deeper forest backdrop behind foreground trees (`WOODS_BACKSET = 14 m`), higher-detail close-up tree stamps, 24-column historic storefronts with gap clipping and end walls in Downtown Attica, and the OpenStreetMap/NAIP-derived ground plan of the whole Late for Class lap (`data/plans.csv.gz`). [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
+For a random countryside circuit, choose **Random route** (`random`). On its setup screen, select **Seed** or just type a number to ride a certain route, or **New route** for another random one; on the command line, use `--seed`. It is no real place, so its map position circles 0°N 0°E, in the open sea.
+
+Scenery includes a deeper forest backdrop behind foreground trees (`WOODS_BACKSET = 14 m`), higher-detail close-up tree stamps, 24-column historic storefronts with gap clipping and end walls in Downtown Attica, and the OpenStreetMap/NAIP-derived ground plan of the whole Late for Class lap (`data/plans.csv.gz`). [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
 
 ## Workouts
 
-Spinlock offers three ways to ride:
+Choose how to ride from the setup screen.
 
 - **Free ride:** choose a course and ride without a prescribed workout.
 - **Built-in intervals:** select **Workout** in the ride setup, enter `i` in the terminal menu or pass `--workout intervals`.
-- **Custom structured workouts:** import a cycling workout as a `.fit` or `.zwo` file. Create or schedule the workout in an external training app; Spinlock does not currently include a workout editor.
+- **Custom workouts:** select **New workout** or import a cycling workout as a `.fit` or `.zwo` file.
+
+### Create a workout
+
+1. Pick a course, select **New workout** and type a name.
+2. Set the first step’s duration in **Seconds** and its target as a percentage of your functional threshold power (**FTP**). Choose **Free** to ride that step without a power target.
+3. Use **+ Step** to insert a step after the selected one. Click a bar in the timeline or use the left and right arrows to select a step. Click a number or move to it with **Tab**, then type to replace it.
+4. Select **Save & select**, check your FTP in setup and start the ride. **Cancel** or **Esc** discards the draft.
+
+Spinlock stores each workout as a `.zwo` file in `workouts/` inside your [config folder](#settings). Select **Workout** in setup to cycle through saved workouts on any course. Changing FTP adjusts the targets when you start the workout again.
 
 ### Import a workout from JOIN
 
@@ -148,7 +161,7 @@ No JOIN account connection or cloud sync is required: Spinlock reads the downloa
 
 Time-based FIT workouts support repeated blocks, open riding, power targets in watts or percent FTP and guided heart-rate targets. For a power range the ERG target is its midpoint. An HR block shows its prescribed bpm range, percent of maximum HR or zone while you pace yourself. ZWO supports warmups, ramps, cooldowns, steady efforts, repeated intervals and free riding. A free block marked FlatRoad uses zero trainer grade. Unsupported steps such as distance- or lap-button-ended intervals produce an error before riding.
 
-The built-in **intervals** workout is 30 minutes, including a five-minute warmup, four three-minute work/two-minute recovery pairs and a five-minute cooldown. A power workout ends automatically at the last block. Use `--demo --fast --workout FILE --ftp WATTS` to replay an import without waiting in real time.
+The built-in **intervals** workout is 30 minutes, including a five-minute warmup, four three-minute work/two-minute recovery pairs and a five-minute cooldown. After the last block, the window and interactive terminal switch to free riding. Resistance follows the grade where supported. Press **F** to finish or **Q** to save for later. Offline replays and headless workouts stop at the last block. Use `--demo --fast --workout FILE --ftp WATTS` to replay an import without waiting in real time.
 
 ## Ride files
 
@@ -158,7 +171,7 @@ The recorder saves timestamped GPX files in `exports/` with `<type>VirtualRide</
 
 Beside each GPX file the recorder keeps a ride journal with the same name and a `.spin` suffix. It is a compact binary log, far smaller than the GPX, holding the course and seed, the workout steps in watts, FTP, mass, sensors and one 24-byte record per second with monotonic high-water marks. It is written as you ride and synced to disk every 30 records, so a crash, a closed window or a power cut loses at most the last few samples.
 
-To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The window's course menu and setup offer **Resume** and the terminal start screen **[3] Resume** for the latest one. Add `--gui` to `--resume` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass, CdA and demo mode. `--trainer` and `--hr` each replace their saved sensor on a live ride, and `--duration` counts the additional active seconds. Finishing a ride or reaching the end of its workout removes the `.spin` file after the GPX is saved. An interrupted ride, a ride saved for later, or one stopped early by `--duration` keeps its journal. `--resume` without a file skips a ride that another window is riding. A ride started too long ago can no longer continue, and `spinlock --resume FILE.spin` finishes and exports its GPX. Recovery checks that the GPX and journal share a folder and filename stem. For a nonempty GPX it also checks the Spinlock header and start time. If the header is damaged or the times differ, move the GPX aside and resume the journal to rebuild the track. An invalid saved workout stops recovery so a trainer ride cannot silently switch to free ride.
+To carry on where a ride stopped, run `spinlock --resume` for the latest journal in `exports/`, or `spinlock --resume exports/ride-….spin` for an older one. The window's course menu and setup offer **Resume** and the terminal start screen **[3] Resume** for the latest one. Add `--gui` to `--resume` to resume in the window. The ride restarts from a standstill with its elapsed time, distance, climb and workout position intact. The GPX is rebuilt from the journal and continues in a new track segment, the same as after a pause. The journal supplies the course, workout, FTP, mass, CdA and demo mode. `--trainer` and `--hr` each replace their saved sensor on a live ride, and `--duration` counts the additional active seconds. Finishing a ride removes the `.spin` file after the GPX is saved. If you save for later after the last workout step, you resume in free ride. An interrupted ride, a ride saved for later, or one stopped early by `--duration` keeps its journal. `--resume` without a file skips a ride that another window is riding. A ride started too long ago can no longer continue, and `spinlock --resume FILE.spin` finishes and exports its GPX. Recovery checks that the GPX and journal share a folder and filename stem. For a nonempty GPX it also checks the Spinlock header and start time. If the header is damaged or the times differ, move the GPX aside and resume the journal to rebuild the track. An invalid saved workout stops recovery so a trainer ride cannot silently switch to free ride.
 
 Simulator recordings have a **Demo** title and simulated sensor readings. They are never sent to Strava.
 

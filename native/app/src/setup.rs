@@ -1,5 +1,7 @@
 //! The window's screens around a ride: the course menu, sensors and workout before it, and the result after it.
 
+mod workout_editor;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -16,7 +18,7 @@ use crate::canvas::{fit, text_width, Canvas, INK, MINT, MUTED, ORANGE, PAPER, SH
 use crate::font::{BIG, SMALL};
 use crate::gui::{Btn, Input, Look, Ui};
 use crate::journal::Journal;
-use crate::workouts::MAX_WATTS;
+use crate::workouts::{saved_workouts, MAX_WATTS};
 use crate::config::{self, Sensor};
 use crate::{find_resumable, run_ride, send_to_strava, strava, Args, RideDone};
 
@@ -186,6 +188,17 @@ impl Garage {
         if !workouts.contains(&args.workout) {
             workouts.push(args.workout.clone());
         }
+        match saved_workouts() {
+            Ok(paths) => {
+                for path in paths {
+                    let workout = Some(path);
+                    if !workouts.contains(&workout) {
+                        workouts.push(workout);
+                    }
+                }
+            }
+            Err(problem) => eprintln!("Could not list saved workouts: {problem}"),
+        }
         let settings = config::load()?;
         if args.ftp.is_some_and(|ftp| !(1..=MAX_WATTS).contains(&ftp)) {
             return Err(format!("--ftp must be between 1 and {MAX_WATTS} W."));
@@ -245,11 +258,11 @@ impl Garage {
             };
             let page = ui.scene();
             let (w, h) = (page.w, page.h);
-            if behind != Some((pick, w, h)) {
+            if behind != Some((pick, w, h, page.detail)) {
                 if let Some(route) = &self.routes[pick] {
-                    page.paste(&Canvas::picture(route, PLACES[pick].at, w, h, None), 0, 0);
+                    page.world(route, &Ride { distance: PLACES[pick].at, ..Ride::default() }, None, true, None);
+                    behind = Some((pick, w, h, page.detail));
                     ui.keep_backdrop();
-                    behind = Some((pick, w, h));
                 }
             }
 
@@ -271,8 +284,8 @@ impl Garage {
                 page.fill(x - 1, y - 1, wide + 2, tall + 2, edge);
                 page.fill(x, y, wide, tall, INK);
                 if let Some(route) = &self.routes[i] {
-                    if pictures[i].as_ref().is_none_or(|p| (p.w, p.h) != (wide, tall)) {
-                        pictures[i] = Some(Canvas::picture(route, PLACES[i].at, wide, tall, PLACES[i].close));
+                    if pictures[i].as_ref().is_none_or(|p| (p.w, p.h, p.detail) != (wide, tall, page.detail)) {
+                        pictures[i] = Some(Canvas::picture(route, PLACES[i].at, wide, tall, page.detail, PLACES[i].close));
                     }
                     if let Some(picture) = &pictures[i] {
                         page.paste(picture, x, y);
@@ -403,6 +416,14 @@ impl Garage {
                 Some(Input::Press(Btn::Workout)) => {
                     let at = self.workouts.iter().position(|w| *w == self.args.workout).unwrap_or(0);
                     self.args.workout = self.workouts[(at + 1) % self.workouts.len()].clone();
+                }
+                Some(Input::Press(Btn::NewWorkout)) => {
+                    if let Some(path) = workout_editor::open(ui, self.ftp) {
+                        let workout = Some(path);
+                        self.workouts.push(workout.clone());
+                        self.args.workout = workout;
+                    }
+                    ui.set_focus(Some(Btn::NewWorkout));
                 }
                 Some(Input::Press(Btn::FtpDown)) => self.ftp = (self.ftp - 5).max(1),
                 Some(Input::Press(Btn::FtpUp)) => self.ftp = (self.ftp + 5).min(MAX_WATTS),
@@ -558,6 +579,8 @@ impl Garage {
                 ui.canvas().text(sign, x + 4, h - 33, &SMALL, if lit { ORANGE } else { PAPER });
             }
         }
+
+        ui.button(Btn::NewWorkout, 158, h - 48, 64, "New workout", Look::Plain);
 
         let (x, wide) = (w - 92, 86);
         if let Some(ride) = saved {

@@ -1,7 +1,7 @@
 //! The ride screen: the 3D world, riders and arches, the glass HUD, the charts and the plain-text
 //! layouts (`screen.py`).
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use crate::color::{mix, rgb, Rgb};
 use crate::pixels::{Canvas, ColorMode, PixelBuffer, SKY_MID};
@@ -326,44 +326,47 @@ fn put_py(pb: &mut PixelBuffer, x: i64, y: i64, v: Rgb) {
     pb.put(x, y, v);
 }
 
-fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, geo: &Geometry, d: f64, sun_x: i64) {
+fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, geo: &Geometry, d: f64) {
     let period = geo.period;
-    let lit_left = |px: i64| geo.lit_left(px as f64, sun_x as f64);
     let w = pb.w;
+    let sunlight = |px: i64| ((px as f64 + pan - w as f64 * 0.6) * TAU / period).sin();
+    // A slope facing the sun gets more light. Round the transition on broad, shallow hills.
+    let light = |px: i64, slope: f64| {
+        let sun = sunlight(px);
+        (0.5 + 0.5 * (slope * 6.0 * sun).tanh()).clamp(0.0, 1.0)
+    };
     let hyf = hy as f64;
-    let mut far_h = Vec::with_capacity(w as usize);
+    // Three overlapping ranges share the same compass bearings. Fold each face along a
+    // sloping ridge so its light follows the rock all the way down from the summit.
     for px in 0..w {
-        let u = (px as f64 + pan) * TAU / period; // every wave below fits a whole number of times round the horizon
-        let p1 = 1.0 - (fmod_py(u * 2.0 / PI + 0.25, 2.0) - 1.0).abs();
-        let p2 = 1.0 - (fmod_py(u * 5.0 / PI + 1.35, 2.0) - 1.0).abs();
-        let p3 = 1.0 - (fmod_py(u * 10.0 / PI + 0.60, 2.0) - 1.0).abs();
-        let h = hyf * (0.14 + 0.44 * pw(p1, 1.35) + 0.20 * pw(p2, 1.25) + 0.08 * p3);
-        far_h.push(fmin(hyf - 2.0, h));
-    }
-    for px in 0..w {
-        let peak = far_h[px as usize];
-        let tall = trunc_i(peak);
-        let slope = (far_h[(w - 1).min(px + 1) as usize] - far_h[0i64.max(px - 1) as usize]) * 0.5;
-        let mut sun_side = (slope > 0.02 && lit_left(px)) || (slope < -0.02 && !lit_left(px));
-        if slope.abs() <= 0.02 {
-            sun_side = ((px - sun_x).abs() as f64) < w as f64 * 0.35;
-        }
-        let rock_top = if sun_side { rgb(156, 172, 218) } else { rgb(84, 100, 154) };
-        let rock_bot = if sun_side { rgb(168, 194, 228) } else { rgb(128, 152, 198) };
-        let snow_col = if sun_side { rgb(248, 251, 255) } else { rgb(200, 216, 244) };
-        let snow_depth = fmax(0.0, (peak - hyf * 0.38) * 0.55);
-        for dy in 0..tall {
-            let py = hy - tall + dy;
-            let frac = dy as f64 / 1i64.max(tall) as f64;
-            let mut col = if (dy as f64) < snow_depth {
-                mix(snow_col, rock_top, pw(dy as f64 / fmax(1.0, snow_depth), 1.6) * 0.45)
+        let turn = (px as f64 + pan) / period;
+        let u = turn * TAU;
+        let wave = |n: f64| (n * u).sin();
+        let peaks = turn * 12.0 + 0.21 * wave(3.0) + 0.08 * wave(7.0);
+        let side = peaks - peaks.round();
+        let summit = 0.55 + 0.12 * wave(2.0) + 0.075 * wave(5.0) + 0.04 * wave(9.0);
+        let crags = 0.026 * wave(37.0) + 0.012 * wave(71.0) + 0.005 * wave(159.0);
+        let skyline = summit - 0.63 * side.abs() + crags;
+        let snow = 0.45 + 0.035 * wave(31.0) + 0.021 * wave(85.0) + 0.009 * wave(193.0);
+        let foothills = 0.225 + 0.065 * wave(6.0) + 0.04 * wave(11.0) + 0.02 * wave(19.0) + crags * 0.35;
+        let sun = sunlight(px);
+        let face = |a, b| [mix(a, b, 0.5 + 0.44 * sun), mix(a, b, 0.5 - 0.44 * sun)];
+        let ice = face(rgb(177, 203, 236), rgb(250, 253, 255));
+        let granite = face(rgb(90, 114, 162), rgb(155, 177, 208));
+        let fold = side - crags * 0.7;
+        let tilt = 0.38 + 0.21 * wave(4.0);
+        let high = round_i(hyf * skyline.max(foothills)).min(hy - 1);
+        for row in 0..high {
+            let elevation = row as f64 / hyf;
+            let tone = if elevation < foothills {
+                mix(rgb(104, 151, 158), rgb(73, 114, 143), elevation * 2.0)
             } else {
-                mix(rock_top, rock_bot, frac)
+                let depth = summit - elevation;
+                let shadow = usize::from(fold + tilt * depth > 0.0);
+                let rock = if elevation > snow { ice[shadow] } else { granite[shadow] };
+                mix(rock, SKY_HORIZON, (0.55 - elevation).clamp(0.0, 0.5))
             };
-            if frac > 0.65 {
-                col = mix(col, SKY_HORIZON, (frac - 0.65) * 0.75);
-            }
-            put_py(pb, px, py, col);
+            pb.put(px, hy - 1 - row, tone);
         }
     }
     let mut near_h = Vec::with_capacity(w as usize);
@@ -375,17 +378,16 @@ fn draw_alpine_horizon(pb: &mut PixelBuffer, hy: i64, pan: f64, geo: &Geometry, 
     for px in 0..w {
         let tall = trunc_i(near_h[px as usize]);
         let slope = (near_h[(w - 1).min(px + 1) as usize] - near_h[0i64.max(px - 1) as usize]) * 0.5;
-        let sun_side = (slope > 0.0 && lit_left(px)) || (slope < 0.0 && !lit_left(px));
-        let top_c = if sun_side { rgb(66, 140, 84) } else { rgb(42, 100, 70) };
-        let bot_c = if sun_side { rgb(104, 166, 112) } else { rgb(76, 136, 98) };
+        let sun = light(px, slope);
+        let top_c = mix(rgb(42, 100, 70), rgb(66, 140, 84), sun);
+        let bot_c = mix(rgb(76, 136, 98), rgb(104, 166, 112), sun);
         for dy in 0..tall {
             let py = hy - tall + dy;
             put_py(pb, px, py, mix(top_c, bot_c, dy as f64 / 1i64.max(tall) as f64));
         }
         let round = (px as f64 + pan) * TAU / period;
-        let waves = |pitch: f64| (pitch * period / TAU).round() * round;
-        let wave = 0.5 + 0.35 * waves(0.24).sin() + 0.25 * (waves(0.61) + 1.4).sin();
-        let tree_h = 1 + trunc_i(wave * 1.8);
+        let wave = 0.5 + 0.35 * (90.0 * round).sin() + 0.25 * (227.0 * round + 1.4).sin();
+        let tree_h = 1 + trunc_i(wave * hyf * 0.036);
         for dy in 0..tree_h {
             let py = hy - 1 - dy;
             if py >= 0 {
@@ -421,7 +423,7 @@ pub fn render_world_hd(
     workout: Option<&Workout>,
     ftp: Option<f64>,
 ) -> PixelBuffer {
-    render_scene(c, top, h, route, ride, paused, step, workout, ftp, false).0
+    render_scene(c, top, h, route, ride, paused, step, workout, ftp, None).0
 }
 
 /// The rider on the page: where the wheels meet the road, and the lean into a bend in radians to the right.
@@ -469,12 +471,15 @@ pub(crate) fn render_scene(
     step: Option<&StepView>,
     workout: Option<&Workout>,
     ftp: Option<f64>,
-    landscape_only: bool,
+    gui_detail: Option<i64>,
 ) -> (PixelBuffer, Rider) {
     let w = c.w;
     let wf = w as f64;
     let mut pb = PixelBuffer::new(w, h);
     let ph = pb.h;
+    // The window draws its cyclist and controls in larger pixels over the detailed landscape.
+    let detail = gui_detail.unwrap_or(1);
+    let scale = detail as f64;
     let d = ride.distance;
     let pos = route.at(d);
     let grade = pos.grade;
@@ -497,11 +502,11 @@ pub(crate) fn render_scene(
     for py in 0..hy {
         let t = py as f64 / 1i64.max(hy - 1) as f64;
         let base_sky = if t < 0.5 { mix(SKY_ZENITH, SKY_MID, t * 2.0) } else { mix(SKY_MID, SKY_HORIZON, (t - 0.5) * 2.0) };
-        let dy_sun = py - sun_y;
+        let dy_sun = (py - sun_y) as f64 / scale;
         let dy2 = dy_sun * dy_sun;
         for px in 0..w {
-            let dx_sun = (px - sun_x) as f64 * 0.72;
-            let d2 = dx_sun * dx_sun + dy2 as f64;
+            let dx_sun = (px - sun_x) as f64 * 0.72 / scale;
+            let d2 = dx_sun * dx_sun + dy2;
             let col = if d2 < 260.0 {
                 let glow = fmax(0.0, 1.0 - d2.sqrt() / 16.0);
                 mix(base_sky, SUN_GLOW, (glow * glow) * 0.65)
@@ -511,15 +516,16 @@ pub(crate) fn render_scene(
             pb.put(px, py, col);
         }
     }
-    pb.fill_ellipse(sun_x as f64, sun_y as f64, 3.6, 3.0, SUN_GLOW, 0.78);
-    pb.fill_ellipse(sun_x as f64, sun_y as f64, 2.2, 1.9, SUN_CORE, 0.96);
+    pb.fill_ellipse(sun_x as f64, sun_y as f64, 3.6 * scale, 3.0 * scale, SUN_GLOW, 0.78);
+    pb.fill_ellipse(sun_x as f64, sun_y as f64, 2.2 * scale, 1.9 * scale, SUN_CORE, 0.96);
 
     // 2. Painted cumulus clouds.
     for k in 0..5i64 {
-        let cx = fmod_py((period * k as f64) / 5.0 + (37 * k) as f64 + ride.elapsed * 0.35 - pan + 20.0, period) - 20.0;
-        if -18.0 < cx && cx < wf + 18.0 {
-            let cy = 3i64.max((hy - 6).min(3 + imod(k * 3, 4i64.max(hy - 9)))) as f64;
-            let sz = 1.0 + (k % 2) as f64 * 0.35;
+        let drift = ((37 * k) as f64 + ride.elapsed * 0.35 + 20.0) * scale;
+        let cx = fmod_py(period * k as f64 / 5.0 + drift - pan, period) - 20.0 * scale;
+        if -18.0 * scale < cx && cx < wf + 18.0 * scale {
+            let cy = 3i64.max((hy / detail - 6).min(3 + imod(k * 3, 4i64.max(hy / detail - 9)))) as f64 * scale;
+            let sz = (1.0 + (k % 2) as f64 * 0.35) * scale;
             pb.fill_ellipse(cx, cy + 1.4 * sz, 6.2 * sz, 1.8 * sz, rgb(194, 214, 238), 0.72);
             pb.fill_ellipse(cx - 2.8 * sz, cy + 0.4 * sz, 3.6 * sz, 1.8 * sz, rgb(242, 248, 255), 0.88);
             pb.fill_ellipse(cx + 2.6 * sz, cy + 0.5 * sz, 3.4 * sz, 1.7 * sz, rgb(242, 248, 255), 0.88);
@@ -535,7 +541,7 @@ pub(crate) fn render_scene(
         }
         world.ground(&mut pb);
     } else {
-        draw_alpine_horizon(&mut pb, hy, pan, &geo, d, sun_x);
+        draw_alpine_horizon(&mut pb, hy, pan, &geo, d);
         if road_view.top > hy {
             // Layers of distant cover give the descending road a valley to drop into.
             let valley_h = road_view.top - hy;
@@ -555,7 +561,7 @@ pub(crate) fn render_scene(
             let wide = geo.half(t);
             let band = imod(trunc_i(z / 7.5), 2);
             let stripe = imod(trunc_i(z / 4.0), 2);
-            let fog = pw(fmax(0.0, 1.0 - t * 1.65), 1.35);
+            let fog = haze(t) / 8.0;
             let grass_base = if band == 0 { rgb(68, 152, 72) } else { rgb(54, 134, 60) };
             let grass = mix(grass_base, rgb(140, 182, 146), fog);
             let road_base = if stripe == 0 { rgb(44, 48, 58) } else { rgb(50, 54, 66) };
@@ -712,7 +718,7 @@ pub(crate) fn render_scene(
                     None => mid + lane * wide,
                 };
                 let p_phase = imod(trunc_i(ride.elapsed * 5.2), 4);
-                draw_pixel_cyclist(&mut pb, rx, base_y as f64, t * 0.95, *jersey, p_phase, false, 0, 0.0);
+                draw_pixel_cyclist(&mut pb, rx, base_y as f64, t * 0.95 * scale, *jersey, p_phase, false, 0, 0.0);
                 if 7.0 < ahead && ahead < 52.0 && h >= 15 && base_y < pb.clip_bottom {
                     let tag = format!(" {} +{}m ", name, round_i(ahead));
                     let tag_row = top + 1i64.max(idiv(base_y - 4i64.max(trunc_i(t * 15.0)), 2) - 1);
@@ -752,8 +758,8 @@ pub(crate) fn render_scene(
         }
     }
 
-    let rider = place_rider(route, ride, &road_view, &geo, ph - if landscape_only { RIDER_ROWS } else { 2 });
-    if landscape_only {
+    let rider = place_rider(route, ride, &road_view, &geo, ph - gui_detail.map_or(2, |d| RIDER_ROWS * d));
+    if gui_detail.is_some() {
         return (pb, rider);
     }
 

@@ -37,9 +37,13 @@ Spinlock opens on a menu of courses. Pick one, select **Connect sensors** to pai
 heart-rate strap, choose a workout, then **Start ride**. Spinlock remembers the sensors and connects them by
 itself the next time. **Demo ride** needs no trainer. For the terminal version, run `spinlock --terminal`.
 
+Select **New workout** in setup to name a workout and add steps in seconds at a percentage of FTP
+or choose **Free**. **Save & select** makes it ready to ride. Choose **Workout** to cycle through saved plans.
+
 ## Ride
 
-In a ride, **Space** pauses and resumes, **Q** saves for later, **F11** fills the screen, and **F** finishes and saves your ride as a GPX file in an
+Every lap leads straight into the next. When your intervals end you can keep riding freely in the
+same recording. In a ride, **Space** pauses and resumes, **Q** saves for later, **F11** fills the screen, and **F** finishes and saves your ride as a GPX file in an
 `exports` folder inside the folder you started it from. In the terminal version, a bigger terminal
 shows more, such as pacer names and, from 96 columns wide, a route map.
 

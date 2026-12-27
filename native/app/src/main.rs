@@ -93,7 +93,7 @@ use spinlock_engine::{Ride, Workout};
 
 use crate::bluetooth::{scan_devices, DeviceInfo, Trainer};
 use crate::gpx::GpxLog;
-use crate::journal::{claim, export_saved, settings_map, Journal, JournalWriter};
+use crate::journal::{claim, export_expired, settings_map, Journal, JournalWriter};
 use crate::time_util::Timestamp;
 use crate::tui::Terminal;
 use crate::workouts::{load_workout, MAX_WATTS};
@@ -328,12 +328,8 @@ fn find_resumable(spec: &str) -> Result<Journal, String> {
     }
     let path = Path::new(spec);
     let saved = journal::read(path)?;
-    if saved.finished() {
-        export_saved(path, true, false)?;
-        return Err(format!("The workout in {spec} is already complete."));
-    }
     if saved.expired() {
-        if let Some(target) = export_saved(path, false, true)? {
+        if let Some(target) = export_expired(path)? {
             return Err(format!("{spec} started too long ago to continue. Its GPX is finished in {}.", target.display()));
         }
     }
@@ -501,7 +497,7 @@ fn run_ride(
     }
 
     let workout = if let Some(ref j) = saved {
-        j.workout()
+        j.workout().filter(|w| j.ride().elapsed < w.duration())
     } else if let Some(ref spec) = args.workout {
         Some(load_workout(spec, args.ftp.unwrap_or(200))?)
     } else {
@@ -549,7 +545,7 @@ fn run_ride(
         if fresh.identity() != j.identity() {
             return Err(format!("{} changed after it was chosen.", j.path.display()));
         }
-        if fresh.samples.is_empty() || fresh.expired() || fresh.finished() {
+        if fresh.samples.is_empty() || fresh.expired() {
             return Err(format!("{} no longer has an active ride to resume.", fresh.path.display()));
         }
         if !fresh.owns_gpx() {
@@ -731,8 +727,11 @@ fn run_terminal_loop(
         }
     }
     let mut paused = false;
-    let end = (ride.elapsed + args.duration.unwrap_or(f64::INFINITY))
-        .min(workout.map_or(f64::INFINITY, Workout::duration));
+    // Offline replays have no Finish key. Interactive riders can keep cycling after the last block.
+    let mut end = ride.elapsed + args.duration.unwrap_or(f64::INFINITY);
+    if !screen.interactive() {
+        end = end.min(workout.map_or(f64::INFINITY, Workout::duration));
+    }
     let resumed_at = ride.elapsed;
     let start_clock = Instant::now();
     let mut prev_tick = start_clock;
@@ -790,13 +789,14 @@ fn run_terminal_loop(
                 prev_tick = Instant::now();
             }
         }
+        let active = workout.filter(|w| ride.elapsed < w.duration());
         if paused {
             let src = if trainer.is_some() { "LIVE" } else { "DEMO" };
-            screen.draw(route, ride, workout, &format!("{src} / PAUSED"), true, None);
+            screen.draw(route, ride, active, &format!("{src} / PAUSED"), true, None);
             std::thread::sleep(Duration::from_millis(120));
             continue;
         }
-        let step = workout.map(|w| w.at(ride.elapsed));
+        let step = active.map(|w| w.at(ride.elapsed));
         let grade = route.at(ride.distance).grade;
         let (mode, target) = match control.apply(step.as_ref(), grade, ride.elapsed) {
             Ok(applied) => applied,
@@ -812,7 +812,7 @@ fn run_terminal_loop(
             record(prev_tick, ride, log, recorder, &mut last_sample, &mut last_time)?;
         }
         let src = if trainer.is_some() { "LIVE" } else { "DEMO" };
-        screen.draw(route, ride, workout, &format!("{src} / {mode}"), false, target);
+        screen.draw(route, ride, active, &format!("{src} / {mode}"), false, target);
 
         let until = (end - ride.elapsed).min(step.as_ref().map_or(f64::INFINITY, |s| s.remaining));
         let delay = (if args.fast { 0.25_f64 } else { 0.1_f64 }).min(until);

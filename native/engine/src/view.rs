@@ -3,8 +3,8 @@
 use crate::pymath::{bisect_left, fmax, fmin, radians};
 use crate::terrain::Route;
 
-pub const NEAR: f64 = 10.0;
-pub const FAR: f64 = 360.0;
+pub const NEAR: f64 = 12.0;
+pub const FAR: f64 = 720.0;
 /// How much steeper than life a slope is drawn.
 const STEEPEN: f64 = 9.0;
 /// How far a building stands up against that slope: 1 keeps its floors dead level on screen, on a tall base.
