@@ -26,11 +26,12 @@ import urllib.request
 from bisect import bisect_right
 from collections import Counter
 from multiprocessing import Pool
+from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 import buildings
-from common import CACHE, DATA, EARTH, ROUTES, USER_AGENT, Track, open_table
+from common import CACHE, DATA, EARTH, USER_AGENT, Track, open_table
 
 OSM = "https://api.openstreetmap.org/api/0.6/map.json"
 NAIP = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
@@ -336,7 +337,7 @@ def fetch(slug):
             with urllib.request.urlopen(request, timeout=90) as src:
                 found = json.load(src)["elements"]
         except urllib.error.HTTPError as error:
-            if error.code != 400:
+            if error.code != 400 or min(north - south, east - west) <= 0.00001:
                 raise
             lat, lon = (south + north) / 2, (west + east) / 2  # too much for one answer
             for box in ((south, west, lat, lon), (south, lon, lat, east), (lat, west, north, lon), (lat, lon, north, east)):
@@ -757,6 +758,8 @@ class Map(Blocks):
             outer, inner = rings(element)
             outer = [[self.px(*p) for p in ring] for ring in outer if len(ring) >= 3]
             inner = [[self.px(*p) for p in ring] for ring in inner if len(ring) >= 3]
+            if not outer:
+                return
             if not inner:
                 for ring in outer:
                     draw.polygon(ring, fill=code)
@@ -1858,6 +1861,11 @@ def things(slug, track, axis, sight, table, elements, spec):
     return sorted(out)
 
 
+def _init_worker(shared):
+    global SHARED
+    SHARED = shared
+
+
 def _level(share):
     axis, world, spec, *_ = SHARED
     return ground(axis, world, spec, *share)
@@ -1876,7 +1884,6 @@ def _extra(what, table):
 
 
 def build(slug):
-    global SHARED
     spec = PLANS[slug]
     track = Track(slug)
     with open_table(slug) as src:
@@ -1886,8 +1893,8 @@ def build(slug):
     world = Map(slug, track, axis, elements, spec)
     table = keep_right(offsets(axis, ride, spec), axis, world, spec)
     sight = Sight(axis, world, table, spec)
-    SHARED = (axis, world, spec, slug, track, sight, elements)
-    with Pool(8) as pool:
+    shared = (axis, world, spec, slug, track, sight, elements)
+    with Pool(8, initializer=_init_worker, initargs=(shared,)) as pool:
         shares = [(0, part, GROUND_PARTS) for part in range(GROUND_PARTS)] + [(level,) for level in range(1, len(LEVELS))]
         levels = pool.map_async(_level, shares, chunksize=1)
         extras = [pool.apply_async(_extra, (what, table)) for what in ("things", "marks")]
@@ -1932,13 +1939,14 @@ def preview(slug, dest, scale=4):
     out, (axis, ride, table, world, levels, pieces, stuff, names, paint) = build(slug)
     print(Counter(row[1] for row in out))
     rows = levels[0]
-    half, start = LEVELS[0][2], spec["start"]
+    step, cell, half = LEVELS[0]
+    start = spec["start"]
     image = Image.new("RGB", (len(rows), len(rows[0])))
     px = image.load()
     for n, row in enumerate(rows):
         for j, code in enumerate(row):
             px[n, j] = PALETTE[code]
-    image = image.resize((len(rows) * scale // 2, len(rows[0]) * scale // 2), Image.NEAREST)
+    image = image.resize((round(len(rows) * step * scale), round(len(rows[0]) * cell * scale)), Image.NEAREST)
     draw = ImageDraw.Draw(image)
     to = lambda s, d: ((s - start) * scale, (d + half) * scale)  # noqa: E731
     for s0, d0, s1, d1, *_ in pieces:
@@ -1959,7 +1967,8 @@ def preview(slug, dest, scale=4):
     draw = ImageDraw.Draw(flat)
     for line, tone in ((axis, (60, 60, 255)), (ride, (230, 0, 120))):
         draw.line([((x - world.x0) / GRAIN, (world.y1 - y) / GRAIN) for x, y in line.pts], fill=tone, width=2)
-    flat.save(str(dest).replace(".png", "-map.png"))
+    dest = Path(dest)
+    flat.save(dest.with_name(f"{dest.stem}-map.png"))
     # What the rider's wheels are on, as a check that the line keeps to the paving.
     under = Counter()
     for n, offset in enumerate(table):
@@ -1975,15 +1984,17 @@ def preview(slug, dest, scale=4):
 
 def main():
     command, *chosen = sys.argv[1:] or ["build"]
-    if command == "preview":
+    if command == "preview" and len(chosen) == 2 and chosen[0] in PLANS:
         return preview(chosen[0], chosen[1])
-    chosen = [slug for slug in (chosen or ROUTES) if slug in PLANS]
+    if command not in ("build", "fetch") or any(slug not in PLANS for slug in chosen):
+        raise SystemExit(__doc__.strip())
+    chosen = chosen or list(PLANS)
     if command == "fetch":
         for slug in chosen:
             print(fetch(slug))
         return
     kept = []
-    if (DATA / "plans.csv.gz").exists():
+    if (DATA / "plans.csv.gz").exists() or (DATA / "plans.csv").exists():
         with open_table("plans") as src:
             kept = [row for row in list(csv.reader(src))[1:] if row[0] not in chosen]
     for slug in chosen:

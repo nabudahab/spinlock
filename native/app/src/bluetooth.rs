@@ -807,7 +807,8 @@ mod ble_impl {
                                 } else {
                                     Ok(())
                                 };
-                                if release {
+                                // Keep control after a failed Stop so shutdown can retry before disconnecting.
+                                if release && res.is_ok() {
                                     owns_control = false;
                                 }
                                 let _ = reply.send(res);

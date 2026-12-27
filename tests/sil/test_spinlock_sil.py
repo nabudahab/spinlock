@@ -1509,13 +1509,14 @@ ALL_TESTS: list[tuple[str, Callable[[SilContext], None]]] = [
 def check_binary_freshness() -> None:
     bin_mtime = SPINLOCK_BIN.stat().st_mtime
     newer = []
-    manifests = [
+    build_inputs = [
         REPO_ROOT / "native" / "Cargo.toml",
         REPO_ROOT / "native" / "Cargo.lock",
         REPO_ROOT / "native" / "app" / "Cargo.toml",
         REPO_ROOT / "native" / "engine" / "Cargo.toml",
+        *(REPO_ROOT / "data").glob("*.csv.gz"),
     ]
-    for p in manifests:
+    for p in build_inputs:
         if p.exists() and p.stat().st_mtime > bin_mtime:
             newer.append(p.relative_to(REPO_ROOT))
     for src_dir in (REPO_ROOT / "native" / "app" / "src", REPO_ROOT / "native" / "engine" / "src"):
@@ -1524,7 +1525,7 @@ def check_binary_freshness() -> None:
                 newer.append(p.relative_to(REPO_ROOT))
     if newer:
         print(
-            f"ERROR: {SPINLOCK_BIN} is older than {len(newer)} source/manifest file(s), e.g. {newer[0]}! Rebuild first.",
+            f"ERROR: {SPINLOCK_BIN} is older than {len(newer)} build input(s), e.g. {newer[0]}! Rebuild first.",
             file=sys.stderr,
         )
         sys.exit(2)

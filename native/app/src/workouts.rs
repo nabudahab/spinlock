@@ -9,7 +9,7 @@ use spinlock_engine::workout::{Step, Workout};
 pub const MAX_STEPS: usize = 10_000;
 pub const MAX_WATTS: i64 = 32_767;
 
-fn make_step(label: impl Into<String>, duration: f64, start: Option<f64>, end: Option<f64>, flat_road: bool) -> Result<Step, String> {
+pub(crate) fn make_step(label: impl Into<String>, duration: f64, start: Option<f64>, end: Option<f64>, flat_road: bool) -> Result<Step, String> {
     if !duration.is_finite() || duration <= 0.0 {
         return Err("Workout step duration must be positive and finite".into());
     }
@@ -39,7 +39,7 @@ fn repeat_steps(steps: &mut Vec<Step>, block: &[Step], count: usize) -> Result<(
     if block.is_empty() || count < 1 {
         return Err("Invalid workout repeat".into());
     }
-    if steps.len() + block.len().saturating_mul(count) > MAX_STEPS {
+    if count > MAX_STEPS.saturating_sub(steps.len()) / block.len() {
         return Err("Workout has too many repeated steps".into());
     }
     for _ in 0..count {
@@ -90,15 +90,15 @@ impl XmlNode {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn parse_xml(input: &str) -> Result<XmlNode, String> {
-    let bytes = input.as_bytes();
+    let bytes = input.trim_start_matches('\u{feff}').as_bytes();
     let mut pos = 0usize;
 
     fn skip_ws(b: &[u8], pos: &mut usize) {
@@ -133,7 +133,10 @@ fn parse_xml(input: &str) -> Result<XmlNode, String> {
         Ok(String::from_utf8_lossy(&b[start..*pos]).into_owned())
     }
 
-    fn parse_node(b: &[u8], pos: &mut usize) -> Result<XmlNode, String> {
+    fn parse_node(b: &[u8], pos: &mut usize, depth: usize) -> Result<XmlNode, String> {
+        if depth > 64 {
+            return Err("XML nesting limit exceeded".into());
+        }
         skip_misc(b, pos)?;
         if b.get(*pos) != Some(&b'<') {
             return Err(format!("expected '<' at byte {}", *pos));
@@ -172,7 +175,9 @@ fn parse_xml(input: &str) -> Result<XmlNode, String> {
             }
             let val = unescape_xml(&String::from_utf8_lossy(&b[start..*pos]));
             *pos += 1;
-            attrs.insert(key, val);
+            if attrs.insert(key, val).is_some() {
+                return Err(format!("duplicate attribute in <{tag}>"));
+            }
         }
 
         let mut text = String::new();
@@ -203,7 +208,7 @@ fn parse_xml(input: &str) -> Result<XmlNode, String> {
                 text.push_str(&String::from_utf8_lossy(&b[*pos..*pos + end]));
                 *pos += end + 3;
             } else if b[*pos] == b'<' {
-                children.push(parse_node(b, pos)?);
+                children.push(parse_node(b, pos, depth + 1)?);
             } else {
                 let start = *pos;
                 while *pos < b.len() && b[*pos] != b'<' {
@@ -214,7 +219,12 @@ fn parse_xml(input: &str) -> Result<XmlNode, String> {
         }
     }
 
-    parse_node(bytes, &mut pos)
+    let root = parse_node(bytes, &mut pos, 0)?;
+    skip_misc(bytes, &mut pos)?;
+    if pos != bytes.len() {
+        return Err("unexpected text after the workout".into());
+    }
+    Ok(root)
 }
 
 fn load_zwo(path: &Path, default_ftp: f64) -> Result<Workout, String> {
@@ -608,6 +618,16 @@ fn load_fit(path: &Path, ftp: f64) -> Result<Workout, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_workouts_return_errors_without_panicking() {
+        let block = [constant("Work", 10.0, Some(200.0)).unwrap()];
+        assert!(repeat_steps(&mut block.to_vec(), &block, usize::MAX).is_err());
+        assert!(parse_xml(&"<a>".repeat(10_000)).is_err());
+        assert!(parse_xml("<a/><b/>").is_err());
+        assert!(parse_xml("<a Power='1' Power='2'/>").is_err());
+        assert_eq!(parse_xml("\u{feff}<a>&amp;lt;</a>").unwrap().text, "&lt;");
+    }
 
     #[test]
     fn parses_zwo_workout() {

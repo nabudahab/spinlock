@@ -89,17 +89,6 @@ pub struct FileLock {
     _file: File,
 }
 
-#[cfg(unix)]
-fn flock_file(file: &File, flags: i32) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
 pub fn locked(file: &Path) -> Result<FileLock, String> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -115,8 +104,7 @@ pub fn locked(file: &Path) -> Result<FileLock, String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("cannot open lock {}: {e}", lock_path.display()))?;
-    #[cfg(unix)]
-    flock_file(&handle, libc::LOCK_EX).map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+    handle.lock().map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
     Ok(FileLock { _file: handle })
 }
 
@@ -131,14 +119,12 @@ pub fn only_instance() -> Result<FileLock, String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-    #[cfg(unix)]
-    {
-        if let Err(e) = flock_file(&handle, libc::LOCK_EX | libc::LOCK_NB) {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                return Err("Spinlock is already running. Close the other window first.".into());
-            }
-            return Err(format!("cannot lock {}: {e}", lock_path.display()));
+    match handle.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err("Spinlock is already running. Close the other window first.".into());
         }
+        Err(e) => return Err(format!("cannot lock {}: {e}", lock_path.display())),
     }
     Ok(FileLock { _file: handle })
 }
@@ -277,7 +263,7 @@ pub fn load() -> Result<Settings, String> {
 
 pub fn save(settings: &Settings) -> Result<PathBuf, String> {
     let file = path();
-    let mut data = read_raw(&file).unwrap_or_default();
+    let mut data = read_raw(&file)?;
     data.insert("rider_kg".into(), Value::Num(settings.rider_kg));
     data.insert("bike_kg".into(), Value::Num(settings.bike_kg));
     data.insert("ftp".into(), settings.ftp.map(|v| Value::Num(v as f64)).unwrap_or(Value::Null));

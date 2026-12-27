@@ -16,6 +16,7 @@ gui = ["dep:winit", "dep:softbuffer", "dep:dbus"]
 
 [dependencies]
 spinlock-engine = { path = "../engine" }
+getrandom = "0.4"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 

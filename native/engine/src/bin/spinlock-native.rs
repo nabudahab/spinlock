@@ -28,7 +28,8 @@ fn open(course: &str) -> Route {
 
 fn size(text: &str) -> (i64, i64) {
     let (w, h) = text.split_once('x').unwrap_or_else(|| usage());
-    (w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage()))
+    let dimension = |s: &str| s.parse::<i64>().ok().filter(|n| (1..=8192).contains(n)).unwrap_or_else(|| usage());
+    (dimension(w), dimension(h))
 }
 
 fn usage() -> ! {
@@ -68,15 +69,17 @@ fn frame(args: &[String]) {
             _ => positional.push(a.clone()),
         }
     }
-    if positional.len() < 2 {
+    if !(2..=3).contains(&positional.len()) {
         usage();
     }
     let route = open(&positional[0]);
-    let metres: f64 = positional[1].parse().unwrap_or_else(|_| usage());
+    // Beyond this range a metre no longer reliably advances the position.
+    let metres = positional[1].parse::<f64>().ok().filter(|d| (0.0..2f64.powi(53)).contains(d)).unwrap_or_else(|| usage());
     let (cols, rows) = positional.get(2).map(|s| size(s)).unwrap_or((120, 30));
     let ride = sample_ride(&route, metres);
     let target = workout.as_ref().and_then(|w: &Workout| w.at(ride.elapsed).watts);
-    println!("{}", render(&route, &ride, workout.as_ref(), "DEMO / ERG", false, cols, rows, color, target, None));
+    let mode = if target.is_some() { "DEMO / ERG" } else { "DEMO / SIM" };
+    println!("{}", render(&route, &ride, workout.as_ref(), mode, false, cols, rows, color, target, None));
 }
 
 struct Stats {
@@ -106,7 +109,7 @@ impl Stats {
 
 fn bench(args: &[String]) {
     let mut sizes = vec![(120, 30), (80, 16), (180, 45)];
-    let mut every = 400.0;
+    let mut every = 400.0f64;
     let mut courses: Vec<String> = COURSES.iter().map(|(k, _)| k.to_string()).collect();
     let mut i = 0;
     while i < args.len() {
@@ -118,6 +121,9 @@ fn bench(args: &[String]) {
             _ => usage(),
         }
         i += 2;
+    }
+    if !every.is_finite() || every <= 0.0 {
+        usage();
     }
     let routes: Vec<Route> = courses.iter().map(|c| open(c)).collect();
     println!("Rust engine, world = the 3D scene only (WxH cells), frame = the whole screen (COLSxROWS terminal)");
@@ -151,13 +157,13 @@ fn terminal_size() -> (i64, i64) {
     if let Ok(tty) = tty {
         if let Ok(out) = Command::new("stty").arg("size").stdin(Stdio::from(tty)).output() {
             let text = String::from_utf8_lossy(&out.stdout);
-            let mut parts = text.split_whitespace().filter_map(|p| p.parse::<i64>().ok());
+            let mut parts = text.split_whitespace().filter_map(|p| p.parse::<i64>().ok()).filter(|n| (1..=8192).contains(n));
             if let (Some(rows), Some(cols)) = (parts.next(), parts.next()) {
                 return (cols, rows);
             }
         }
     }
-    let env = |k: &str, d: i64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let env = |k: &str, d: i64| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|n| (1..=8192).contains(n)).unwrap_or(d);
     (env("COLUMNS", 120), env("LINES", 30))
 }
 
@@ -176,7 +182,8 @@ fn demo(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--seconds" => {
-                seconds = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage());
+                seconds = args.get(i + 1).and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| usage());
                 i += 1;
             }
             "--workout" => workout = Some(Workout::intervals(200.0)),
@@ -226,8 +233,17 @@ fn demo(args: &[String]) {
         let mode = if paused { "PAUSED" } else if target.is_some() { "ERG" } else { "SIM" };
         let text = render(&route, &ride, workout.as_ref(), &format!("DEMO / {mode}"), paused, cols, rows, color, target, None);
         draw_ms.push(start.elapsed().as_secs_f64() * 1e3);
-        let _ = write!(out, "\x1b[?2026h\x1b[H{}\x1b[K\x1b[J\x1b[?2026l", text.replace('\n', "\x1b[K\r\n"));
-        let _ = out.flush();
+        // This standalone demo has no ride journal.
+        let text = if cols <= 35 {
+            text.replace("Q save", "Q quit")
+        } else {
+            text.replace("[q] save for later", "[q] quit          ").replace("[q] save", "[q] quit")
+        };
+        if write!(out, "\x1b[?2026h\x1b[H{}\x1b[K\x1b[J\x1b[?2026l", text.replace('\n', "\x1b[K\r\n")).is_err()
+            || out.flush().is_err()
+        {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().min(1.0);
@@ -248,7 +264,8 @@ fn demo(args: &[String]) {
     }
     let mean = draw_ms.iter().sum::<f64>() / draw_ms.len().max(1) as f64;
     let worst = draw_ms.iter().copied().fold(0.0, f64::max);
-    println!(
+    let _ = writeln!(
+        out,
         "Rode {:.2} km in {} on {} ({} frames, render mean {:.2} ms, worst {:.2} ms)",
         ride.distance / 1000.0,
         spinlock_engine::pymath::clock(ride.elapsed),

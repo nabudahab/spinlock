@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
 use crate::config;
 use crate::json::{self, Value};
 
@@ -22,7 +24,7 @@ pub const ACTIVITY: &str = "https://www.strava.com/activities/";
 const SCOPE: &str = "read,activity:write";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_TIMEOUT: Duration = Duration::from_secs(15);
-const RELINK: &str = "Strava no longer accepts Spinlock's access. Connect again in Settings > Strava.";
+const RELINK: &str = "Strava no longer accepts Spinlock's access. Run spinlock --strava-link again.";
 const UPLOAD_BOX: &str = "Keep the \"Upload your activities from Spinlock to Strava\" box ticked.";
 
 #[derive(Debug, Clone)]
@@ -104,7 +106,7 @@ pub fn set_app(client_id: &str, client_secret: &str) -> Result<BTreeMap<String, 
     let cid = check_client_id(client_id).map_err(StravaError::msg)?;
     let sec = check_secret(client_secret).map_err(StravaError::msg)?;
     let _lock = config::locked(&path()).map_err(StravaError::msg)?;
-    let mut data = load().unwrap_or_default();
+    let mut data = load()?;
     let same = data.get("client_id").and_then(Value::as_str) == Some(cid.as_str())
         && data.get("client_secret").and_then(Value::as_str) == Some(sec.as_str());
     if !same {
@@ -124,18 +126,10 @@ pub fn forget() -> Result<(), StravaError> {
     Ok(())
 }
 
-fn rand_hex(bytes: usize) -> String {
-    let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-        ^ ((std::process::id() as u64) << 32)
-        ^ 0x9E37_79B9_7F4A_7C15;
-    let mut out = String::with_capacity(bytes * 2);
-    for _ in 0..bytes {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        out.push_str(&format!("{:02x}", (seed & 0xFF) as u8));
-    }
-    out
+fn rand_hex(bytes: usize) -> Result<String, StravaError> {
+    let mut random = vec![0; bytes];
+    getrandom::fill(&mut random).map_err(|e| StravaError::msg(format!("Cannot generate a Strava request ID: {e}")))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn url_encode(s: &str) -> String {
@@ -158,7 +152,7 @@ fn url_decode(s: &str) -> String {
             out.push(b' ');
             i += 1;
         } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(hex) = s.get(i + 1..i + 3).and_then(|pair| u8::from_str_radix(pair, 16).ok()) {
                 out.push(hex);
                 i += 3;
                 continue;
@@ -228,8 +222,8 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-pub fn multipart(fields: &[(&str, &str)], filename: &str, content: &[u8]) -> (Vec<u8>, String) {
-    let boundary = format!("spinlock-{}", rand_hex(16));
+pub fn multipart(fields: &[(&str, &str)], filename: &str, content: &[u8]) -> Result<(Vec<u8>, String), StravaError> {
+    let boundary = format!("spinlock-{}", rand_hex(16)?);
     let mut body = Vec::with_capacity(content.len() + 512);
     for (name, value) in fields {
         body.extend_from_slice(
@@ -246,7 +240,20 @@ pub fn multipart(fields: &[(&str, &str)], filename: &str, content: &[u8]) -> (Ve
     );
     body.extend_from_slice(content);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (body, format!("multipart/form-data; boundary={boundary}"))
+    Ok((body, format!("multipart/form-data; boundary={boundary}")))
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 fn http_call(
@@ -258,11 +265,7 @@ fn http_call(
     basic: Option<(&str, &str)>,
     timeout: Duration,
 ) -> Result<Value, StravaError> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = http_agent(timeout);
     let auth = if let Some(t) = token {
         Some(format!("Bearer {t}"))
     } else {
@@ -348,18 +351,18 @@ fn extract_tokens(reply: &Value) -> Result<(String, String, i64), StravaError> {
     let refresh = reply.get("refresh_token").and_then(Value::as_str);
     let expires = reply.get("expires_at").and_then(Value::as_i64);
     match (access, refresh, expires) {
-        (Some(a), Some(r), Some(e)) => Ok((a.to_string(), r.to_string(), e)),
+        (Some(a), Some(r), Some(e)) if !a.is_empty() && !r.is_empty() && e > 0 => Ok((a.to_string(), r.to_string(), e)),
         _ => Err(StravaError::msg("Strava sent a reply Spinlock cannot read. Try again later.")),
     }
 }
 
 pub fn access_token(data: &mut BTreeMap<String, Value>, refresh: bool) -> Result<String, StravaError> {
     if !linked(data) {
-        return Err(StravaError::msg("Strava is not connected. Connect it in Settings > Strava."));
+        return Err(StravaError::msg("Strava is not connected. Run spinlock --strava-link."));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let expires_at = data.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
-    if refresh || expires_at - 600 < now {
+    if refresh || expires_at < now + 600 || data.get("access_token").and_then(Value::as_str).is_none_or(str::is_empty) {
         let cid = data.get("client_id").and_then(Value::as_str).unwrap_or("").to_string();
         let sec = data.get("client_secret").and_then(Value::as_str).unwrap_or("").to_string();
         let rt = data.get("refresh_token").and_then(Value::as_str).unwrap_or("").to_string();
@@ -469,7 +472,7 @@ pub fn disconnect() -> Result<BTreeMap<String, Value>, StravaError> {
     let sec = detached.get("client_secret").and_then(Value::as_str).unwrap_or("");
     let rt = detached.get("refresh_token").and_then(Value::as_str).unwrap_or("");
     let form = encode_form(&[("token", rt), ("token_type_hint", "refresh_token")]);
-    let _ = http_call(
+    http_call(
         "POST",
         REVOKE,
         Some(form.as_bytes()),
@@ -477,7 +480,10 @@ pub fn disconnect() -> Result<BTreeMap<String, Value>, StravaError> {
         None,
         Some((cid, sec)),
         TIMEOUT,
-    );
+    )
+    .map_err(|e| StravaError::msg(format!(
+        "Strava disconnected on this device. Revocation was not confirmed ({e}). Check https://www.strava.com/settings/apps."
+    )))?;
     load()
 }
 
@@ -493,9 +499,9 @@ pub fn ride_name(gpx: &Path) -> Option<String> {
     let n1 = rest.find("</name>")?;
     Some(
         rest[..n1]
-            .replace("&amp;", "&")
             .replace("&lt;", "<")
-            .replace("&gt;", ">"),
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
     )
 }
 
@@ -503,7 +509,7 @@ pub fn upload(gpx: &Path, patience: Duration, stop: Option<&AtomicBool>) -> Resu
     if gpx.with_extension("spin").exists() {
         return Err(StravaError::msg(
             "This ride is saved for later and can still be resumed. Finish it first \
-             (F during the ride, or Saved rides > Finish ride).",
+             (press F during the ride).",
         ));
     }
     let name = ride_name(gpx);
@@ -520,7 +526,7 @@ pub fn upload(gpx: &Path, patience: Duration, stop: Option<&AtomicBool>) -> Resu
     };
     let mut data = load()?;
     if !linked(&data) {
-        return Err(StravaError::msg("Strava is not connected. Connect it in Settings > Strava."));
+        return Err(StravaError::msg("Strava is not connected. Run spinlock --strava-link."));
     }
     let raw = fs::read(gpx).map_err(|e| StravaError::msg(format!("Cannot read {}: {e}", gpx.display())))?;
     let gz = gzip_compress(&raw);
@@ -538,7 +544,7 @@ pub fn upload(gpx: &Path, patience: Duration, stop: Option<&AtomicBool>) -> Resu
         ],
         &fname,
         &gz,
-    );
+    )?;
     let mut status = api_call(&mut data, "POST", UPLOADS, Some(&body), Some(&kind), stop, TIMEOUT)?;
     let deadline = Instant::now() + patience;
     loop {
@@ -551,7 +557,7 @@ pub fn upload(gpx: &Path, patience: Duration, stop: Option<&AtomicBool>) -> Resu
                 let url = digits
                     .map(|id| format!("{ACTIVITY}{id}"))
                     .unwrap_or_else(|| "https://www.strava.com/athlete/training".into());
-                return Err(StravaError { message: "This ride is already on Strava.".into(), status: None, url: Some(url) });
+                return Ok(url);
             }
             return Err(StravaError::msg(format!("Strava could not import the ride: {err}")));
         }
@@ -617,7 +623,7 @@ impl Login {
             .map_err(|e| StravaError::msg(format!("Cannot listen on localhost: {e}")))?;
         listener.set_nonblocking(true).ok();
         let port = listener.local_addr().map_err(|e| StravaError::msg(e.to_string()))?.port();
-        let state = rand_hex(16);
+        let state = rand_hex(16)?;
         let redirect_uri = format!("http://127.0.0.1:{port}/strava");
         let query = encode_form(&[
             ("client_id", cid),
@@ -720,7 +726,7 @@ impl Login {
         let last = athlete.and_then(|a| a.get("lastname")).and_then(Value::as_str).unwrap_or("");
         let name = format!("{first} {last}").trim().to_string();
         let _lock = config::locked(&path()).map_err(StravaError::msg)?;
-        let mut current = load().unwrap_or_default();
+        let mut current = load()?;
         if current.get("client_id").and_then(Value::as_str) != Some(cid.as_str())
             || current.get("client_secret").and_then(Value::as_str) != Some(sec.as_str())
         {
@@ -731,7 +737,7 @@ impl Login {
         current.insert("refresh_token".into(), Value::Str(refresh));
         current.insert("expires_at".into(), Value::Num(expires as f64));
         current.insert("athlete".into(), Value::Str(if name.is_empty() { "your Strava account".into() } else { name }));
-        current.insert("login".into(), Value::Str(rand_hex(8)));
+        current.insert("login".into(), Value::Str(rand_hex(8)?));
         current.insert("auto_upload".into(), Value::Bool(auto));
         save(&current)?;
         self.data = current.clone();
@@ -758,7 +764,7 @@ pub fn open_browser(url: &str) -> bool {
 }
 
 pub fn link_terminal() -> Result<(), StravaError> {
-    let data = load().unwrap_or_default();
+    let data = load()?;
     println!(
         "Spinlock uploads rides through your own Strava API application.\n\
          1. Open {APP_PAGE} and create an application (a Strava subscription is needed).\n\
@@ -797,7 +803,9 @@ pub fn link_terminal() -> Result<(), StravaError> {
     };
     let saved = login.finish(&answer)?;
     let who = saved.get("athlete").and_then(Value::as_str).unwrap_or("your Strava account");
-    println!("Connected as {who}. Finished rides upload automatically.");
+    let auto = saved.get("auto_upload").and_then(Value::as_bool).unwrap_or(true);
+    let status = if auto { "Finished rides upload automatically." } else { "Automatic uploads are off." };
+    println!("Connected as {who}. {status}");
     Ok(())
 }
 
@@ -812,6 +820,25 @@ fn prompt(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_use_the_compiled_tls_provider_and_system_roots() {
+        let agent = http_agent(TIMEOUT);
+        let tls = agent.config().tls_config();
+        assert!(matches!(tls.provider(), TlsProvider::NativeTls));
+        assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
+    }
+
+    #[test]
+    fn refuses_empty_tokens_before_saving_them() {
+        let data = json::parse(r#"{"access_token":"abc","refresh_token":"","expires_at":2000000000}"#).unwrap();
+        assert!(extract_tokens(&data).is_err());
+    }
+
+    #[test]
+    fn handles_unicode_in_an_incomplete_escape() {
+        assert_eq!(url_decode("A%20B+%雪"), "A B %雪");
+    }
 
     #[test]
     fn gzip_round_trip_with_engine_gunzip() {

@@ -652,14 +652,14 @@ pub(crate) fn render_scene(
                 let est_speed = fmax(ride.speed, 5.5);
                 let arch_ahead = step.remaining * est_speed;
                 if 3.0 < arch_ahead && arch_ahead < horizon {
-                    let nxt_w = nxt.start_watts.filter(|v| *v != 0.0);
+                    let nxt_w = nxt.start_watts;
                     let arch_col = match (nxt_w, ftp.filter(|f| *f != 0.0)) {
                         (Some(v), Some(f)) => pick_zone(v / f).0,
                         _ => CYAN,
                     };
                     let label = match nxt_w {
-                        Some(v) => format!("{} {}W", upper(&nxt.label), round_i(v)),
-                        None => upper(&nxt.label),
+                        Some(v) => format!("{} {}W", upper(&clean(&nxt.label)), round_i(v)),
+                        None => upper(&clean(&nxt.label)),
                     };
                     sprites.push((arch_ahead, Sprite::Arch { label, col: arch_col, laser: true }));
                 }
@@ -950,7 +950,7 @@ fn hud_hd(
         let by = top + card_h - 1;
         if let (Some(target), Some(watts)) = (target, ride.watts) {
             let diff = round_i(watts - target as f64);
-            let (gauge, gcol) = if diff.abs() <= 5 {
+            let (gauge, gcol) = if diff.unsigned_abs() <= 5 {
                 (" ━━━●━━━ ON TARGET ".to_string(), MINT)
             } else if diff < 0 {
                 (format!(" ◂◂ {diff:+} W  PUSH "), CYAN)
@@ -1177,7 +1177,7 @@ fn render_ascii_fallback(
     let pos = route.at(ride.distance);
     let lap = trunc_i(ride.distance / route.length) + 1;
     let step = workout.map(|wk| wk.at(ride.elapsed));
-    let state = if paused { "PAUSED".to_string() } else { upper(mode) };
+    let state = if paused { "PAUSED".to_string() } else { upper(&clean(mode)) };
     let timer = clock(ride.elapsed);
     let controls = "[space] pause/resume   [q] save for later   [f] finish";
 
@@ -1271,7 +1271,7 @@ fn render_ascii_fallback(
             if index + 1 < wk.steps.len() {
                 let nxt = &wk.steps[index + 1];
                 if step.remaining * fmax(ride.speed, 5.0) < 90.0 {
-                    let label = format!(" {} ", upper(&nxt.label));
+                    let label = format!(" {} ", upper(&clean(&nxt.label)));
                     c.put(0i64.max(idiv(w, 2) - idiv(clen(&label), 2) - 2), 1 + 1i64.max(hy - 2), &format!("+={label}=+"), None, None, false);
                 }
             }
@@ -1358,7 +1358,7 @@ fn render_ascii_fallback(
             "",
         );
         if bars > 0 {
-            let vals: Vec<i64> = (0..w).map(|i| wk.at(wk.duration() * i as f64 / w as f64).watts.unwrap_or(0)).collect();
+            let vals: Vec<i64> = (0..w).map(|i| wk.watts_at(wk.duration() * i as f64 / w as f64).unwrap_or(0)).collect();
             let pk_i = vals.iter().copied().max().unwrap_or(0);
             let pk = if pk_i != 0 { pk_i as f64 } else { 1.0 };
             let wm = (w - 1).min(trunc_i(ride.elapsed / wk.duration() * w as f64));
@@ -1383,7 +1383,7 @@ fn render_ascii_fallback(
     c.text(ColorMode::Plain)
 }
 
-/// `render`'s FTP: a workout without one takes its hardest block's start power (or 200 W).
+/// `render`'s FTP: use the highest workout target, including ramp ends, or 200 W.
 pub fn effective_ftp(workout: Option<&Workout>, ftp: Option<f64>) -> Option<f64> {
     let ftp = ftp.filter(|f| *f != 0.0);
     match workout {
@@ -1412,7 +1412,7 @@ pub fn render(
     target: Option<i64>,
     ftp: Option<f64>,
 ) -> String {
-    let w = 1i64.max(180i64.min(width - 1));
+    let w = width.saturating_sub(1).clamp(1, 180);
     let pos = route.at(ride.distance);
     let lap = trunc_i(ride.distance / route.length) + 1;
     let step = workout.map(|wk| wk.at(ride.elapsed));
@@ -1423,7 +1423,7 @@ pub fn render(
         _ => (INK, ""),
     };
 
-    let state = if paused { "PAUSED".to_string() } else { upper(mode) };
+    let state = if paused { "PAUSED".to_string() } else { upper(&clean(mode)) };
     let timer = clock(ride.elapsed);
     let controls = "[space] pause/resume   [q] save for later   [f] finish";
     let tl = clen(&timer);
@@ -1446,9 +1446,10 @@ pub fn render(
             };
             rows.push((format!("{}  {}  {}", clock(step.remaining.ceil()), effort, step.label), GOLD));
         }
-        rows.push(("[space] pause  [q] save  [f] finish".into(), DIM));
+        let keys = if w < 35 { "P pause  Q save  F finish" } else { "[space] pause  [q] save  [f] finish" };
+        rows.push((keys.into(), DIM));
         if rows.len() as i64 >= height {
-            rows.truncate(1i64.max(height - 2) as usize);
+            rows.truncate(height.saturating_sub(2).max(1) as usize);
         }
         let mut c = Canvas::new(w, rows.len() as i64);
         for (y, (text, fg)) in rows.iter().enumerate() {
@@ -1559,7 +1560,7 @@ pub fn render(
         };
         bar(&mut c, y, &left_txt, &prog_bar, GOLD, PANEL_ALT);
         if bars > 0 {
-            let values: Vec<i64> = (0..w).map(|i| wk.at(wk.duration() * i as f64 / w as f64).watts.unwrap_or(0)).collect();
+            let values: Vec<i64> = (0..w).map(|i| wk.watts_at(wk.duration() * i as f64 / w as f64).unwrap_or(0)).collect();
             let marker = (w - 1).min(trunc_i(ride.elapsed / wk.duration() * w as f64));
             let active_range = step.index.map(|index| {
                 let start_t = if index > 0 { wk.ends()[index - 1] } else { 0.0 };

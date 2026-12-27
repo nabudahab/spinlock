@@ -175,7 +175,7 @@ fn write_escaped(out: &mut String, s: &str) {
 pub fn parse(input: &str) -> Result<Value, String> {
     let mut p = Parser { bytes: input.as_bytes(), pos: 0 };
     p.skip_ws();
-    let val = p.parse_value()?;
+    let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
         return Err(format!("unexpected trailing character at byte {}", p.pos));
@@ -205,7 +205,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<Value, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > 64 {
+            return Err("JSON nesting limit exceeded".into());
+        }
         self.skip_ws();
         match self.peek().ok_or("unexpected end of JSON")? {
             b'n' => {
@@ -221,8 +224,8 @@ impl<'a> Parser<'a> {
                 Ok(Value::Bool(false))
             }
             b'"' => Ok(Value::Str(self.parse_string()?)),
-            b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_number(),
             c => Err(format!("unexpected byte '{}' at {}", c as char, self.pos)),
         }
@@ -353,10 +356,13 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
         let n: f64 = s.parse().map_err(|_| format!("invalid number '{s}'"))?;
+        if !n.is_finite() {
+            return Err(format!("number out of range at {start}"));
+        }
         Ok(Value::Num(n))
     }
 
-    fn parse_array(&mut self) -> Result<Value, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -365,7 +371,7 @@ impl<'a> Parser<'a> {
             return Ok(Value::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
@@ -375,7 +381,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Value, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -390,7 +396,7 @@ impl<'a> Parser<'a> {
             if self.next() != Some(b':') {
                 return Err(format!("expected ':' at {}", self.pos));
             }
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             map.insert(key, val);
             self.skip_ws();
             match self.next() {
@@ -405,6 +411,12 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_excessive_nesting_and_nonfinite_numbers() {
+        assert!(parse(&"[".repeat(10_000)).is_err());
+        assert!(parse("1e999").is_err());
+    }
 
     #[test]
     fn round_trip_object() {

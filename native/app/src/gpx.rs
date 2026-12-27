@@ -1,7 +1,7 @@
 //! Crash-safe GPX 1.1 writer that rewrites closing tags after every sample.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use spinlock_engine::terrain::Position;
@@ -17,7 +17,6 @@ pub struct GpxLog {
     file: Option<File>,
     pub count: usize,
     pub new_segment: bool,
-    replace: bool,
 }
 
 fn xml_escape(text: &str) -> String {
@@ -33,20 +32,38 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
+fn metadata(start: Timestamp) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"Spinlock\" \
+         xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\">\n\
+         <metadata><time>{}</time></metadata>\n",
+        start.utc_stamp()
+    )
+}
+
+/// Only read through the start time. A torn track after that can be rebuilt from the journal.
+pub fn belongs_to_ride(path: &Path, start: Timestamp) -> bool {
+    match fs::symlink_metadata(path) {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) if !m.is_file() => return false,
+        Ok(_) => {}
+    }
+    let Ok(file) = File::open(path) else { return false };
+    let expected = metadata(start);
+    let mut prefix = Vec::with_capacity(expected.len());
+    file.take(expected.len() as u64).read_to_end(&mut prefix).is_ok()
+        && (prefix.is_empty() || prefix == expected.as_bytes())
+}
+
 impl GpxLog {
-    pub fn create(path: PathBuf, name: &str, demo: bool, start: Timestamp, replace: bool) -> Result<Self, String> {
+    pub fn create(path: PathBuf, name: &str, demo: bool, start: Timestamp) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         let full_name = format!("{}{name}", if demo { "Demo - " } else { "Virtual ride - " });
-        let mut opts = OpenOptions::new();
-        opts.write(true);
-        if replace {
-            opts.create(true).truncate(true);
-        } else {
-            opts.create_new(true);
-        }
-        let file = opts.open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let file = OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let mut log = Self {
             path,
             start,
@@ -54,15 +71,10 @@ impl GpxLog {
             file: Some(file),
             count: 0,
             new_segment: false,
-            replace,
         };
         let header = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"Spinlock\" \
-             xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\">\n\
-             <metadata><time>{}</time></metadata>\n\
-             <trk><name>{}</name><type>VirtualRide</type><trkseg>\n",
-            start.utc_stamp(),
+            "{}<trk><name>{}</name><type>VirtualRide</type><trkseg>\n",
+            metadata(start),
             xml_escape(&log.name),
         );
         if let Err(e) = log.write_and_close_xml(header.as_bytes()) {
@@ -142,7 +154,7 @@ impl GpxLog {
 impl Drop for GpxLog {
     fn drop(&mut self) {
         self.file = None;
-        if self.count == 0 && !self.replace {
+        if self.count == 0 {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -160,7 +172,7 @@ mod tests {
         let _ = fs::remove_file(&path);
         let start = Timestamp::parse_iso("2026-12-09T10:00:00.000Z").unwrap();
         {
-            let mut log = GpxLog::create(path.clone(), "Kerber Hill", false, start, false).unwrap();
+            let mut log = GpxLog::create(path.clone(), "Kerber Hill", false, start).unwrap();
             let pos = Position { lat: 40.4, lon: -86.9, elevation: 190.0, grade: 0.02 };
             log.append(start, pos, Some(200.0), Some(85.0), Some(140.0)).unwrap();
             log.new_segment = true;

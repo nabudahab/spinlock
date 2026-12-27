@@ -28,7 +28,7 @@ impl Ride {
         cda: f64,
     ) {
         (self.watts, self.cadence, self.hr) = telemetry;
-        if seconds <= 0.0 {
+        if !seconds.is_finite() || seconds <= 0.0 || seconds - 0.25 == seconds {
             return;
         }
         let watts = self.watts.unwrap_or(0.0);
@@ -59,6 +59,7 @@ impl Default for DemoSensors {
 
 impl DemoSensors {
     pub fn read(&mut self, elapsed: f64, seconds: f64, target: Option<f64>, grade: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
         let effort = target.unwrap_or(151.0 + 25.0 * (elapsed / 31.0).sin() + 150.0 * grade);
         self.power += (effort - self.power) * (1.0 - (-seconds / 3.0).exp());
         self.pulse += ((176.0f64).min(83.0 + self.power * 0.31) - self.pulse) * (1.0 - (-seconds / 35.0).exp());
@@ -81,6 +82,17 @@ mod tests {
         for i in 0..200 {
             let (watts, _, _) = sensors.read(i as f64 * 0.2, 0.2, Some(0.0), 0.0);
             assert!(watts.unwrap() >= 0.0);
+        }
+    }
+
+    #[test]
+    fn invalid_ticks_do_not_move_the_clock_or_bike() {
+        let route = Route::new("Flat", vec![[0.0; 4], [100.0, 0.0, 0.0, 0.0]]).unwrap();
+        let initial = Ride { elapsed: 1.0, speed: 5.0, ..Ride::default() };
+        let mut ride = initial;
+        for seconds in [-1.0, 0.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            ride.tick(&route, 85.0, seconds, (None, None, None));
+            assert_eq!(ride, initial);
         }
     }
 

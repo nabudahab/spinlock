@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use spinlock_engine::terrain::{make_route, Route};
-use spinlock_engine::workout::{Step, Workout};
+use spinlock_engine::workout::Workout;
+use crate::workouts::{make_step, MAX_STEPS};
 use spinlock_engine::Ride;
 
 use crate::config::FALLBACK_CDA;
@@ -107,19 +108,22 @@ impl Journal {
         let saved = self.settings.get("workout")?.as_obj()?;
         let name = saved.get("name")?.as_str()?;
         let raw_steps = saved.get("steps")?.as_array()?;
+        if raw_steps.len() > MAX_STEPS {
+            return None;
+        }
         let mut steps = Vec::with_capacity(raw_steps.len());
         for s in raw_steps {
-            let arr = s.as_array()?;
-            if arr.len() < 4 {
-                return None;
-            }
-            steps.push(Step {
-                label: arr[0].as_str()?.to_string(),
-                duration: arr[1].as_f64()?,
-                start_watts: arr[2].as_f64(),
-                end_watts: arr[3].as_f64(),
-                flat_road: arr.get(4).and_then(Value::as_bool).unwrap_or(false),
-            });
+            let [label, duration, start, end, rest @ ..] = s.as_array()? else { return None };
+            let (start, end) = match (start, end) {
+                (Value::Null, Value::Null) => (None, None),
+                (Value::Num(a), Value::Num(b)) => (Some(*a), Some(*b)),
+                _ => return None,
+            };
+            let flat = match rest.first() {
+                Some(flag) => flag.as_bool()?,
+                None => false,
+            };
+            steps.push(make_step(label.as_str()?, duration.as_f64()?, start, end, flat).ok()?);
         }
         Workout::new(name, steps).ok()
     }
@@ -167,24 +171,36 @@ impl Journal {
     }
 
     pub fn owns_gpx(&self) -> bool {
-        let gpx_path = self.gpx();
-        let Ok(text) = fs::read_to_string(&gpx_path) else {
-            return true;
-        };
-        let Ok(start) = self.start() else {
-            return false;
-        };
-        let expected = start.utc_stamp();
-        if let Some(meta_start) = text.find("<metadata>") {
-            if let Some(t0) = text[meta_start..].find("<time>") {
-                let after = &text[meta_start + t0 + 6..];
-                if let Some(t1) = after.find("</time>") {
-                    return after[..t1].trim() == expected;
-                }
-            }
+        let Some(name) = self.settings.get("gpx").and_then(Value::as_str) else { return false };
+        let target = self.gpx();
+        Path::new(name).file_name() == Some(name.as_ref())
+            && !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("spin"))
+            && target.with_extension("spin") == self.path
+            && self.start().is_ok_and(|start| crate::gpx::belongs_to_ride(&target, start))
+    }
+
+    /// Replay off to the side, keeping the original intact if rebuilding or syncing fails.
+    pub fn rebuild_gpx(&self, route: &Route) -> Result<GpxLog, String> {
+        if self.samples.is_empty() {
+            return Err("This ride has no samples to export.".into());
         }
-        // Empty or torn before <trk>
-        !text.contains("<trk>")
+        if !self.owns_gpx() {
+            return Err(format!("{} belongs to another ride. Spinlock will not replace it.", self.gpx().display()));
+        }
+        let target = self.gpx();
+        let staged = target.with_extension(format!("gpx.{}.{}.tmp", std::process::id(), Timestamp::now().millis));
+        let mut log = GpxLog::create(staged.clone(), self.name(), self.demo(), self.start()?)?;
+        let result = replay(self, route, &mut log)
+            .and_then(|()| log.sync())
+            .and_then(|()| fs::rename(&staged, &target).map_err(|e| format!("cannot publish {}: {e}", target.display())));
+        if let Err(e) = result {
+            drop(log);
+            let _ = fs::remove_file(&staged);
+            return Err(e);
+        }
+        log.path = target;
+        sync_dir(log.path.parent().unwrap_or_else(|| Path::new(".")));
+        Ok(log)
     }
 
     pub fn identity(&self) -> BTreeMap<String, Value> {
@@ -197,6 +213,10 @@ impl Journal {
 }
 
 pub fn read(path: &Path) -> Result<Journal, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} must be a regular ride journal.", path.display()));
+    }
     let raw = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if !raw.starts_with(MAGIC) {
         return Err(format!("{} is not a Spinlock ride journal.", path.display()));
@@ -205,11 +225,11 @@ pub fn read(path: &Path) -> Result<Journal, String> {
         return Err(format!("{} has a damaged header.", path.display()));
     }
     let size = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
-    let body_start = MAGIC.len() + 4 + size;
-    if size == 0 || size > MAX_HEADER || body_start > raw.len() {
+    if size == 0 || size > MAX_HEADER || size > raw.len() - 9 {
         return Err(format!("{} has a damaged header.", path.display()));
     }
-    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(&raw[9..body_start])
+    let body_start = MAGIC.len() + 4 + size;
+    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw[9..body_start], MAX_HEADER)
         .map_err(|_| format!("{} has a damaged header.", path.display()))?;
     let json_text = String::from_utf8(decompressed).map_err(|_| format!("{} has a damaged header.", path.display()))?;
     let settings = match json::parse(&json_text).map_err(|_| format!("{} has a damaged header.", path.display()))? {
@@ -247,7 +267,11 @@ pub fn read(path: &Path) -> Result<Journal, String> {
             segment: (flags & SEGMENT) != 0,
         });
     }
-    Ok(Journal { path: path.to_path_buf(), settings, samples, body: body_start })
+    let saved = Journal { path: path.to_path_buf(), settings, samples, body: body_start };
+    if !matches!(saved.settings.get("workout"), None | Some(Value::Null)) && saved.workout().is_none() {
+        return Err(format!("{} has a damaged workout.", path.display()));
+    }
+    Ok(saved)
 }
 
 pub fn replay(journal: &Journal, route: &Route, log: &mut GpxLog) -> Result<(), String> {
@@ -268,6 +292,7 @@ pub fn replay(journal: &Journal, route: &Route, log: &mut GpxLog) -> Result<(), 
 pub fn sync_dir(folder: &Path) {
     #[cfg(unix)]
     {
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
         if let Ok(f) = File::open(folder) {
             let _ = f.sync_all();
         }
@@ -301,11 +326,15 @@ pub fn claim(path: &Path) -> Result<ClaimGuard, String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|_| busy.clone())?;
+    file.try_lock().map_err(|_| busy.clone())?;
+    if file.metadata().map_err(|_| busy.clone())?.len() != 0 {
+        return Err(busy);
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
+        use std::os::unix::fs::MetadataExt;
+        // An earlier owner can unlink the lock between our open and try_lock.
+        if file.metadata().map_err(|_| busy.clone())?.nlink() == 0 {
             return Err(busy);
         }
     }
@@ -322,62 +351,37 @@ pub fn export_saved(path: &Path, completed_only: bool, expired_only: bool) -> Re
     if (completed_only && !saved.finished()) || (expired_only && !saved.expired()) {
         return Ok(None);
     }
-    if saved.samples.is_empty() {
-        return Err("This ride has no samples to export.".into());
-    }
-    let target = saved.gpx();
-    if target == path || target.with_extension("spin") != path {
-        return Err("The journal and its export must share a filename stem.".into());
-    }
-    if !saved.owns_gpx() {
-        return Err(format!(
-            "{} belongs to another ride. Spinlock will not replace it.",
-            target.file_name().and_then(|n| n.to_str()).unwrap_or("gpx")
-        ));
-    }
     let route = make_route(&spinlock_engine::default_data_dir(), saved.route_slug(), saved.seed())?;
-    let staged = target.with_extension("gpx.tmp");
-    {
-        let mut log = GpxLog::create(staged.clone(), saved.name(), saved.demo(), saved.start()?, true)?;
-        replay(&saved, &route, &mut log)?;
-        log.sync()?;
-    }
-    fs::rename(&staged, &target).map_err(|e| format!("cannot publish {}: {e}", target.display()))?;
-    if let Some(parent) = target.parent() {
-        sync_dir(parent);
-    }
-    let _ = fs::remove_file(path);
+    let target = saved.rebuild_gpx(&route)?.path().to_path_buf();
+    fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     Ok(Some(target))
 }
 
-pub fn cached_rides(folder: &Path) -> Vec<(String, PathBuf)> {
-    let mut entries = Vec::new();
-    let Ok(rd) = fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("spin") || !p.is_file() {
+/// Inspect each journal once, retaining only the newest available ride.
+pub fn latest(folder: &Path) -> Option<Journal> {
+    let mut latest = None;
+    let mut newest = None;
+    for entry in fs::read_dir(folder).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("spin") {
             continue;
         }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut label = p.file_name().and_then(|n| n.to_str()).unwrap_or("ride.spin").to_string();
-        if let Ok(saved) = read(&p) {
-            label = saved.summary();
-            if saved.finished() && matches!(export_saved(&p, true, false), Ok(Some(_))) {
-                continue;
-            }
+        let Ok(saved) = read(&path) else { continue };
+        if saved.finished() {
+            // Recheck completion under the lock before exporting.
+            let _ = export_saved(&path, true, false);
+            continue;
         }
-        entries.push((mtime, p, label));
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if latest.is_some() && modified <= newest {
+            continue;
+        }
+        if !saved.samples.is_empty() && !saved.expired() && saved.owns_gpx() && !busy(&path) {
+            newest = modified;
+            latest = Some(saved);
+        }
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
-    entries.into_iter().map(|(_, p, label)| (label, p)).collect()
+    latest
 }
 
 pub fn settings_map(
@@ -444,7 +448,6 @@ pub fn settings_map(
 
 pub struct JournalWriter {
     pub path: PathBuf,
-    pub settings: BTreeMap<String, Value>,
     pub start: Timestamp,
     file: Option<File>,
     pub count: usize,
@@ -472,13 +475,16 @@ impl JournalWriter {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
+        let json_bytes = Value::Object(settings).to_json_compact().into_bytes();
+        let header = miniz_oxide::deflate::compress_to_vec_zlib(&json_bytes, 6);
+        if json_bytes.len() > MAX_HEADER || header.len() > MAX_HEADER {
+            return Err("The workout is too large to save in a ride journal.".into());
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        let json_bytes = Value::Object(settings.clone()).to_json_compact().into_bytes();
-        let header = miniz_oxide::deflate::compress_to_vec_zlib(&json_bytes, 6);
         let res = file
             .write_all(MAGIC)
             .and_then(|_| file.write_all(&(header.len() as u32).to_le_bytes()))
@@ -489,11 +495,11 @@ impl JournalWriter {
             let _ = fs::remove_file(&path);
             return Err(format!("cannot write journal header: {e}"));
         }
-        Ok(Self { path, settings, start, file: Some(file), count: 0, high: (0, 0, 0, 0) })
+        Ok(Self { path, start, file: Some(file), count: 0, high: (0, 0, 0, 0) })
     }
 
-    pub fn resume(path: PathBuf) -> Result<Self, String> {
-        let journal = read(&path)?;
+    pub fn resume(journal: &Journal) -> Result<Self, String> {
+        let path = journal.path.clone();
         let start = journal.start()?;
         let count = journal.samples.len();
         let high = journal
@@ -516,7 +522,7 @@ impl JournalWriter {
         let keep = (journal.body + count * RECORD_SIZE) as u64;
         file.set_len(keep).map_err(|e| format!("cannot truncate journal: {e}"))?;
         file.seek(SeekFrom::End(0)).map_err(|e| format!("cannot seek journal: {e}"))?;
-        Ok(Self { path, settings: journal.settings, start, file: Some(file), count, high })
+        Ok(Self { path, start, file: Some(file), count, high })
     }
 
     pub fn append(&mut self, when: Timestamp, ride: &Ride, segment: bool) -> Result<(), String> {
@@ -553,47 +559,8 @@ impl JournalWriter {
         f.write_all(&rec).map_err(|e| format!("journal write failed: {e}"))?;
         self.count += 1;
         if self.count % SYNC_EVERY == 0 {
-            let _ = f.sync_all();
-        } else {
-            let _ = f.flush();
+            f.sync_all().map_err(|e| format!("journal sync failed: {e}"))?;
         }
-        Ok(())
-    }
-
-    pub fn update_header(&mut self, ftp: Option<i64>, mass: f64, cda: f64) -> Result<(), String> {
-        self.settings.insert("ftp".into(), ftp.map(|v| Value::Num(v as f64)).unwrap_or(Value::Null));
-        self.settings.insert("mass".into(), Value::Num(mass));
-        self.settings.insert("cda".into(), Value::Num(cda));
-        if let Some(f) = self.file.take() {
-            let _ = f.sync_all();
-        }
-        let mut old = Vec::new();
-        File::open(&self.path)
-            .and_then(|mut f| f.read_to_end(&mut old))
-            .map_err(|e| format!("cannot read journal for header update: {e}"))?;
-        let old_size = u32::from_le_bytes([old[5], old[6], old[7], old[8]]) as usize;
-        let tail = &old[MAGIC.len() + 4 + old_size..];
-        let json_bytes = Value::Object(self.settings.clone()).to_json_compact().into_bytes();
-        let header = miniz_oxide::deflate::compress_to_vec_zlib(&json_bytes, 6);
-        let staged = self.path.with_extension("spin.tmp");
-        {
-            let mut out = File::create(&staged).map_err(|e| format!("cannot stage journal: {e}"))?;
-            out.write_all(MAGIC)
-                .and_then(|_| out.write_all(&(header.len() as u32).to_le_bytes()))
-                .and_then(|_| out.write_all(&header))
-                .and_then(|_| out.write_all(tail))
-                .and_then(|_| out.sync_all())
-                .map_err(|e| format!("cannot write staged journal: {e}"))?;
-        }
-        fs::rename(&staged, &self.path).map_err(|e| format!("cannot replace journal: {e}"))?;
-        if let Some(parent) = self.path.parent() {
-            sync_dir(parent);
-        }
-        let f = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("cannot reopen journal: {e}"))?;
-        self.file = Some(f);
         Ok(())
     }
 }
@@ -633,6 +600,63 @@ mod tests {
         assert_eq!(j.samples[0].hr, Some(140));
         let _ = fs::remove_file(&spin);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn damaged_workout_never_resumes_as_a_free_ride() {
+        let path = std::env::temp_dir().join(format!("spinlock-invalid-workout-{}.spin", std::process::id()));
+        let start = Timestamp::now();
+        let mut workout = Workout::intervals(200.0);
+        workout.steps[0].end_watts = None;
+        let settings = settings_map("kerber", "Kerber", 1, Some(&workout), None, None, 83.0, 0.32, true, None, None, &path.with_extension("gpx"), start);
+        let mut writer = JournalWriter::create(path.clone(), settings).unwrap();
+        writer.append(start, &Ride::default(), false).unwrap();
+        drop(writer);
+        assert!(read(&path).unwrap_err().contains("damaged workout"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recovery_protects_unrelated_files_and_keeps_the_log_appendable() {
+        let dir = std::env::temp_dir().join(format!("spinlock-recover-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let spin = dir.join("ride.spin");
+        let gpx = dir.join("ride.gpx");
+        let start = Timestamp::now();
+        let settings = settings_map("kerber", "Kerber", 1, None, None, None, 83.0, 0.32, true, None, None, &gpx, start);
+        let guard = claim(&spin).unwrap();
+        assert!(busy(&spin));
+        let mut writer = JournalWriter::create(spin.clone(), settings).unwrap();
+        writer.append(start, &Ride::default(), false).unwrap();
+        drop(writer);
+        let mut saved = read(&spin).unwrap();
+        let route = make_route(&spinlock_engine::default_data_dir(), "kerber", 1).unwrap();
+        assert!(saved.owns_gpx());
+        for name in ["elsewhere.gpx", "../ride.gpx", "ride.spin", "ride.SPIN"] {
+            saved.settings.insert("gpx".into(), Value::Str(name.into()));
+            assert!(!saved.owns_gpx());
+        }
+        saved.settings.insert("gpx".into(), Value::Str("ride.gpx".into()));
+        for bytes in [b"other file".as_slice(), b"\xff", b"<gpx><trk/></gpx>"] {
+            fs::write(&gpx, bytes).unwrap();
+            assert!(saved.rebuild_gpx(&route).is_err());
+            assert_eq!(fs::read(&gpx).unwrap(), bytes);
+        }
+        fs::remove_file(&gpx).unwrap();
+        let mut log = saved.rebuild_gpx(&route).unwrap();
+        log.append(start.add_secs(1.0), route.at(1.0), None, None, None).unwrap();
+        drop(log);
+        assert_eq!(fs::read_to_string(&gpx).unwrap().matches("<trkpt ").count(), 2);
+        assert!(saved.owns_gpx());
+        saved.settings.insert("start".into(), Value::Str(start.add_secs(1.0).isoformat()));
+        assert!(!saved.owns_gpx());
+        assert!(latest(&dir).is_none());
+        drop(guard);
+        assert_eq!(latest(&dir).unwrap().path, spin);
+        assert!(!busy(&spin));
+        fs::remove_file(gpx).unwrap();
+        fs::remove_file(spin).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

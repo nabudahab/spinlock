@@ -34,12 +34,15 @@ impl Workout {
         }
         let mut ends = Vec::with_capacity(steps.len());
         let mut total = 0.0f64;
-        for (i, s) in steps.iter().enumerate() {
+        for s in &steps {
             if !s.duration.is_finite() || s.duration <= 0.0 {
                 return Err("Workout step duration must be positive and finite".into());
             }
-            // itertools.accumulate: plain left-to-right addition
-            total = if i == 0 { s.duration } else { total + s.duration };
+            let end = total + s.duration;
+            if !end.is_finite() || end <= total {
+                return Err("Workout step end times must increase and stay finite".into());
+            }
+            total = end;
             ends.push(total);
         }
         Ok(Workout { name: name.to_string(), steps, ends })
@@ -54,13 +57,10 @@ impl Workout {
         self.ends[self.ends.len() - 1]
     }
 
-    pub fn at(&self, elapsed_s: f64) -> StepView {
+    fn sample(&self, elapsed_s: f64) -> Option<(usize, f64, Option<i64>)> {
         let elapsed_s = fmax(0.0, elapsed_s);
         let index = bisect_right(&self.ends, elapsed_s);
-        if index >= self.steps.len() {
-            return StepView { label: "Complete".into(), watts: None, remaining: 0.0, index: None, flat_road: false };
-        }
-        let step = &self.steps[index];
+        let step = self.steps.get(index)?;
         let remaining = self.ends[index] - elapsed_s;
         let watts = match (step.start_watts, step.end_watts) {
             (Some(a), Some(b)) => {
@@ -69,6 +69,19 @@ impl Workout {
             }
             _ => None,
         };
+        Some((index, remaining, watts))
+    }
+
+    /// Chart samples need the power target without allocating a label for every column.
+    pub(crate) fn watts_at(&self, elapsed_s: f64) -> Option<i64> {
+        self.sample(elapsed_s)?.2
+    }
+
+    pub fn at(&self, elapsed_s: f64) -> StepView {
+        let Some((index, remaining, watts)) = self.sample(elapsed_s) else {
+            return StepView { label: "Complete".into(), watts: None, remaining: 0.0, index: None, flat_road: false };
+        };
+        let step = &self.steps[index];
         StepView { label: step.label.clone(), watts, remaining, index: Some(index), flat_road: step.flat_road }
     }
 
@@ -94,6 +107,14 @@ impl Workout {
 #[cfg(test)]
 mod tests {
     use super::{Step, Workout};
+
+    #[test]
+    fn step_end_times_must_stay_finite_and_distinct() {
+        let step = |duration| Step { label: String::new(), duration, start_watts: None, end_watts: None, flat_road: false };
+        for duration in [1.0, f64::MAX] {
+            assert!(Workout::new("Long", vec![step(f64::MAX), step(duration)]).is_err());
+        }
+    }
 
     #[test]
     fn ramp_fraction_clamped_at_step_boundaries() {

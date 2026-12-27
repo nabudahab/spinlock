@@ -39,16 +39,22 @@ def aerial(box, w, h, source):
     for name in [source] + [other for other in SOURCES if other != source]:
         url = SOURCES[name].format(box=",".join(f"{v:.2f}" for v in box), w=w, h=h)
         dest = CACHE / "aerial" / name / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".jpg")
+        if dest.exists():
+            try:
+                with Image.open(dest) as cached:
+                    return np.asarray(cached.convert("RGB"))
+            except OSError:
+                pass  # A partial download can be replaced by a fresh image.
         for attempt in range(5):
-            if dest.exists():
-                return np.asarray(Image.open(dest).convert("RGB"))
             try:
                 request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(request, timeout=120) as src:
                     data = src.read()
-                Image.open(io.BytesIO(data)).verify()
+                with Image.open(io.BytesIO(data)) as photo:
+                    pixels = np.asarray(photo.convert("RGB"))
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
+                return pixels
             except Exception as error:
                 last = error
                 time.sleep(3 + 4 * attempt)

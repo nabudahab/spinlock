@@ -1889,6 +1889,11 @@ impl<'a> World<'a> {
     pub fn sprites(&self) -> Vec<(f64, Scene<'a>)> {
         let far = self.view.far;
         let mut out = Vec::new();
+        // A closed plan supplies every wall and prop, even where the coarse roadside says "shops".
+        if let Some(plan) = self.plan.filter(|p| p.end == p.start + self.scene.length) {
+            self.plan_sprites(plan, far, &mut out);
+            return out;
+        }
         let mut gaps: [Vec<(f64, f64)>; 2] = [Vec::new(), Vec::new()]; // left, right
         let gi = |side: i64| if side < 0 { 0usize } else { 1 };
         for &(ahead, mark) in &self.marks {

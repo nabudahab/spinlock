@@ -106,9 +106,13 @@ def load_cover(slug):
 
 def load_osm(slug):
     seen = {}
+    # Only numbered Overpass stretches belong here. Ground plans share the cache directory.
     for path in sorted((CACHE / "osm").glob(f"{slug}-*.json")):
+        if not path.stem.removeprefix(f"{slug}-").isdigit():
+            continue
         for element in json.loads(path.read_text())["elements"]:
-            seen[element["type"], element["id"]] = element
+            # A way can appear in both the geometry and centre queries.
+            seen.setdefault((element["type"], element["id"]), {}).update(element)
     return list(seen.values())
 
 

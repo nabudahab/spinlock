@@ -151,11 +151,16 @@ pub struct Side {
 impl Side {
     /// `Side.parse("cover/beyond/edge/trees")`.
     pub fn parse(text: &str) -> Result<Side, String> {
-        let mut parts: Vec<&str> = text.split('/').collect();
-        parts.extend(["", "", ""]);
-        let (cover, beyond, edge, trees) = (parts[0], parts[1], parts[2], parts[3]);
+        let mut parts = text.split('/');
+        let cover = parts.next().unwrap_or_default();
+        let beyond = parts.next().unwrap_or_default();
+        let edge = parts.next().unwrap_or_default();
+        let trees = parts.next().unwrap_or_default();
         let beyond = if beyond.is_empty() { "open" } else { beyond };
         let edge = if edge.is_empty() { 5.0 } else { edge.trim().parse::<f64>().map_err(|e| format!("edge {edge:?}: {e}"))? };
+        if !edge.is_finite() || edge < 0.0 {
+            return Err(format!("invalid roadside edge {edge}"));
+        }
         Ok(Side { cover: Cover::parse(cover), beyond: Beyond::parse(beyond), edge, line: trees == "line" })
     }
 }
@@ -573,6 +578,11 @@ impl Scenery {
             sections.push((0, Section::default()));
         }
         let starts: Vec<f64> = sections.iter().map(|(s, _)| *s as f64).collect();
+        if !length.is_finite() || length <= 0.0 || starts[0] != 0.0 || starts[starts.len() - 1] >= length
+            || starts.windows(2).any(|pair| pair[1] <= pair[0])
+        {
+            return Err("roadside sections must increase from zero and start within the lap".into());
+        }
         let sections: Vec<Section> = sections.into_iter().map(|(_, s)| s).collect();
         landmarks.sort_by_key(|m| m.distance); // stable, like sorted()
         let stations = landmarks.iter().map(|m| m.distance as f64).collect();
@@ -697,10 +707,12 @@ pub fn read_csv(text: &str) -> Vec<Vec<String>> {
                 row.push(std::mem::take(&mut field));
                 at_start = true;
             }
-            '\r' => {}
-            '\n' => {
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
                 row.push(std::mem::take(&mut field));
-                if !(row.len() == 1 && row[0].is_empty()) {
+                if row.len() > 1 || !at_start {
                     rows.push(std::mem::take(&mut row));
                 } else {
                     row.clear();
@@ -713,7 +725,7 @@ pub fn read_csv(text: &str) -> Vec<Vec<String>> {
             }
         }
     }
-    if !field.is_empty() || !row.is_empty() {
+    if !at_start || !row.is_empty() {
         row.push(field);
         rows.push(row);
     }
@@ -813,6 +825,28 @@ pub fn load_scenery(data: &Path, slug: &str, length: f64) -> Result<Scenery, Str
     Ok(scenery)
 }
 
+/// Decode letter/count pairs into cumulative right edges and matching surfaces.
+fn ground_row(mut runs: &str, cell: f64, half: f64) -> Result<(Vec<f64>, Vec<u8>), String> {
+    let (mut ends, mut codes, mut cells) = (Vec::new(), Vec::new(), 0u64);
+    while let Some(ch) = runs.chars().next() {
+        let code = SURFACES.find(ch).ok_or_else(|| format!("unknown plan surface {ch:?}"))?;
+        runs = &runs[1..]; // SURFACES is ASCII
+        let digits = runs.bytes().take_while(u8::is_ascii_digit).count();
+        let count = runs[..digits].parse::<u64>().map_err(|_| "invalid plan run length")?;
+        if count == 0 {
+            return Err("empty plan run".into());
+        }
+        cells = cells.checked_add(count).ok_or("plan row too long")?;
+        codes.push(code as u8);
+        ends.push(cells as f64 * cell - half);
+        runs = &runs[digits..];
+    }
+    if cell <= 0.0 || half <= 0.0 || (cells as f64 * cell - 2.0 * half).abs() > 1e-6 {
+        return Err("ground row does not span its plan level".into());
+    }
+    Ok((ends, codes))
+}
+
 /// The ground plan of course *slug*, or None where it has none (`load_plan`).
 pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
     if !(data.join("plans.csv.gz").exists()
@@ -822,6 +856,10 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
         return Ok(None);
     }
     let text = read_table(data, "plans")?;
+    // Avoid allocating all the plan rows for courses with no plan.
+    if !text.contains(slug) {
+        return Ok(None);
+    }
     // Columns: route, kind, a, b, c, d, e, style, label
     let (_, rows) = dict_rows(&text);
     let tenth = |text: &str| -> Result<f64, String> { Ok(int(text)? as f64 / 10.0) };
@@ -925,22 +963,7 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
             _ if kind.starts_with('g') => {
                 let level = int(&kind[1..])?;
                 let (_, cell, half) = *steps.get(&level).ok_or(format!("plan ground before its level {level}"))?;
-                let (mut ends, mut codes, mut cells, mut count) = (Vec::new(), Vec::new(), 0i64, 0i64);
-                for ch in r[7].chars() {
-                    if let Some(digit) = ch.to_digit(10) {
-                        count = count * 10 + digit as i64;
-                    } else {
-                        if !codes.is_empty() {
-                            cells += count;
-                            ends.push(cells as f64 * cell - half);
-                        }
-                        codes.push(SURFACES.find(ch).ok_or(format!("unknown plan surface {ch:?}"))? as u8);
-                        count = 0;
-                    }
-                }
-                cells += count;
-                ends.push(cells as f64 * cell - half);
-                ground.entry(level).or_default().push((ends, codes));
+                ground.entry(level).or_default().push(ground_row(&r[7], cell, half)?);
             }
             _ => {}
         }
@@ -951,10 +974,13 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
     let mut levels = Vec::new();
     for (level, &(row_step, cell, half)) in &steps {
         let rows = ground.remove(level).ok_or(format!("plan level {level} has no ground"))?;
+        if row_step <= 0.0 || rows.len() as f64 * row_step + 1e-6 < end - start {
+            return Err(format!("plan level {level} does not cover the route segment"));
+        }
         levels.push(PlanLevel { step: row_step, cell, half, rows });
     }
     // The renderer reads four levels of detail and at least two points of the centre line.
-    if axis.len() < 2 || levels.len() < 4 || end <= start || step <= 0.0 || levels.iter().any(|l| l.step <= 0.0) {
+    if axis.len() < 2 || levels.len() < 4 || end <= start || step <= 0.0 || axis.len() as f64 * step < end - start {
         return Err(format!("the ground plan of {slug} is incomplete"));
     }
     // Stable sorts, like list.sort(key=...).
@@ -971,4 +997,31 @@ pub fn load_plan(data: &Path, slug: &str) -> Result<Option<Plan>, String> {
         }
     }
     Ok(Some(Plan { start, end, step, axis, levels, walls, wall_ends, reach, styles, things, thing_stations, marks, mark_rows }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_keeps_quoted_fields_and_recognizes_line_endings() {
+        let rows = read_csv("a,\"b\nc\"\rd,e\r\n\n\"\"\n\"\"");
+        assert_eq!(rows, [vec!["a", "b\nc"], vec!["d", "e"], vec![""], vec![""]]);
+    }
+
+    #[test]
+    fn plan_runs_require_positive_counts_and_the_full_row_width() {
+        assert_eq!(ground_row("g3c1", 0.5, 1.0).unwrap(), (vec![0.5, 1.0], vec![2, 0]));
+        for runs in ["", "4", "g", "g4c0", "g3", "g5", "g18446744073709551615c1", "g18446744073709551616"] {
+            assert!(ground_row(runs, 0.5, 1.0).is_err(), "{runs}");
+        }
+    }
+
+    #[test]
+    fn invalid_roadside_spans_are_rejected() {
+        assert!(Scenery::new(0.0, vec![], vec![]).is_err());
+        let sections = vec![(0, Section::default()), (20, Section::default()), (10, Section::default())];
+        assert!(Scenery::new(100.0, sections, vec![]).is_err());
+        assert!(Side::parse("woods/open/NaN").is_err());
+    }
 }

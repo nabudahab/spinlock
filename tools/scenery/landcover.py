@@ -11,7 +11,7 @@ import sys
 import urllib.request
 
 import rasterio
-from rasterio.warp import transform
+from rasterio.warp import transform, transform_bounds
 
 from common import CACHE, ROUTES, USER_AGENT, Track
 
@@ -36,9 +36,8 @@ def cdl_clip(track):
     dest = CACHE / "cdl" / f"{track.slug}-{CDL_YEAR}.tif"
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        w, s, e, n = track.bbox(400)
-        xs, ys = transform("EPSG:4326", "EPSG:5070", [w, e], [s, n])
-        box = ",".join(f"{v:.0f}" for v in (xs[0], ys[0], xs[1], ys[1]))
+        bounds = transform_bounds("EPSG:4326", "EPSG:5070", *track.bbox(400))
+        box = ",".join(f"{v:.0f}" for v in bounds)
         reply = read(SERVICE.format(year=CDL_YEAR, box=box)).decode()
         match = re.search(r"<returnURL>(.*?)</returnURL>", reply)
         if not match:

@@ -213,6 +213,7 @@ mod gui_impl {
         NextCourse,
         Seed,
         NewSeed,
+        SensorReadings,
         Sensors,
         Workout,
         FtpDown,
@@ -303,7 +304,9 @@ mod gui_impl {
             let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
                 return;
             };
-            let _ = surf.resize(width, height);
+            if surf.resize(width, height).is_err() {
+                return;
+            }
             if let Ok(mut buf) = surf.buffer_mut() {
                 let (dw, pitch) = (size.width as usize, self.pitch as usize);
                 let row_len = self.page.w as usize;
@@ -701,7 +704,7 @@ mod gui_impl {
 
         let outcome = 'ride: loop {
             let now = Instant::now();
-            let dt = now.duration_since(prev_tick).as_secs_f64().min(1.0);
+            let dt = now.duration_since(prev_tick).as_secs_f64().min(1.0).min(end_elapsed - state.ride.elapsed);
             prev_tick = now;
             if ui.closed() {
                 break Ok(false);
@@ -766,7 +769,8 @@ mod gui_impl {
                 stats.1 += 1;
                 let seconds = now.duration_since(stats.0).as_secs_f64();
                 if seconds >= 5.0 {
-                    println!("{:.1} FPS", stats.1 as f64 / seconds);
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stdout(), "{:.1} FPS", stats.1 as f64 / seconds);
                     stats = (now, 0);
                 }
             }

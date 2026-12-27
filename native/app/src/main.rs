@@ -93,7 +93,7 @@ use spinlock_engine::{Ride, Workout};
 
 use crate::bluetooth::{scan_devices, DeviceInfo, Trainer};
 use crate::gpx::GpxLog;
-use crate::journal::{cached_rides, claim, export_saved, settings_map, Journal, JournalWriter};
+use crate::journal::{claim, export_saved, settings_map, Journal, JournalWriter};
 use crate::time_util::Timestamp;
 use crate::tui::Terminal;
 use crate::workouts::{load_workout, MAX_WATTS};
@@ -324,19 +324,12 @@ fn prompt(msg: &str) -> String {
 
 fn find_resumable(spec: &str) -> Result<Journal, String> {
     if spec == "latest" {
-        for (_, candidate) in cached_rides(Path::new("exports")) {
-            if let Ok(saved) = journal::read(&candidate) {
-                if !saved.samples.is_empty() && !saved.finished() && !saved.expired() && saved.owns_gpx() && !journal::busy(&candidate) {
-                    return Ok(saved);
-                }
-            }
-        }
-        return Err("No saved ride to resume in exports/.".into());
+        return journal::latest(Path::new("exports")).ok_or_else(|| "No saved ride to resume in exports/.".into());
     }
     let path = Path::new(spec);
     let saved = journal::read(path)?;
     if saved.finished() {
-        let _ = export_saved(path, true, false);
+        export_saved(path, true, false)?;
         return Err(format!("The workout in {spec} is already complete."));
     }
     if saved.expired() {
@@ -398,13 +391,13 @@ fn garage(args: &mut Args) -> Result<Option<Journal>, String> {
 
 /// Upload a finished ride and return its Strava address, or what went wrong and how to retry.
 fn send_to_strava(path: &Path) -> Result<String, String> {
-    strava::upload(path, Duration::from_secs(120), None).or_else(|exc| match &exc.url {
-        Some(url) => Ok(url.clone()),
-        None => Err(format!(
+    strava::upload(path, Duration::from_secs(120), None).map_err(|exc| match &exc.url {
+        Some(url) => format!("{exc} {url}"),
+        None => format!(
             "{exc} The ride stays in {}. Retry with: spinlock --strava-upload {}",
             path.display(),
             path.display()
-        )),
+        ),
     })
 }
 
@@ -441,7 +434,7 @@ fn run_ride(
         }
         return Ok(None);
     }
-    if args.demo && args.hr.is_some() {
+    if (args.demo || saved.as_ref().is_some_and(Journal::demo)) && args.hr.is_some() {
         return Err("--hr is a live trainer option.".into());
     }
     if args.fast && (!args.demo || (args.duration.is_none() && args.workout.is_none())) {
@@ -556,6 +549,9 @@ fn run_ride(
         if fresh.identity() != j.identity() {
             return Err(format!("{} changed after it was chosen.", j.path.display()));
         }
+        if fresh.samples.is_empty() || fresh.expired() || fresh.finished() {
+            return Err(format!("{} no longer has an active ride to resume.", fresh.path.display()));
+        }
         if !fresh.owns_gpx() {
             return Err(format!("{} belongs to another ride.", fresh.gpx().display()));
         }
@@ -597,7 +593,7 @@ fn run_ride(
     } else {
         PathBuf::from("exports").join(format!("{prefix}-{}.gpx", now.file_stamp()))
     };
-    if path.extension().and_then(|e| e.to_str()) == Some("spin") {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("spin")) {
         return Err("--output cannot end in .spin; that name is kept for the ride journal.".into());
     }
     let journal_path = saved.as_ref().map(|j| j.path.clone()).unwrap_or_else(|| path.with_extension("spin"));
@@ -612,15 +608,14 @@ fn run_ride(
         let mut r = j.ride();
         r.speed = 0.0;
         let start = j.start()?;
-        let mut gpx_log = GpxLog::create(path.clone(), j.name(), args.demo, start, true)?;
-        journal::replay(j, &route, &mut gpx_log)?;
-        let rec = JournalWriter::resume(journal_path.clone())?;
+        let mut gpx_log = j.rebuild_gpx(&route)?;
+        let rec = JournalWriter::resume(j)?;
         gpx_log.new_segment = true;
         let last_ts = j.samples.last().map(|s| start.add_secs(s.wall + 1.0)).unwrap_or(start);
         let orig = if now > last_ts { now } else { last_ts };
         (r, gpx_log, rec, orig)
     } else {
-        let gpx_log = GpxLog::create(path.clone(), &ride_name, args.demo, now, false)?;
+        let gpx_log = GpxLog::create(path.clone(), &ride_name, args.demo, now)?;
         let smap = settings_map(
             &args.route,
             &route.name,
@@ -700,7 +695,8 @@ fn run_ride(
         if let Some(parent) = out_path.parent() {
             journal::sync_dir(parent);
         }
-        let _ = std::fs::remove_file(&journal_path);
+        std::fs::remove_file(&journal_path)
+            .map_err(|e| format!("GPX saved, but cannot remove {}: {e}", journal_path.display()))?;
     }
     if count > 0 {
         let summary =
@@ -844,7 +840,7 @@ fn run_terminal_loop(
     };
 
     if last_time.is_some() && ride.elapsed > last_sample + 0.001 {
-        let _ = record(prev_tick, ride, log, recorder, &mut last_sample, &mut last_time);
+        record(prev_tick, ride, log, recorder, &mut last_sample, &mut last_time)?;
     }
     result
 }

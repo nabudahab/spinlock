@@ -170,7 +170,7 @@ fn ride_over(ui: &mut Ui, done: &RideDone, demo: bool) {
         });
         let (title, detail) = match sent {
             Some(Ok(url)) => ("On Strava", format!("{summary}. {url}")),
-            Some(Err(problem)) => ("Strava upload failed", problem),
+            Some(Err(problem)) => ("Check Strava", problem),
             None => ("Ride saved", format!("{summary}. Not confirmed on Strava. Its GPX file is {file}")),
         };
         ui.notice(title, &detail, "Continue");
@@ -186,7 +186,10 @@ impl Garage {
         if !workouts.contains(&args.workout) {
             workouts.push(args.workout.clone());
         }
-        let settings = config::load().unwrap_or_default();
+        let settings = config::load()?;
+        if args.ftp.is_some_and(|ftp| !(1..=MAX_WATTS).contains(&ftp)) {
+            return Err(format!("--ftp must be between 1 and {MAX_WATTS} W."));
+        }
         let ftp = args.ftp.or(settings.ftp).unwrap_or(200);
         let known = settings.trainer.map(|t| (recall(t, "trainer"), settings.strap.map(|s| recall(s, "heart-rate"))));
         let at = PLACES.iter().position(|p| p.key == args.route).unwrap_or(0);
@@ -390,18 +393,20 @@ impl Garage {
                 Some(Input::Press(Btn::NewSeed)) => self.reseed(random_seed())?,
                 Some(Input::Press(Btn::Courses) | Input::Key(KeyCode::Escape)) => self.choose = true,
                 Some(Input::Press(Btn::PrevCourse) | Input::Key(KeyCode::ArrowLeft)) => {
+                    typing = None;
                     self.choose_course((self.at + PLACES.len() - 1) % PLACES.len())?;
                 }
                 Some(Input::Press(Btn::NextCourse) | Input::Key(KeyCode::ArrowRight)) => {
+                    typing = None;
                     self.choose_course((self.at + 1) % PLACES.len())?;
                 }
                 Some(Input::Press(Btn::Workout)) => {
                     let at = self.workouts.iter().position(|w| *w == self.args.workout).unwrap_or(0);
                     self.args.workout = self.workouts[(at + 1) % self.workouts.len()].clone();
                 }
-                Some(Input::Press(Btn::FtpDown)) => self.ftp = (self.ftp - 5).max(5),
+                Some(Input::Press(Btn::FtpDown)) => self.ftp = (self.ftp - 5).max(1),
                 Some(Input::Press(Btn::FtpUp)) => self.ftp = (self.ftp + 5).min(MAX_WATTS),
-                Some(Input::Press(Btn::Sensors)) => self.sensors(ui),
+                Some(Input::Press(Btn::SensorReadings | Btn::Sensors)) => self.sensors(ui),
                 Some(Input::Press(Btn::Resume)) => resume = true,
                 Some(Input::Press(Btn::Start)) => return Ok(Some(self.start(None))),
                 _ => {}
@@ -466,7 +471,6 @@ impl Garage {
         args.gui = true;
         args.seed = Some(self.seed);
         args.demo = link.is_none();
-        args.ftp = None;
         if args.workout.is_some() && saved.is_none() {
             args.ftp = Some(self.ftp);
             if let Ok(mut settings) = config::load() {
@@ -510,7 +514,7 @@ impl Garage {
         }
 
         // Trainer and heart rate open the same screen, so they are one button.
-        let lit = ui.hotspot(Btn::Sensors, [4, h - 68, w - 104, 22]);
+        let lit = ui.hotspot(Btn::SensorReadings, [4, h - 68, w - 104, 22]);
         let (watts, cadence, bpm) = self.link.as_ref().map_or((None, None, None), |l| l.trainer.telemetry());
         let number = |v: Option<f64>| v.map_or("--".to_string(), |v| format!("{v:.0}"));
         let (trainer, live, strap, pulse) = match (&self.link, &self.known) {

@@ -80,6 +80,14 @@ impl Timestamp {
         let m: u32 = d.next().and_then(|x| x.parse().ok()).ok_or("invalid month")?;
         let day: u32 = d.next().and_then(|x| x.parse().ok()).ok_or("invalid day")?;
 
+        if d.next().is_some() || !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+            return Err("invalid calendar date".into());
+        }
+        let days = days_from_civil(y, m, day);
+        if civil_from_days(days) != (y, m, day) {
+            return Err("invalid calendar date".into());
+        }
+
         let (time_part, offset_secs): (&str, i64) = if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
             (t, 0)
         } else if let Some(idx) = rest.rfind(['+', '-']) {
@@ -89,6 +97,9 @@ impl Timestamp {
             let (oh, om) = off.split_once(':').ok_or("invalid timezone offset")?;
             let oh: i64 = oh.parse().map_err(|_| "invalid offset hour")?;
             let om: i64 = om.parse().map_err(|_| "invalid offset minute")?;
+            if !(0..24).contains(&oh) || !(0..60).contains(&om) {
+                return Err("invalid timezone offset".into());
+            }
             (t, sign * (oh * 3600 + om * 60))
         } else {
             (rest, 0)
@@ -99,6 +110,12 @@ impl Timestamp {
         let hh: i64 = t.next().and_then(|x| x.parse().ok()).ok_or("invalid hour")?;
         let mm: i64 = t.next().and_then(|x| x.parse().ok()).ok_or("invalid minute")?;
         let ss: i64 = t.next().and_then(|x| x.parse().ok()).ok_or("invalid second")?;
+        if t.next().is_some() || !(0..24).contains(&hh) || !(0..60).contains(&mm) || !(0..60).contains(&ss) {
+            return Err("invalid time of day".into());
+        }
+        if time_part.ends_with('.') || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid fractional seconds".into());
+        }
         let ms: i64 = if frac.is_empty() {
             0
         } else {
@@ -108,7 +125,6 @@ impl Timestamp {
             }
             padded.parse().map_err(|_| "invalid fractional seconds")?
         };
-        let days = days_from_civil(y, m, day);
         let secs = days * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs;
         Ok(Self { millis: secs * 1000 + ms })
     }
@@ -140,6 +156,17 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_dates_and_out_of_range_fields() {
+        assert!(Timestamp::parse_iso("2024-02-29T23:59:59Z").is_ok());
+        for invalid in [
+            "2026-02-29T12:00:00Z", "2026-03-00T12:00:00Z", "2026-12-01T00:60:00Z",
+            "2026-12-01T00:00:00.123badZ", "2026-12-01T00:00:00+9223372036854775807:00",
+        ] {
+            assert!(Timestamp::parse_iso(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn iso_round_trip() {

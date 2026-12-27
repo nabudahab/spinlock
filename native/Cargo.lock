@@ -1772,6 +1772,7 @@ dependencies = [
  "btleplug",
  "dbus",
  "futures-lite",
+ "getrandom",
  "libc",
  "miniz_oxide",
  "softbuffer",

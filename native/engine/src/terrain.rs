@@ -40,11 +40,14 @@ impl Route {
         if points.len() < 2 {
             return Err("a route needs at least two points".into());
         }
+        if points.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("route points must be finite".into());
+        }
+        if points[0][0] != 0.0 || points.windows(2).any(|pair| pair[1][0] <= pair[0][0]) {
+            return Err("route distances must increase from zero".into());
+        }
         let distances: Vec<f64> = points.iter().map(|p| p[0]).collect();
         let length = *distances.last().unwrap();
-        if !(length > 0.0) {
-            return Err("a route needs a positive length".into());
-        }
         let mut ascent = vec![0.0];
         for w in points.windows(2) {
             let last = *ascent.last().unwrap();
@@ -97,23 +100,28 @@ pub fn make_route(data: &Path, kind: &str, seed: i64) -> Result<Route, String> {
     if kind != "random" {
         let name = COURSES.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n).ok_or(format!("Unknown route: {kind}"))?;
         let text = read_table(data, kind)?;
-        let mut points = Vec::new();
-        for line in text.lines().skip(1) {
-            let line = line.trim_end_matches('\r');
-            if line.is_empty() {
-                continue;
-            }
-            let mut p = [0.0; 4];
-            for (i, field) in line.split(',').take(4).enumerate() {
-                p[i] = field.trim().parse::<f64>().map_err(|e| format!("{kind}.csv: {e}"))?;
-            }
-            points.push(p);
-        }
-        let mut route = Route::new(name, points)?;
+        let mut route = parse_route(name, &text).map_err(|e| format!("{kind}.csv: {e}"))?;
         route.scenery = Some(load_scenery(data, kind, route.length)?);
         return Ok(route);
     }
     random(seed)
+}
+
+fn parse_route(name: &str, text: &str) -> Result<Route, String> {
+    let mut points = Vec::new();
+    for (i, line) in text.lines().enumerate().skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(',');
+        let mut point = [0.0; 4];
+        for value in &mut point {
+            let field = fields.next().ok_or_else(|| format!("line {}: incomplete point", i + 1))?;
+            *value = field.trim().parse::<f64>().map_err(|e| format!("line {}: {e}", i + 1))?;
+        }
+        points.push(point);
+    }
+    Route::new(name, points)
 }
 
 fn lerp2(a: (f64, f64), b: (f64, f64), f: f64) -> (f64, f64) {
@@ -203,7 +211,7 @@ pub fn advance(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64) 
 /// Integrate forward speed / distance with an explicit drag area `cda` in m² (`terrain.advance`).
 pub fn advance_with_cda(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, dt: f64, cda: f64) -> (f64, f64) {
     let mut speed = fmax(0.0, speed_mps);
-    if dt <= 0.0 {
+    if !dt.is_finite() || dt <= 0.0 || dt - 0.1 == dt || !mass_kg.is_finite() || mass_kg <= 0.0 {
         return (speed, 0.0);
     }
     let angle = grade.atan();
@@ -254,6 +262,14 @@ pub fn advance_with_cda(speed_mps: f64, power_w: f64, grade: f64, mass_kg: f64, 
 #[cfg(test)]
 mod tests {
     use super::{advance, advance_with_cda, make_route, COURSES};
+
+    #[test]
+    fn malformed_course_points_are_rejected() {
+        for row in ["10,40,-87", "10,40,-87,NaN", "inf,40,-87,100", "0,40,-87,100", "-1,40,-87,100"] {
+            let csv = format!("distance_m,lat,lon,elevation_m\n0,40,-87,100\n{row}\n20,40,-87,100");
+            assert!(super::parse_route("bad", &csv).is_err(), "{row}");
+        }
+    }
 
     #[test]
     fn steep_climb_does_not_stall_and_reaches_equilibrium() {
