@@ -86,6 +86,9 @@ uploads, and Bluetooth parsing.
 `linux-arm64`, `windows-x86_64`, `macos-arm64`, and `macos-x86_64`. Pushing a tag such as `v0.2.0`
 publishes the five archives as a GitHub release using `native/release/README.md` as the notes.
 
+`.github/workflows/retry.yml` restarts jobs that GitHub cancelled because no machine was free, up to
+7 attempts in total. Runs with a test or build failure are not restarted.
+
 ## Engine arithmetic notes
 
 `engine/` preserves CPython-compatible arithmetic (`pymath.rs`, `pyrandom.rs`) so deterministic

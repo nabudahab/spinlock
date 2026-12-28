@@ -1,0 +1,45 @@
+name: Retry without a runner
+
+# GitHub cancels a job after 15 minutes when it has no machine free to run it, most often a Mac.
+# This restarts those jobs, up to 7 attempts in total. A run with any other failure is left alone.
+on:
+  workflow_run:
+    workflows: [Release, iOS, iOS graphics review]
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: retry-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Restart jobs that never got a machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          while true; do
+            # A failed API call leaves these empty and is tried again after the pause.
+            state=$(gh api "repos/$GH_REPO/actions/runs/$RUN" -q '"\(.status) \(.conclusion) \(.run_attempt)"') || state=""
+            read -r status conclusion attempt <<< "$state"
+            if [ "$status" = completed ]; then
+              echo "Attempt $attempt: $conclusion"
+              [ "$conclusion" = failure ] || exit 0
+              # Jobs that did not pass, except those that were cancelled before any machine took them.
+              real=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" -q '.jobs[]
+                | select(.conclusion != "success" and .conclusion != "skipped")
+                | select((.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0) | not)
+                | .name') || { sleep 60; continue; }
+              if [ -n "$real" ]; then echo "Failed on a machine, not restarting: $real"; exit 0; fi
+              if [ "$attempt" -ge 7 ]; then echo "No machine after $attempt attempts"; exit 1; fi
+              gh run rerun "$RUN" --failed || true
+            fi
+            sleep 60
+          done
