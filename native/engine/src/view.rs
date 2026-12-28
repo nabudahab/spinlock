@@ -5,6 +5,17 @@ use crate::terrain::Route;
 
 pub const NEAR: f64 = 12.0;
 pub const FAR: f64 = 720.0;
+/// Leave room between rider and camera for branches to pass the screen edges.
+pub const TREE_BACK: f64 = 8.0;
+
+pub fn smooth(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn tree_opacity(ahead: f64) -> f64 {
+    smooth(((TREE_BACK + ahead) / 3.0).min((FAR - ahead) / (FAR * 0.12)))
+}
 /// How much steeper than life a slope is drawn.
 const STEEPEN: f64 = 9.0;
 /// How far a building stands up against that slope: 1 keeps its floors dead level on screen, on a tall base.
@@ -73,6 +84,12 @@ impl<'a> RoadView<'a> {
         let lift = self.height as f64 * 0.36 * (STEEPEN * grade).tanh();
         let y = (self.level - lift) * (1.0 - t) + (self.height - 1) as f64 * t;
         (t, y, elev)
+    }
+
+    /// Light each crown from the bearing of the road where it grows. The pattern of
+    /// sunlit leaves stays attached to the tree as it passes the sun on screen.
+    pub fn tree_lit_left(&self, ahead: f64) -> bool {
+        (heading(self.route, self.distance + ahead) - std::f64::consts::TAU / 30.0).sin() > 0.0
     }
 
     /// The road's elevation this far ahead.

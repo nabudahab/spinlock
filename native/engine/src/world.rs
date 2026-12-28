@@ -17,10 +17,10 @@ use crate::pymath::*;
 use crate::scenery::{
     Beyond, Canopy, Cover, Landmark, Low, Paint, Plan, PlanKind, PlanThing, Poles, Road, Scenery, Section, Side,
 };
-use crate::sprites::{draw_tree, paint, Brush, Painter, TreeKind, CAR_TONES};
+use crate::sprites::{draw_tree_faded, paint, Brush, Painter, TreeKind, CAR_TONES};
 use crate::terrain::Route;
 use crate::texture::Texture;
-use crate::view::{heading, RoadView, FAR, NEAR};
+use crate::view::{heading, tree_opacity, RoadView, FAR, NEAR, TREE_BACK};
 
 pub const SLABS: [f64; 31] = [
     -8.0, 0.0, 1.6, 3.4, 5.4, 7.6, 10.0, 13.0, 16.5, 20.5, 25.0, 30.0, 36.0, 43.0, 51.0, 60.0, 70.0, 82.0, 96.0, 112.0, 130.0,
@@ -1039,11 +1039,15 @@ impl<'a> World<'a> {
             spread: 4.4 * scale,
             wires: HashMap::new(),
             marks: scene
-                .landmarks_ahead(distance, view.far, 12.0)
+                .landmarks_ahead(distance, view.far + 24.0, 32.0)
                 .into_iter()
                 .filter(|(_, mark)| !planned(plan, scene.length, mark.distance as f64))
                 .collect(),
-            sections: scene.spans(distance, view.far),
+            sections: scene
+                .spans(distance + SLABS[0], view.far - SLABS[0])
+                .into_iter()
+                .map(|(start, end, section)| (start + SLABS[0], end + SLABS[0], section))
+                .collect(),
             fronts: HashMap::new(),
             fronted: Vec::new(),
             spans: Vec::new(),
@@ -1919,9 +1923,7 @@ impl<'a> World<'a> {
         }
         // Continuous walls, cut into slabs that sort among the other sprites.
         // Walls start a little behind the rider, or the corner of the eye would see round them.
-        let mut runs = vec![(SLABS[0], 0.0, self.sections[0].2)];
-        runs.extend(self.sections.iter().copied());
-        for &(start, end, section) in &runs {
+        for &(start, end, section) in &self.sections {
             let width = road_width(section.road);
             for (k, side) in [(0usize, -1i64), (1, 1)] {
                 for (kind, offset, height) in self.walls(section, k) {
@@ -1929,12 +1931,6 @@ impl<'a> World<'a> {
                         let (near, beyond) = (pair[0], pair[1]);
                         let (a, b) = (fmax(start, near), fmin(fmin(end, beyond), far));
                         if b - a <= 1e-6 {
-                            continue;
-                        }
-                        if kind == Wall::Woods {
-                            let centre = (a + b) / 2.0;
-                            let back = if gaps[gi(side)].iter().any(|&(lo, hi)| lo < centre && centre < hi) { 18.0 } else { 0.0 };
-                            out.push((b, Scene::Slab { kind, side, offset: offset + back, height, near: a, far: b, width }));
                             continue;
                         }
                         let mut pieces = vec![(a, b)];
@@ -1946,6 +1942,11 @@ impl<'a> World<'a> {
                                 } else {
                                     if lo > pa {
                                         nxt.push((pa, lo));
+                                    }
+                                    if kind == Wall::Woods {
+                                        let near = pa.max(lo);
+                                        let far = pb.min(hi);
+                                        out.push((far, Scene::Slab { kind, side, offset: offset + 18.0, height, near, far, width }));
                                     }
                                     if hi < pb {
                                         nxt.push((hi, pb));
@@ -1967,7 +1968,7 @@ impl<'a> World<'a> {
         // storefronts begins, or starts again across a side street, so does the side of its first building.
         for pair in self.sections.windows(2) {
             let (before, (start, _, section)) = (pair[0].2, pair[1]);
-            if !(0.5 < start && start < far) {
+            if !(SLABS[0] < start && start < far) {
                 continue;
             }
             for (k, side) in [(0usize, -1i64), (1, 1)] {
@@ -1982,7 +1983,7 @@ impl<'a> World<'a> {
         for (gindex, side) in [(0usize, -1i64), (1, 1)] {
             let spans = &gaps[gindex];
             for &(_, hi) in spans {
-                if !(0.5 < hi && hi < far) || spans.iter().any(|&(p, q)| p < hi && hi < q) {
+                if !(SLABS[0] < hi && hi < far) || spans.iter().any(|&(p, q)| p < hi && hi < q) {
                     continue;
                 }
                 let section = self.section(hi);
@@ -2102,14 +2103,14 @@ impl<'a> World<'a> {
         let station = fmod_py(self.d, length);
         let spacing = 6.0;
         for start in [station, station - length, station + length] {
-            let first = 0i64.max(((start - 4.5) / spacing).floor() as i64);
+            let first = 0i64.max(((start - TREE_BACK - 5.0) / spacing).floor() as i64);
             let last = ((length / spacing).ceil() as i64).min(((start + far) / spacing).floor() as i64 + 1);
             for i in first..last {
                 for (k, side) in [(0usize, -1i64), (1, 1)] {
                     let seed = hash2(i, side + 7);
                     let at = i as f64 * spacing + imod(seed, 6) as f64;
                     let ahead = at - start;
-                    if !(-4.0 < ahead && ahead <= far) || at >= length || self.planned(at) {
+                    if !(-TREE_BACK < ahead && ahead <= far) || at >= length || self.planned(at) {
                         continue;
                     }
                     let section = self.scene.at(at);
@@ -2118,9 +2119,8 @@ impl<'a> World<'a> {
                     let urban = matches!(section.road, Road::Street | Road::Avenue | Road::Brick);
                     let thing = |painter, offset, seed| Scene::Thing { painter, side, offset, seed };
                     if section.bridge {
-                        if ahead > 0.5
-                            && ((imod(seed, 5) == 0 && (urban || section.road == Road::Path))
-                                || (section.road == Road::Highway && imod(seed, 9) == 0))
+                        if (imod(seed, 5) == 0 && (urban || section.road == Road::Path))
+                            || (section.road == Road::Highway && imod(seed, 9) == 0)
                         {
                             out.push((ahead, thing(Painter::Lamp, 0.2, 0))); // town and pedestrian bridges are lit
                         }
@@ -2157,25 +2157,25 @@ impl<'a> World<'a> {
                         if !self.blocked_decor(ahead, side, off) {
                             out.push((ahead, tree(off, TreeKind::Bush)));
                         }
-                    } else if ahead > 0.5 && cover == Cover::Hay && imod(seed, 9) == 0 {
+                    } else if cover == Cover::Hay && imod(seed, 9) == 0 {
                         let off = spec.edge + 4.0 + imod(seed >> 3, 40) as f64;
                         if !self.blocked_decor(ahead, side, off) {
                             out.push((ahead, thing(Painter::Bale, off, 0)));
                         }
-                    } else if ahead > 0.5 && cover == Cover::Pasture && imod(seed, 13) == 0 {
+                    } else if cover == Cover::Pasture && imod(seed, 13) == 0 {
                         let off = spec.edge + 5.0 + imod(seed >> 3, 30) as f64;
                         if !self.blocked_decor(ahead, side, off) {
                             out.push((ahead, thing(Painter::Cow, off, seed)));
                         }
-                    } else if ahead > 0.5 && cover == Cover::Cemetery && imod(seed, 2) == 0 {
+                    } else if cover == Cover::Cemetery && imod(seed, 2) == 0 {
                         out.push((ahead, thing(Painter::Stone, spec.edge + 2.0 + imod(seed >> 3, 22) as f64, seed)));
-                    } else if ahead > 0.5 && cover == Cover::Lot && imod(seed, 2) == 0 {
+                    } else if cover == Cover::Lot && imod(seed, 2) == 0 {
                         out.push((ahead, thing(Painter::Car, spec.edge + 3.0 + imod(seed >> 3, 4) as f64 * 5.5, seed)));
                     }
                     if urban && matches!(cover, Cover::Shops | Cover::Yards | Cover::Campus) {
-                        if ahead > 0.5 && imod(seed, 5) == 1 && cover != Cover::Campus && !self.near_crossing(ahead) {
+                        if imod(seed, 5) == 1 && cover != Cover::Campus && !self.near_crossing(ahead) {
                             out.push((ahead, thing(Painter::Car, -1.3, seed)));
-                        } else if ahead > 0.5 && imod(seed, 7) == 3 {
+                        } else if imod(seed, 7) == 3 {
                             out.push((ahead, thing(Painter::Lamp, 1.0, 0)));
                         } else if imod(seed, 6) == 2 && cover == Cover::Shops && !self.blocked_decor(ahead, side, 1.8) {
                             out.push((ahead, tree(1.8, TreeKind::Street)));
@@ -2290,7 +2290,7 @@ impl<'a> World<'a> {
                 ));
             }
         }
-        for thing in &plan.things[bisect_left(&plan.thing_stations, start - 4.0)..] {
+        for thing in &plan.things[bisect_left(&plan.thing_stations, start - TREE_BACK)..] {
             let ahead = thing.station - start;
             if ahead > far {
                 break;
@@ -2299,7 +2299,8 @@ impl<'a> World<'a> {
                 PlanKind::Tree(kind) => {
                     out.push((ahead, Scene::PlanTree { right: thing.right, seed: thing.variant, kind, size: thing.size }));
                 }
-                _ => out.push((ahead, Scene::PlanThing { thing })),
+                _ if ahead > -4.0 => out.push((ahead, Scene::PlanThing { thing })),
+                _ => {}
             }
         }
     }
@@ -2333,7 +2334,7 @@ impl<'a> World<'a> {
             return;
         }
         match *payload {
-            Scene::Tree { seed, kind, .. } => draw_tree(pb, x, y, m, kind, seed, haze(t), self.geo.lit_left(x, self.sun_x)),
+            Scene::Tree { seed, kind, .. } => draw_tree_faded(pb, x, y, m, kind, seed, haze(t), self.view.tree_lit_left(ahead), tree_opacity(ahead)),
             Scene::Pole { gap, .. } => self.pole(pb, x, y, m, level, ahead, side, gap),
             Scene::Thing { painter, seed, .. } => paint(painter, &mut Brush::new(pb, x, y, m, level).sun(self.geo.lit_left(x, self.sun_x)), seed, side),
             _ => unreachable!(),
@@ -2395,9 +2396,6 @@ impl<'a> World<'a> {
             let base = round_i(base_f);
             let top = round_i(base_f - tall * px_per_m);
             let n = 1i64.max(base - top + 1);
-            if n > 400 {
-                continue;
-            }
             let v = imod(cell, repeat);
             let (paint, floors) = front.unwrap_or((None, 0));
             let (tall_px, first) = (tall * px_per_m + 1.0, top.max(0));
@@ -2579,7 +2577,7 @@ impl<'a> World<'a> {
         let base = round_i(base_f);
         let top = round_i(base_f - tall * px_per_m);
         let n = base - top + 1;
-        if !(2 <= n && n <= 400) {
+        if n < 2 {
             return;
         }
         let wall = paint.unwrap_or(FACADES[imod(b, 8) as usize]);
@@ -2739,7 +2737,7 @@ impl<'a> World<'a> {
             Scene::PlanTree { right, seed, kind, size } => {
                 let x = self.plan_x(t, right);
                 if !(x < -40.0 * m - 4.0 || x > self.w as f64 + 40.0 * m + 4.0) {
-                    draw_tree(pb, x, y, m * size as f64 / 100.0, kind, seed, haze(t), self.geo.lit_left(x, self.sun_x));
+                    draw_tree_faded(pb, x, y, m * size as f64 / 100.0, kind, seed, haze(t), self.view.tree_lit_left(ahead), tree_opacity(ahead));
                 }
                 return;
             }
@@ -2881,7 +2879,12 @@ impl<'a> World<'a> {
             return;
         }
         {
-            let mut brush = Brush::new(pb, x, base, m * scale, level).sun(self.geo.lit_left(x, self.sun_x));
+            let sun_left = if matches!(painter, Painter::LoneTree | Painter::Orchard | Painter::Cemetery) {
+                self.view.tree_lit_left(ahead)
+            } else {
+                self.geo.lit_left(x, self.sun_x)
+            };
+            let mut brush = Brush::new(pb, x, base, m * scale, level).sun(sun_left);
             brush.walls = colour(&mark.walls);
             brush.roof = colour(&mark.roof);
             brush.size = &mark.size;

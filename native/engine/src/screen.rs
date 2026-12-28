@@ -7,9 +7,9 @@ use crate::color::{mix, rgb, Rgb};
 use crate::pixels::{Canvas, ColorMode, PixelBuffer, SKY_MID};
 use crate::pymath::*;
 use crate::ride::Ride;
-use crate::sprites::{draw_tree, TreeKind};
+use crate::sprites::{draw_tree_faded, TreeKind};
 use crate::terrain::{Position, Route};
-use crate::view::{RoadView, NEAR};
+use crate::view::{tree_opacity, RoadView, NEAR, TREE_BACK};
 use crate::workout::{StepView, Workout};
 use crate::world::{haze, road_width, Geometry, Scene, World};
 
@@ -619,13 +619,13 @@ pub(crate) fn render_scene(
     } else {
         let spacing = 14i64;
         let mut n = trunc_i((d + horizon) / spacing as f64);
-        let stop = floordiv_py(d - 4.0, spacing as f64) as i64;
+        let stop = floordiv_py(d - TREE_BACK, spacing as f64) as i64;
         while n > stop {
             let ahead = (n * spacing) as f64 - d;
             let seed = hash2(n, 7);
             n -= 1;
             // Trees stay until the camera has all but passed them.
-            if ahead <= -4.0 {
+            if ahead <= -TREE_BACK {
                 continue;
             }
             if imod(seed, 5) == 0 {
@@ -696,7 +696,7 @@ pub(crate) fn render_scene(
             Sprite::Tree { side, is_oak, offset, seed } => {
                 let tx = mid + *side as f64 * (wide + offset * t * 3.0 + 2.5);
                 let kind = if *is_oak { TreeKind::Oak } else { TreeKind::Pine };
-                draw_tree(&mut pb, tx, y, t * tree_scale, kind, *seed, haze(t), geo.lit_left(tx, sun_x as f64));
+                draw_tree_faded(&mut pb, tx, y, t * tree_scale, kind, *seed, haze(t), road_view.tree_lit_left(ahead), tree_opacity(ahead));
             }
             Sprite::Post(side) => {
                 let px = round_i(mid + *side as f64 * (wide + 2.0 + t * 2.0));

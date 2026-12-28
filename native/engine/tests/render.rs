@@ -216,6 +216,21 @@ fn trees_hold_still_as_the_rider_comes_closer() {
 }
 
 #[test]
+fn passing_a_tree_or_shop_does_not_drop_a_visible_slice_of_the_scene() {
+    // Straddle the roadside crowns and the corner of Jackson and Perry in Attica.
+    for (course, at) in [("sugar-crash", 6008.0), ("random", 102.0), ("nicotine", 29700.5)] {
+        let route = make_route(&data(), course, 425).unwrap();
+        let frame = |d| spinlock_engine::render_scaled_landscape(&route, &ride(d), None, false, 960, 300, None, 4).0;
+        let before = frame(at - 0.001);
+        let after = frame(at + 0.001);
+        let changed = before.px.iter().zip(&after.px).filter(|(a, b)| {
+            u16::from(a.0.abs_diff(b.0)) + u16::from(a.1.abs_diff(b.1)) + u16::from(a.2.abs_diff(b.2)) >= 75
+        }).count();
+        assert!(changed < before.px.len() / 100, "{course} at {at} m changed {changed} pixels in two millimetres");
+    }
+}
+
+#[test]
 fn no_bend_makes_the_view_jump() {
     // From one frame to the next at 8 m/s, neither the road under the rider nor its far end moves by more than a
     // hundredth of the page. The longest two courses turn back on the spot near their ends.
