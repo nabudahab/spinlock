@@ -1385,7 +1385,7 @@ impl<'a> World<'a> {
             let m = spread * t;
             let mid = self.geo.middle(t);
             if let Some(plan) = self.plan.filter(|_| self.planned(z)) {
-                self.plan_row(pb, plan, py, t, ahead, beyond, level, mid, m);
+                self.plan_row(pb, plan, py, ahead, span, level, mid, m);
                 continue;
             }
             let (left, right);
@@ -1653,70 +1653,40 @@ impl<'a> World<'a> {
 
     /// One screen row of a ground plan: runs of surface, measured from the plan's centre line.
     #[allow(clippy::too_many_arguments)]
-    fn plan_row(&self, pb: &mut PixelBuffer, plan: &Plan, py: i64, t: f64, ahead: f64, beyond: f64, level: i64, mid: f64, m: f64) {
-        let w = self.w;
+    fn plan_row(&self, pb: &mut PixelBuffer, plan: &Plan, py: i64, ahead: f64, span: f64, level: i64, mid: f64, m: f64) {
         let station = plan.station(self.d + ahead, self.scene.length);
-        let span = beyond - ahead; // metres of ride this row of pixels covers: the further, the coarser the copy
-        let depth = if span < 1.0 {
-            0
-        } else if span < 4.0 {
-            1
-        } else if span < 16.0 {
-            2
-        } else {
-            3
-        };
-        let mut slid = Vec::new();
-        let (ends, codes) = plan.edges(depth, station, &mut slid);
         let origin = mid - m * self.offset;
-        let mut at = w.min(0i64.max(trunc_i(origin - m * plan.levels[depth].half)));
-        if at > 0 {
-            self.plan_fill(pb, py, 0, at, PLAN_LAWN, station, span, origin, m, level, t);
-        }
-        let mut before: Option<u8> = None;
-        let kerb = if t > 0.1 { Some(tint(shade(PLAN_GROUND[PLAN_LAWN as usize].2, 0.28), level)) } else { None };
-        let soft = |code: u8| matches!(code, PLAN_FLOWERS | PLAN_SHRUBS | PLAN_MULCH);
-        for (index, &code) in codes.iter().enumerate() {
-            let end = w.min(0i64.max(trunc_i(origin + m * ends[index])));
-            if end > at {
-                self.plan_fill(pb, py, at, end, code, station, span, origin, m, level, t);
-                // A dark edge where lawn meets paving.
-                if let (Some(kerb), Some(before)) = (kerb, before) {
-                    if at > 0 && (code == PLAN_LAWN) != (before == PLAN_LAWN) && !soft(code) && !soft(before) {
-                        pb.put(if code == PLAN_LAWN { at } else { at - 1 }, py, kerb);
-                    }
+        // Blend neighbouring copies of the plan as the projected row grows through each sampling interval.
+        let limits = [1.0, 4.0, 16.0];
+        let depth = limits.partition_point(|&limit| span >= limit * 1.5);
+        self.plan_surface(pb, plan, depth, py, station, span, level, origin, m);
+        if let Some(limit) = limits.get(depth) {
+            let blend = smooth(span / limit - 0.5);
+            if blend > 0.0 {
+                let start = pb.idx(0, py);
+                let row = start..start + self.w as usize;
+                let fine = pb.px[row.clone()].to_vec();
+                self.plan_surface(pb, plan, depth + 1, py, station, span, level, origin, m);
+                for (pixel, near) in pb.px[row].iter_mut().zip(fine) {
+                    *pixel = mix(near, *pixel, blend);
                 }
-                at = end;
             }
-            before = Some(code);
-        }
-        if at < w {
-            self.plan_fill(pb, py, at, w, PLAN_LAWN, station, span, origin, m, level, t);
         }
         for mark in plan.marks_at(station) {
             let tone = tint(if mark.yellow { YELLOW_PAINT } else { WHITE_PAINT }, level);
-            let faint = if mark.width * m < 0.7 { 0.45 } else { 0.9 }; // thinner than a pixel
             let mut stroke = |from: f64, to: f64, alpha: f64| {
-                let (a, b) = (origin + m * from, origin + m * to);
-                let a = trunc_i(fmin(fmax(a, -1.0), w as f64));
-                for x in a.max(0)..trunc_i(fmin(fmax(b, 0.0), w as f64)).max(a + 1).min(w) {
-                    pb.blend_px(x, py, tone, alpha);
-                }
+                pb.stroke(py, origin + m * from, origin + m * to, tone, alpha);
             };
             if matches!(mark.paint, Paint::Zebra | Paint::Ladder) {
                 let (left, right) = (fmin(mark.d0, mark.d1), fmax(mark.d0, mark.d1));
                 if mark.paint == Paint::Ladder {
-                    if span > 0.8 {
-                        stroke(left, right, 0.45);
-                    } else if imod(trunc_i(station / 0.6 + 4096.0), 2) == 0 {
-                        stroke(left, right, 0.9);
-                    }
-                } else if m < 1.8 {
-                    stroke(left, right, 0.45);
+                    stroke(left, right, 0.9 * dash(station, span, 0.6, 1.2));
                 } else {
+                    let contrast = contrast(m * 0.6);
+                    stroke(left, right, 0.45 * (1.0 - contrast));
                     let mut at = left + 0.3;
-                    while at + 0.6 <= right {
-                        stroke(at, at + 0.6, 0.9);
+                    while at + 0.6 <= right && contrast > 0.0 {
+                        stroke(at, at + 0.6, 0.9 * contrast);
                         at += 1.2;
                     }
                 }
@@ -1724,45 +1694,67 @@ impl<'a> World<'a> {
             }
             let middle = mark.d0 + (mark.d1 - mark.d0) * (station - mark.s0) / fmax(0.01, mark.s1 - mark.s0);
             let half = mark.width / 2.0;
-            // Far off, a line that cuts across the view would break into loose dots.
-            if m < 2.5 && (mark.d1 - mark.d0).abs() > 0.15 * (mark.s1 - mark.s0).abs() {
-                continue;
-            }
+            let slope = (mark.d1 - mark.d0).abs() / (mark.s1 - mark.s0).abs().max(0.01);
+            let alpha = 0.9 * contrast(1.0 / (slope * span));
             match mark.paint {
-                Paint::Dash if span < 3.0 => {
-                    if fmod_py(station, 9.0) < 3.0 {
-                        stroke(middle - half, middle + half, faint);
-                    }
+                Paint::Dash => stroke(middle - half, middle + half, alpha * dash(station, span, 3.0, 9.0)),
+                Paint::Double => {
+                    stroke(middle - 0.22, middle - 0.22 + mark.width, alpha);
+                    stroke(middle + 0.22 - mark.width, middle + 0.22, alpha);
                 }
-                Paint::Dash => stroke(middle - half, middle + half, faint * 0.4),
-                Paint::Double if m * 0.3 >= 2.0 => {
-                    stroke(middle - 0.22, middle - 0.22 + mark.width, faint);
-                    stroke(middle + 0.22 - mark.width, middle + 0.22, faint);
-                }
-                Paint::Double => stroke(middle - 0.12, middle + 0.12, 0.85),
-                _ => stroke(middle - half, middle + half, faint),
+                _ => stroke(middle - half, middle + half, alpha),
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plan_fill(&self, pb: &mut PixelBuffer, py: i64, a: i64, b: i64, code: u8, station: f64, span: f64, origin: f64, m: f64, level: i64, t: f64) {
+    fn plan_surface(&self, pb: &mut PixelBuffer, plan: &Plan, depth: usize, py: i64, station: f64, span: f64, level: i64, origin: f64, m: f64) {
+        let w = self.w;
+        let mut slid = Vec::new();
+        let (ends, codes) = plan.edges(depth, station, &mut slid);
+        let mut at = w.min(0i64.max(trunc_i(origin - m * plan.levels[depth].half)));
+        if at > 0 {
+            self.plan_fill(pb, py, 0, at, PLAN_LAWN, station, span, origin, m, level);
+        }
+        let mut before: Option<u8> = None;
+        let kerb = tint(shade(PLAN_GROUND[PLAN_LAWN as usize].2, 0.28), level);
+        let soft = |code: u8| matches!(code, PLAN_FLOWERS | PLAN_SHRUBS | PLAN_MULCH);
+        for (index, &code) in codes.iter().enumerate() {
+            let end = w.min(0i64.max(trunc_i(origin + m * ends[index])));
+            if end > at {
+                self.plan_fill(pb, py, at, end, code, station, span, origin, m, level);
+                // A dark edge where lawn meets paving.
+                if let Some(before) = before {
+                    if at > 0 && (code == PLAN_LAWN) != (before == PLAN_LAWN) && !soft(code) && !soft(before) {
+                        pb.blend_px(if code == PLAN_LAWN { at } else { at - 1 }, py, kerb, contrast(m * 0.35));
+                    }
+                }
+                at = end;
+            }
+            before = Some(code);
+        }
+        if at < w {
+            self.plan_fill(pb, py, at, w, PLAN_LAWN, station, span, origin, m, level);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_fill(&self, pb: &mut PixelBuffer, py: i64, a: i64, b: i64, code: u8, station: f64, span: f64, origin: f64, m: f64, level: i64) {
         let (pattern, size, tone_a, tone_b) = PLAN_GROUND[code as usize];
         let band = trunc_i(station / size) & 1;
         match pattern {
             PlanPattern::Flat => pb.fill_row(py, a, b, tint(tone_a, level)),
             PlanPattern::Asphalt => asphalt(pb, py, a, b, tone_a, station, span, origin, m, level),
             PlanPattern::Slabs => blocks(pb, py, a, b, [tone_a, tone_b, lighten(tone_a, 0.04)], size, station, span, origin, m, level, code as i64),
-            PlanPattern::Z => pb.fill_row(py, a, b, tint(if band != 0 { tone_a } else { tone_b }, level)),
+            PlanPattern::Z => pb.fill_row(py, a, b, tint(mix(tone_a, tone_b, dash(station, span, size, 2.0 * size)), level)),
             PlanPattern::Speck => {
                 pb.fill_row(py, a, b, tint(tone_a, level));
-                if t >= 0.09 {
-                    // Further off the flecks grow longer, so that none falls between two rows of pixels and twinkles.
-                    let long = size * fmax(1.0, span / size).log2().ceil().exp2();
-                    let inv = 1.0 / fmax(2.0, m * size);
-                    let fleck = tint(tone_b, level);
-                    let gold = if code == PLAN_FLOWERS { tint(rgb(244, 214, 92), level) } else { fleck };
-                    let cell = trunc_i(station / long) * 97;
+                let contrast = contrast(size * m.min(span.recip()));
+                if contrast > 0.0 {
+                    let inv = 1.0 / (m * size);
+                    let fleck = tint(mix(tone_a, tone_b, contrast), level);
+                    let gold = if code == PLAN_FLOWERS { tint(mix(tone_a, rgb(244, 214, 92), contrast), level) } else { fleck };
+                    let cell = trunc_i(station / size) * 97;
                     for x in a..b {
                         let k = hash2(cell + ((x as f64 - origin) * inv).floor() as i64, 41 + code as i64);
                         if imod(k, 3) == 0 {
@@ -1772,17 +1764,12 @@ impl<'a> World<'a> {
                 }
             }
             PlanPattern::X | PlanPattern::Check => {
-                if m * size < 2.0 {
-                    let tone = if pattern == PlanPattern::X {
-                        shade_to(tone_a, 0.5, tone_b)
-                    } else if band != 0 {
-                        tone_a
-                    } else {
-                        tone_b
-                    };
-                    pb.fill_row(py, a, b, tint(tone, level));
+                let average = mix(tone_a, tone_b, 0.5);
+                let contrast = contrast(m * size) * if pattern == PlanPattern::Check { contrast(size / span) } else { 1.0 };
+                if contrast == 0.0 {
+                    pb.fill_row(py, a, b, tint(average, level));
                 } else {
-                    let (first, second) = (tint(tone_a, level), tint(tone_b, level));
+                    let [first, second] = [tone_a, tone_b].map(|c| tint(mix(average, c, contrast), level));
                     let inv = 1.0 / (m * size);
                     let band = if pattern == PlanPattern::X { 0 } else { band };
                     for x in a..b {
