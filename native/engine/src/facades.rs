@@ -4,7 +4,7 @@
 //! docs/scenery.md). Heights are metres above the ground floor. Facades are snapped to chunky world-space
 //! cells and courses, simplified with distance, and extend in whole darker courses down to the pavement.
 
-use crate::color::{lighten, rgb, shade, tint, Rgb};
+use crate::color::{lighten, mix, rgb, shade, tint, Rgb};
 use crate::pixels::PixelBuffer;
 use crate::pymath::{hash2, idiv, imod, round_i, trunc_i};
 use crate::scenery::{Front, HallRoof, PlanStyle};
@@ -78,30 +78,23 @@ pub fn height(style: PlanStyle) -> f64 {
     base + ground + (style.storeys - 1).max(0) as f64 * upper + roof(style).0
 }
 
-/// Detail level from vertical scale (pixels per metre) and horizontal footprint (metres of wall per pixel).
-/// 0 = close block detail, 1 = medium clean windows, 2 = far simplified grid, 3 = very far flat massing.
-#[inline]
-pub fn lod(px_per_m: f64, du_px: f64) -> u8 {
-    if px_per_m >= 3.2 && du_px <= 0.55 {
-        0
-    } else if px_per_m >= 1.35 && du_px <= 1.25 {
-        1
-    } else if px_per_m >= 0.50 && du_px <= 3.0 {
-        2
-    } else {
-        3
+/// Detail from the projected size of wall features in both axes. The second
+/// value blends into the next coarser pattern while a feature shrinks past a pixel.
+pub fn lod(px_per_m: f64, du_px: f64) -> (u8, f64) {
+    for (level, (height, width)) in [(3.2, 0.55), (1.35, 1.25), (0.50, 3.0)].into_iter().enumerate() {
+        let scale = (px_per_m / height).min(width / du_px);
+        if scale > 0.65 {
+            return (level as u8, crate::view::smooth((1.35 - scale) / 0.70));
+        }
     }
+    (3, 0.0)
 }
 
-/// Texture cell index along a wall for a given detail level, avoiding aliasing at distance.
 #[inline]
-pub fn cell_for_lod(u: f64, detail: u8, du_px: f64) -> i64 {
+pub fn cell_for_lod(u: f64, detail: u8) -> i64 {
     match detail {
         0 | 1 => imod(trunc_i(u / PITCH), CELLS),
-        2 => {
-            let step = if du_px > 1.5 { 3.6 } else { 1.8 };
-            imod(trunc_i(u / step), 16)
-        }
+        2 => imod(trunc_i(u / 1.8), 16),
         _ => 0,
     }
 }
@@ -125,9 +118,9 @@ fn pane_tone(bay: i64, storey: i64, k: i64) -> Rgb {
     }
 }
 
-/// Calm 2-3 tone world-space block courses, enabled only when each course spans at least ~1.7 pixels.
-fn block_wall(front: Front, body: Rgb, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb {
-    if detail != 0 || px_per_m * COURSE_H < 1.7 {
+/// Block courses belong to the fine pattern, which blends into plain walls with distance.
+fn block_wall(front: Front, body: Rgb, v: i64, y: f64, detail: u8) -> Rgb {
+    if detail != 0 {
         return body;
     }
     let row = (y / COURSE_H).floor() as i64;
@@ -148,17 +141,17 @@ fn block_wall(front: Front, body: Rgb, v: i64, y: f64, px_per_m: f64, detail: u8
 }
 
 /// Footing base colour: the building's own wall material a shade darker, in whole horizontal courses.
-fn footing_raw(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb {
+fn footing_raw(style: PlanStyle, v: i64, y: f64, detail: u8) -> Rgb {
     let base_tone = match style.front {
         Front::Stripes => shade(ORANGE, 0.14),
         _ => shade(style.body, 0.16),
     };
-    if detail <= 1 && px_per_m * COURSE_H >= 1.5 {
+    if detail <= 1 {
         let row = (y / COURSE_H).floor() as i64;
         if row == -1 && y < 0.0 {
             return shade(base_tone, 0.08);
         }
-        if detail == 0 && px_per_m * COURSE_H >= 1.7 {
+        if detail == 0 {
             let bcol = idiv(v + imod(row, 2) * 2, 4);
             return match imod(hash2(bcol * 11 + 5, row * 19 + 1), 5) {
                 0 | 1 => shade(base_tone, 0.09),
@@ -174,20 +167,19 @@ fn footing_raw(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> R
 }
 
 /// Close and medium detail facade colour at cell *v*, height *y* metres above the ground floor.
-fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb {
+fn spot_near(style: PlanStyle, v: i64, y: f64, detail: u8) -> Rgb {
     let (base, ground, upper) = storeys(style.front);
     let (body, accent) = (style.body, style.accent);
     let (bay, slot) = (idiv(v, BAY), imod(v, BAY));
     let storey = if y < base + ground { 0 } else { 1 + ((y - base - ground) / upper) as i64 };
-    let storey_h = if storey == 0 { ground } else { upper };
     let part = if storey == 0 {
         (y - base) / ground
     } else {
         (y - base - ground) / upper - (storey - 1) as f64
     };
     let ry = ((part * ROWS as f64).floor() as i64).clamp(0, ROWS - 1);
-    let show_trim = detail == 0 && (storey_h * px_per_m / ROWS as f64) >= 1.25;
-    let plain = block_wall(style.front, body, v, y, px_per_m, detail);
+    let show_trim = detail == 0;
+    let plain = block_wall(style.front, body, v, y, detail);
     let sill_trim = if is_pale(body) { shade(body, 0.16) } else { TRIM };
 
     let window = |lo: i64, hi: i64, r_lo: i64, r_hi: i64, trim: Rgb| -> Option<Rgb> {
@@ -212,7 +204,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
     match style.front {
         Front::Hall => {
             if y < base {
-                return footing_raw(style, v, y, px_per_m, detail);
+                return footing_raw(style, v, y, detail);
             }
             // Purdue's halls: a band of pale stone round the building above the ground floor.
             if storey == 1 && ry == 0 && style.roof == HallRoof::Tile {
@@ -230,7 +222,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
         // Tall slots of dark glass running the whole height between limestone piers.
         Front::Slits => {
             if y < base {
-                return footing_raw(style, v, y, px_per_m, detail);
+                return footing_raw(style, v, y, detail);
             }
             if storey == 0 {
                 return if (2..=9).contains(&slot) && ry < 6 { GLASS } else { plain };
@@ -256,7 +248,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
                     return if slot == 6 { DARK } else { lighten(DARK, 0.18) };
                 }
                 if ry == 0 {
-                    return footing_raw(style, v, y, px_per_m, detail);
+                    return footing_raw(style, v, y, detail);
                 }
                 return if detail == 0 && (slot == 3 || slot == 4) && ry >= 3 { GLINT } else { pane_tone(bay, 0, slot / 5) };
             }
@@ -294,14 +286,14 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
                     return DARK;
                 }
                 if ry == 0 {
-                    return footing_raw(style, v, y, px_per_m, detail);
+                    return footing_raw(style, v, y, detail);
                 }
                 return pane_tone(bay, 0, slot / 6);
             }
             if ry == 0 {
                 return shade(body, 0.15);
             }
-            let wall = if imod(bay, 4) == 3 { block_wall(style.front, accent, v, y, px_per_m, detail) } else { plain };
+            let wall = if imod(bay, 4) == 3 { block_wall(style.front, accent, v, y, detail) } else { plain };
             if imod(bay, 4) == 1 && (2..=9).contains(&slot) {
                 return if ry <= 2 { shade(TRIM, 0.22) } else if ry <= 6 { shade(GLASS, 0.34) } else { wall };
             }
@@ -309,7 +301,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
         }
         Front::House => {
             if y < base {
-                return footing_raw(style, v, y, px_per_m, detail);
+                return footing_raw(style, v, y, detail);
             }
             if storey == 0 && imod(bay, 3) == 1 && (4..=6).contains(&slot) && ry < 6 {
                 return accent;
@@ -354,7 +346,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
         // Louis Sullivan's bank: dark brick with windows framed in green terracotta.
         Front::Bank => {
             if y < base {
-                return footing_raw(style, v, y, px_per_m, detail);
+                return footing_raw(style, v, y, detail);
             }
             if (2..=9).contains(&slot) && (2..=5).contains(&ry) {
                 let frame = slot == 2 || slot == 9 || ry == 2 || ry == 5;
@@ -405,7 +397,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
         }
         Front::Columns => {
             if y < base {
-                return footing_raw(style, v, y, px_per_m, detail);
+                return footing_raw(style, v, y, detail);
             }
             if ry == 7 {
                 return shade(accent, 0.1);
@@ -452,7 +444,7 @@ fn spot_near(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb
         }
         Front::Church => {
             if y < base {
-                return footing_raw(style, v, y, px_per_m, detail);
+                return footing_raw(style, v, y, detail);
             }
             let in_arch = (4..=7).contains(&slot) && ((2..=5).contains(&ry) || (ry == 6 && (5..=6).contains(&slot)));
             if in_arch {
@@ -489,8 +481,8 @@ fn spot_far(style: PlanStyle, v: i64, y: f64, px_per_m: f64, detail: u8) -> Rgb 
             Front::Shop | Front::Flats | Front::Glass if storey == 0 && ry < 5 => shade(GLASS, 0.16),
             Front::Glass => accent,
             _ => {
-                if storey_h * px_per_m >= 2.5 && ry == 0 {
-                    shade(body, 0.12)
+                if ry == 0 {
+                    mix(body, shade(body, 0.12), crate::view::smooth((storey_h * px_per_m - 1.5) / 2.0))
                 } else {
                     body
                 }
@@ -613,7 +605,7 @@ pub fn pixel(y: f64, px_per_m: f64, first: bool, v: i64, level: i64, style: Plan
     let tall = height(style);
     let tone = if y < tall - rise {
         if detail <= 1 {
-            spot_near(style, v, y, px_per_m, detail)
+            spot_near(style, v, y, detail)
         } else {
             spot_far(style, v, y, px_per_m, detail)
         }
@@ -731,7 +723,7 @@ pub fn draw_slope_ground(
             let fill_raw = if matches!(style.front, Front::Shop | Front::Flats) {
                 pane_tone(bay, 0, slot / 5)
             } else {
-                block_wall(style.front, style.body, v, y_above, px_per_m, detail)
+                block_wall(style.front, style.body, v, y_above, detail)
             };
             pb.put(x, py, face_tone(fill_raw, dim, level));
         }

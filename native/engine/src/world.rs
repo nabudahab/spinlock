@@ -494,42 +494,35 @@ const LOW_HEIGHTS: [f64; 8] = [7.6, 8.4, 6.8, 8.0, 8.8, 7.2, 8.2, 7.4];
 /// Calm 3-tone world-space masonry block for generic storefront rows.
 fn storefront_block(wall: Rgb, v: i64, y_m: f64, px_per_m: f64) -> Rgb {
     const COURSE_H: f64 = 0.45;
-    if px_per_m * COURSE_H < 1.7 || wall.0 as i64 <= wall.2 as i64 + 14 {
+    if wall.0 as i64 <= wall.2 as i64 + 14 {
         return wall;
     }
     let row = (y_m / COURSE_H).floor() as i64;
     let bcol = idiv(v + imod(row, 2) * 2, 4);
-    match imod(hash2(bcol * 13 + 7, row * 17 + 3), 7) {
+    let tone = match imod(hash2(bcol * 13 + 7, row * 17 + 3), 7) {
         0 | 1 => shade(wall, 0.10),
         2 => lighten(wall, 0.05),
         _ => wall,
-    }
+    };
+    mix(wall, tone, contrast(px_per_m * COURSE_H))
 }
 
 /// Darker-course footing tone in the storefront's own wall material.
 fn storefront_footing(wall: Rgb, v: i64, y_below: f64, px_per_m: f64, dim: i64, level: i64) -> Rgb {
     const COURSE_H: f64 = 0.45;
     let base_tone = shade(wall, 0.18);
-    let tone = if px_per_m * COURSE_H >= 1.5 {
-        let row = (y_below / COURSE_H).floor() as i64;
-        if row == -1 {
-            shade(base_tone, 0.08)
-        } else if px_per_m * COURSE_H >= 1.7 {
-            let bcol = idiv(v + imod(row, 2) * 2, 4);
-            match imod(hash2(bcol * 11 + 5, row * 19 + 1), 5) {
-                0 | 1 => shade(base_tone, 0.09),
-                2 => lighten(base_tone, 0.04),
-                _ => base_tone,
-            }
-        } else if imod(row, 2) == 0 {
-            shade(base_tone, 0.07)
-        } else {
-            base_tone
-        }
+    let row = (y_below / COURSE_H).floor() as i64;
+    let tone = if row == -1 {
+        shade(base_tone, 0.08)
     } else {
-        base_tone
+        let bcol = idiv(v + imod(row, 2) * 2, 4);
+        match imod(hash2(bcol * 11 + 5, row * 19 + 1), 5) {
+            0 | 1 => shade(base_tone, 0.09),
+            2 => lighten(base_tone, 0.04),
+            _ => base_tone,
+        }
     };
-    tint(shade(tone, 0.16 * dim as f64), level)
+    tint(shade(mix(base_tone, tone, contrast(px_per_m * COURSE_H)), 0.16 * dim as f64), level)
 }
 
 /// Row of historic storefronts, 24 columns per 7.5 m building: cornice, chunky block-snapped
@@ -566,7 +559,8 @@ fn facade_column(rows: i64, n: f64, lead: f64, v: i64, level: i64, low: bool, pa
     };
     let px_per_m = n / tall;
     let per = n / storeys as f64;
-    let show_trim = per / 8.0 >= 1.25;
+    let trim_strength = contrast(per / 8.0);
+    let detail = smooth((n - 8.0) / 12.0);
     let cornice = fmax(1.0, per * 0.14);
     let (bay, bay_off) = if (3..=6).contains(&slot) {
         (0, slot - 3)
@@ -587,31 +581,21 @@ fn facade_column(rows: i64, n: f64, lead: f64, v: i64, level: i64, low: bool, pa
         // 8 chunky rows per storey, 0 at top -> 7 at bottom.
         let ry = ((part * 8.0).floor() as i64).clamp(0, 7);
         let brick_tone = storefront_block(wall, v, y_m, px_per_m);
-        let tone = if slot == 0 {
-            dim_edge
-        } else if slot == FACADE_CELLS - 1 {
-            if i < cornice { trim } else { shade(wall, 0.14) }
-        } else if i < cornice {
-            trim
-        } else if i < cornice * 2.0 && show_trim {
-            dim_edge
-        } else if n < 14.0 {
-            // Far away: clean flat wall with simple regular windows and awning band.
-            if storey == storeys - 1 {
-                if ry == 2 || ry == 3 { awning } else if ry >= 4 && (2..=21).contains(&slot) { glass } else { wall }
-            } else if bay >= 0 && (2..=5).contains(&ry) {
-                glass
-            } else {
-                wall
-            }
-        } else if storey == storeys - 1 {
+        let distant = if storey == storeys - 1 {
+            if ry == 2 || ry == 3 { awning } else if ry >= 4 && (2..=21).contains(&slot) { glass } else { wall }
+        } else if bay >= 0 && (2..=5).contains(&ry) {
+            glass
+        } else {
+            wall
+        };
+        let close = if storey == storeys - 1 {
             if ry == 0 && (2..=21).contains(&slot) {
                 trim
             } else if ry == 1 && (2..=21).contains(&slot) {
                 if slot == 2 || slot == 21 {
                     trim
-                } else if show_trim && (4..=19).contains(&slot) && imod(idiv(slot, 2) + building, 2) == 0 {
-                    sign_ink
+                } else if (4..=19).contains(&slot) && imod(idiv(slot, 2) + building, 2) == 0 {
+                    mix(sign_bg, sign_ink, trim_strength)
                 } else {
                     sign_bg
                 }
@@ -650,25 +634,36 @@ fn facade_column(rows: i64, n: f64, lead: f64, v: i64, level: i64, low: bool, pa
                 brick_tone
             }
         } else if bay >= 0 {
-            if show_trim && (ry == 1 || ry == 6) {
-                trim
+            if ry == 1 || ry == 6 {
+                mix(brick_tone, trim, trim_strength)
             } else if (2..=5).contains(&ry) {
-                if show_trim && bay_off == 0 && per >= 24.0 {
-                    frame
-                } else if imod(hash2(building * 5 + bay, storey + 3), 9) == 0 {
+                let pane = if imod(hash2(building * 5 + bay, storey + 3), 9) == 0 {
                     glass_warm
                 } else if bay_off == 1 && ry <= 3 {
                     glass_hi
                 } else {
                     glass
-                }
+                };
+                if bay_off == 0 { mix(pane, frame, smooth((per - 16.0) / 16.0)) } else { pane }
             } else {
                 brick_tone
             }
         } else {
             brick_tone
         };
-        column.push(tint(shade(tone, face_shade), level));
+        let tone = mix(distant, close, detail);
+        let surface = if slot == 0 {
+            dim_edge
+        } else if slot == FACADE_CELLS - 1 {
+            if i < cornice { trim } else { shade(wall, 0.14) }
+        } else if i < cornice {
+            trim
+        } else if i < cornice * 2.0 {
+            mix(tone, dim_edge, trim_strength)
+        } else {
+            tone
+        };
+        column.push(tint(shade(surface, face_shade), level));
     }
     column
 }
@@ -2419,40 +2414,9 @@ impl<'a> World<'a> {
                 let inv = 1.0 / px_per_m.max(1e-4);
                 let py_lo = (base + 1).max(0);
                 let py_hi = clip.min(ground + 1);
-                if py_lo < py_hi {
-                    let base_tone = shade(wall_col, 0.18);
-                    let face_shade = 0.16 * dim as f64;
-                    let course_px = px_per_m * 0.45;
-                    let col_mid = tint(shade(base_tone, face_shade), level);
-                    if course_px < 1.5 {
-                        for py in py_lo..py_hi {
-                            pb.put(x, py, col_mid);
-                        }
-                    } else {
-                        let col_dk = tint(shade(shade(base_tone, 0.09), face_shade), level);
-                        let col_lt = tint(shade(lighten(base_tone, 0.04), face_shade), level);
-                        let col_cap = tint(shade(shade(base_tone, 0.08), face_shade), level);
-                        let inv_course = 1.0 / course_px;
-                        let fine = course_px >= 1.7;
-                        for py in py_lo..py_hi {
-                            let row = -((((py - base) as f64 - 0.5) * inv_course).floor() as i64) - 1;
-                            let tone = if row == -1 {
-                                col_cap
-                            } else if fine {
-                                let bcol = idiv(v + imod(row, 2) * 2, 4);
-                                match imod(hash2(bcol * 11 + 5, row * 19 + 1), 5) {
-                                    0 | 1 => col_dk,
-                                    2 => col_lt,
-                                    _ => col_mid,
-                                }
-                            } else if imod(row, 2) == 0 {
-                                col_dk
-                            } else {
-                                col_mid
-                            };
-                            pb.put(x, py, tone);
-                        }
-                    }
+                for py in py_lo..py_hi {
+                    let below = (base as f64 - py as f64 + 0.5) * inv;
+                    pb.put(x, py, storefront_footing(wall_col, v, below, px_per_m, dim, level));
                 }
                 let footing_m = (ground - base) as f64 * inv;
                 if footing_m > 0.25 && n >= 14 {
@@ -2723,13 +2687,20 @@ impl<'a> World<'a> {
             let base = round_i(base_f);
             let top = round_i(base_f - tall * px_per_m);
             let u = uf + (un - uf) * g;
-            let detail = facades::lod(px_per_m, du_px);
-            let cell = facades::cell_for_lod(u, detail, du_px);
+            let (detail, blend) = facades::lod(px_per_m, du_px);
+            let cell = facades::cell_for_lod(u, detail);
+            let coarse = facades::cell_for_lod(u, detail + 1);
             let level = haze_level(t);
             let scale = px_per_m + 1.0 / tall; // the row the wall stands on is its own
             for y in top.max(0)..clip.min(base + 1) {
                 let up = ((base_f - y as f64 + 0.5) / scale).clamp(0.0, tall);
-                pb.put(x, y, facades::pixel(up, scale, y == top, cell, level, style, dim, detail));
+                let tone = facades::pixel(up, scale, y == top, cell, level, style, dim, detail);
+                let color = if blend > 0.0 {
+                    mix(tone, facades::pixel(up, scale, y == top, coarse, level, style, dim, detail + 1), blend)
+                } else {
+                    tone
+                };
+                pb.put(x, y, color);
             }
             if base < ground {
                 facades::draw_slope_ground(pb, x, base, ground, clip, px_per_m, cell, level, style, dim, detail);
