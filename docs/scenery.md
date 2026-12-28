@@ -82,8 +82,9 @@ are `c` concrete walk, `a` asphalt, `g` grass, `p` tan pavers, `k` brick pavers,
 path, `d` asphalt bike lane, `m` mulch, `f` flower bed, `w` water, `x` under a building, `h`
 shrubs, `y` yellow line, `j` joint in the paving, `e` the floor of a fountain, `r` road and `u` kerb. There are four
 copies of the ground, each coarser and wider than the last. A row of pixels near the rider covers a
-few centimetres of ground and reads the finest copy; a row near the horizon covers tens of metres
-and reads the coarsest, where every cell holds whatever covers most of its ground. In every
+few centimetres of ground and reads the finest copy. A row near the horizon covers tens of metres
+and reads the coarsest, where every cell holds whatever covers most of its ground. The renderer blends
+neighbouring copies as the ground covered by a row grows through 1, 4 and 16 metres. In every
 copy but the finest, joints and painted lines count as the surface they lie on, a cell takes what most
 of the cells around it hold, and a run one cell or one row long joins its neighbour; in the two
 coarsest, kerbs count as the walk beside them and flower beds as lawn, so the distance reads as a few calm blocks. An edge that two rows in turn both have slides
@@ -92,17 +93,17 @@ ride at a slant near the rider is one straight line), and the finest copy's edge
 the ride, never squeezing a run below half its width, so a kerb that crosses the plan at a slant
 keeps straight sides and stays unbroken.
 
-Asphalt and paving are drawn in square blocks that keep their places on the ground, most in the
-surface's own tone and some a shade darker or paler: 1.2 m for asphalt (on every course), 1.5 m for
-concrete walks and bike paths. Where a block would be narrower than a few pixels, or a row of pixels
-covers more than half a block of ride, the surface is one flat tone, so nothing flickers as the rider
-moves. The flecks of a flower bed, of mulch or of shrubs keep their places too, and grow longer with distance so
-that none falls between two rows of pixels.
+Asphalt and paving use square blocks anchored to the ground. A block measures 1.2 m across on asphalt
+and 1.5 m on concrete walks and bike paths. As a block shrinks to a fraction of a pixel in either direction,
+its colour blends into the surface. Flecks in flower beds, mulch and shrubs stay in place and fade the same
+way. A dash on the road contributes the fraction of each row that it covers.
 
-Each kind of tree, and each hedge, fence, railing, field of corn and edge of a wood, is one fixed picture in
-square cells (`native/engine/src/texture.rs`). Up close, each leaf cell has a sharp edge. Farther away, a pixel
-averages the cells that project into it, keeping the pattern steady as the tree grows. Rails and posts stay at
-least a pixel thick. Posts less than three pixels apart are left out.
+Each tree, hedge, fence, railing, field of corn and edge of a wood has a fixed picture in square cells
+(`native/engine/src/texture.rs`). Each pixel averages the colours and transparency of the cells it
+overlaps, weighted by area. This leaves the interiors of large blocks sharp and lets an edge slide
+across a pixel. Thin rails and posts get extra contrast. A tree keeps the same sunlit side as the rider
+passes it. Trees fade in over the last 12% of the sight line and continue past the rider towards the
+camera, giving overhanging branches time to leave the frame.
 
 The renderer follows the road and its scenery for 720 m, including the start of the next lap. The grade and
 bends determine how much road is visible. Haze grows with distance from the rider, leaving nearby trees and
@@ -123,10 +124,9 @@ footbridge, a `railing` a black fence and a `mosaic` State Street's railing with
 floor across its width (a long building on a steep slope steps at a few deliberate terraces, each showing its side wall above the one below).
 Hills are drawn steeper than life, so on a steep street a building leans with the slope just enough to show no more than 1.6 m of footing; below
 the ground floor, its own wall material runs down in darker whole courses to the pavement while
-doors meet the pavement directly. Facades snap to chunky world-space cells and courses up close,
-simplify with distance to flat tones and regular windows, take each row from its true height so that windows never
-step back and forth, and shade each face by orientation so
-corners separate cleanly. Each column of a wall is cut off where the ground at its own distance hides it,
+doors meet the pavement directly. Facades blend from individual blocks and courses to
+simpler window patterns as their projected width and height shrink. Each row samples the wall at
+its true height. Each face has its own shade based on its orientation, keeping corners distinct. Each column of a wall is cut off where the ground at its own distance hides it,
 so the foot of a wall follows the pavement in one line. The two ends of a piece are given in order with the outside of the wall on
 the right, so the renderer can leave out the pieces that face away from the rider.
 

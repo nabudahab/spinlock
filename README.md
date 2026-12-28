@@ -129,7 +129,7 @@ Choose a course in the menu or pass its key to `--route`. Distances and climbing
 
 For a random countryside circuit, choose **Random route** (`random`). On its setup screen, select **Seed** or just type a number to ride a certain route, or **New route** for another random one; on the command line, use `--seed`. It is no real place, so its map position circles 0°N 0°E, in the open sea.
 
-Scenery includes a deeper forest backdrop behind foreground trees (`WOODS_BACKSET = 14 m`), higher-detail close-up tree stamps, 24-column historic storefronts with gap clipping and end walls in Downtown Attica, and the OpenStreetMap/NAIP-derived ground plan of the whole Late for Class lap (`data/plans.csv.gz`). [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
+Scenery includes a deeper forest backdrop behind foreground trees (`WOODS_BACKSET = 14 m`), trees whose leaves and trunks move smoothly across pixel boundaries, 24-column historic storefronts with gap clipping and end walls in Downtown Attica, and the OpenStreetMap/NAIP-derived ground plan of the whole Late for Class lap (`data/plans.csv.gz`). [Terrain data](docs/terrain.md) · [Roadside scenery and its sources](docs/scenery.md)
 
 ## Workouts
 
