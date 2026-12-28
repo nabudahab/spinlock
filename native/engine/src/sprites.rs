@@ -307,12 +307,24 @@ fn crown_picture(kind: TreeKind, variant: i64, sun_left: bool) -> Texture {
 }
 
 thread_local! {
+    static TRUNKS: [Texture; 2] = [false, true].map(|sun_left| {
+        let mut bark = [BARK, BARK_SHADE, shade(BARK_SHADE, 0.25)];
+        if !sun_left {
+            bark.reverse();
+        }
+        Texture::new(&bark.map(|tone| vec![Some(tone)]))
+    });
     static TREES: RefCell<HashMap<(TreeKind, i64, bool), Rc<Texture>>> = RefCell::new(HashMap::new());
 }
 
 /// A tree standing at (*x*, *base*), at *m* pixels to the metre.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind, seed: i64, haze: f64, sun_left: bool) {
+    draw_tree_faded(pb, x, base, m, kind, seed, haze, sun_left, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_tree_faded(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind, seed: i64, haze: f64, sun_left: bool, opacity: f64) {
     let tall = match kind {
         TreeKind::Oak => 10.5 + imod(seed, 5) as f64,
         TreeKind::Maple => 7.5 + imod(seed, 4) as f64,
@@ -325,36 +337,20 @@ pub fn draw_tree(pb: &mut PixelBuffer, x: f64, base: f64, m: f64, kind: TreeKind
     let picture = TREES.with(|cache| cache.borrow_mut().entry(key).or_insert_with(|| Rc::new(crown_picture(key.0, key.1, key.2))).clone());
     if kind != TreeKind::Bush {
         // The shadow fades in as the tree comes near.
-        let dark = 0.38 * ((h - 8.0) / 6.0).clamp(0.0, 1.0);
+        let dark = opacity * 0.38 * ((h - 8.0) / 6.0).clamp(0.0, 1.0);
         let away = if sun_left { h * 0.14 } else { -h * 0.14 };
         pb.fill_ellipse(x + away, base + 0.6, h * 0.30, fmax(1.0, h * 0.045), tint(rgb(26, 58, 34), round_i(haze)), dark);
     }
-    // Each edge is drawn where it truly falls. Snapping the tree to whole pixels first would set its edges back and
-    // forth as it grows.
-    let foot = round_i(base) + 1;
     let (tall, trunk) = trunk(kind);
     let cell = h / tall;
-    if trunk > 0.0 && h >= 2.0 {
-        let thick = round_i(h * if kind == TreeKind::Pine { 0.04 } else { 0.06 }).max(1);
-        let left = round_i(x + 0.5 - thick as f64 / 2.0);
-        for n in 0..thick {
-            let from_sun = if sun_left { n } else { thick - 1 - n };
-            let tone = if thick == 1 {
-                BARK_SHADE
-            } else if from_sun * 3 < thick {
-                BARK
-            } else if from_sun * 3 < thick * 2 || thick == 2 {
-                BARK_SHADE
-            } else {
-                shade(BARK_SHADE, 0.25)
-            };
-            let tone = tint(tone, round_i(haze));
-            for y in (foot - round_i(trunk * cell).max(1)).max(0)..foot {
-                pb.set_px(left + n, y, tone);
-            }
-        }
+    if trunk > 0.0 {
+        let thick = (h * if kind == TreeKind::Pine { 0.04 } else { 0.06 }).max(1.0);
+        let height = trunk * cell;
+        TRUNKS.with(|bark| {
+            bark[sun_left as usize].draw(pb, x + 0.5 - thick / 2.0, base + 1.0 - height, (thick / 3.0, height), haze, opacity);
+        });
     }
-    picture.draw(pb, x + 0.5 - picture.w as f64 / 2.0 * cell, base + 1.0 - h, cell, haze);
+    picture.draw(pb, x + 0.5 - picture.w as f64 / 2.0 * cell, base + 1.0 - h, (cell, cell), haze, opacity);
 }
 
 // --- painters -------------------------------------------------------------------------------
