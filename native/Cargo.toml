@@ -10,5 +10,12 @@ debug = false
 strip = true
 panic = "abort"
 
+# Optimize the frame loop for speed while keeping dependencies small.
+[profile.release.package.spinlock-engine]
+opt-level = 3
+
+[profile.release.package.spinlock]
+opt-level = 3
+
 [profile.dev]
 opt-level = 1

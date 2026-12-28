@@ -345,6 +345,14 @@ mod gui_impl {
                     let (first, copies) = rows.split_at_mut(dw);
                     if pitch == 1 && dw <= row_len {
                         first.copy_from_slice(&source[..dw]);
+                    } else if pitch == 2 && dw <= row_len * 2 {
+                        // The common 2× ride view writes two display pixels per sample.
+                        for (pair, &pixel) in first.chunks_exact_mut(2).zip(source) {
+                            pair.copy_from_slice(&[pixel, pixel]);
+                        }
+                        if dw % 2 != 0 {
+                            first[dw - 1] = source[dw / 2];
+                        }
                     } else {
                         for (x, block) in first.chunks_mut(pitch).enumerate() {
                             block.fill(source[x.min(row_len - 1)]);
