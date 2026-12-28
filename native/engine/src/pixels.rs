@@ -64,6 +64,30 @@ impl PixelBuffer {
         }
     }
 
+    /// Paint a horizontal interval, including the fraction of each edge pixel it covers.
+    pub fn stroke(&mut self, y: i64, left: f64, right: f64, color: Rgb, alpha: f64) {
+        let left = left.max(0.0);
+        let right = right.min(self.w as f64);
+        if right <= left || alpha <= 0.0 {
+            return;
+        }
+        let first = left.ceil() as i64;
+        let end = right.floor() as i64;
+        if left < first as f64 {
+            self.blend_px(first - 1, y, color, alpha * (right.min(first as f64) - left));
+        }
+        if alpha >= 1.0 {
+            self.fill_row(y, first, end, color);
+        } else {
+            for x in first..end {
+                self.blend_px(x, y, color, alpha);
+            }
+        }
+        if end >= first && right > end as f64 {
+            self.blend_px(end, y, color, alpha * (right - end as f64));
+        }
+    }
+
     pub fn fill_ellipse(&mut self, cx: f64, cy: f64, rx: f64, ry: f64, v: Rgb, alpha: f64) {
         if rx <= 0.0 || ry <= 0.0 {
             return;

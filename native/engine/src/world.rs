@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 
-use crate::color::{colour, lighten, p, rgb, shade, shade_to, tint, Rgb};
+use crate::color::{colour, lighten, mix, p, rgb, shade, shade_to, tint, Rgb};
 use crate::facades;
 use crate::pixels::PixelBuffer;
 use crate::pymath::*;
@@ -20,7 +20,7 @@ use crate::scenery::{
 use crate::sprites::{draw_tree_faded, paint, Brush, Painter, TreeKind, CAR_TONES};
 use crate::terrain::Route;
 use crate::texture::Texture;
-use crate::view::{heading, tree_opacity, RoadView, FAR, NEAR, TREE_BACK};
+use crate::view::{heading, smooth, tree_opacity, RoadView, FAR, NEAR, TREE_BACK};
 
 pub const SLABS: [f64; 31] = [
     -8.0, 0.0, 1.6, 3.4, 5.4, 7.6, 10.0, 13.0, 16.5, 20.5, 25.0, 30.0, 36.0, 43.0, 51.0, 60.0, 70.0, 82.0, 96.0, 112.0, 130.0,
@@ -146,19 +146,28 @@ const WHITE_PAINT: Rgb = rgb(232, 232, 224);
 
 /// Metres to a side of the blocks that asphalt and paving are laid out in.
 const ASPHALT_BLOCK: f64 = 1.2;
-/// Fewest pixels across, and most metres of ride a row may cover as a share of a block, at which the
-/// blocks are drawn; further off the ground is one flat tone, so that no block flickers as the rider moves.
-const BLOCK_PIXELS: f64 = 4.0;
-const BLOCK_SPAN: f64 = 0.5;
+/// Contrast of a repeating detail as it shrinks through the size of a screen pixel.
+pub(crate) fn contrast(pixels: f64) -> f64 {
+    smooth((pixels - 0.35) / 1.5)
+}
+
+/// Fraction of a row covered by paint on a repeating dashed line.
+pub(crate) fn dash(station: f64, span: f64, paint: f64, period: f64) -> f64 {
+    let painted = |s: f64| (s / period).floor() * paint + s.rem_euclid(period).min(paint);
+    let half = span.max(0.001) * 0.5;
+    ((painted(station + half) - painted(station - half)) / (2.0 * half)).clamp(0.0, 1.0)
+}
 
 /// A row of ground laid in square blocks of *size* metres that keep their places on the ground: most in
 /// *tone*, some in *second* and a few in *third*.
 #[allow(clippy::too_many_arguments)]
 fn blocks(pb: &mut PixelBuffer, py: i64, a: i64, b: i64, tones: [Rgb; 3], size: f64, station: f64, span: f64, origin: f64, m: f64, level: i64, seed: i64) {
-    if m * size < BLOCK_PIXELS || span > size * BLOCK_SPAN {
+    let contrast = contrast(size * m.min(span.recip()));
+    if contrast == 0.0 {
         pb.fill_row(py, a, b, tint(tones[0], level));
         return;
     }
+    let tones = tones.map(|tone| tint(mix(tones[0], tone, contrast), level));
     let along = (station / size).floor() as i64;
     let width = m * size;
     let mut x = a;
@@ -166,7 +175,7 @@ fn blocks(pb: &mut PixelBuffer, py: i64, a: i64, b: i64, tones: [Rgb; 3], size: 
         let cell = ((x as f64 + 0.5 - origin) / width).floor() as i64;
         let end = b.min((origin + (cell + 1) as f64 * width - 0.5).ceil() as i64).max(x + 1);
         let k = imod(hash2(along * 8191 + seed, cell), 10);
-        pb.fill_row(py, x, end, tint(tones[if k < 6 { 0 } else if k < 9 { 1 } else { 2 }], level));
+        pb.fill_row(py, x, end, tones[if k < 6 { 0 } else if k < 9 { 1 } else { 2 }]);
         x = end;
     }
 }
@@ -892,7 +901,9 @@ impl Geometry {
 
     /// How far the road has turned, in radians, *ahead* metres before the rider.
     pub fn turn(&self, ahead: f64) -> f64 {
-        self.road[(((ahead + NEAR) / LOOK) as usize).min(self.road.len() - 1)].0
+        let at = ((ahead + NEAR) / LOOK).clamp(0.0, (self.road.len() - 1) as f64);
+        let i = (at as usize).min(self.road.len() - 2);
+        self.road[i].0 + (self.road[i + 1].0 - self.road[i].0) * (at - i as f64)
     }
 
     /// Screen x of the middle of the road at depth *t*. The far end keeps pace with the horizon.
@@ -1368,6 +1379,7 @@ impl<'a> World<'a> {
         for (index, &(py, t, ahead)) in rows.iter().enumerate() {
             let beyond = if index > 0 { rows[index - 1].2 } else { ahead + 40.0 };
             let z = self.d + ahead;
+            let span = beyond - ahead;
             let section = self.section(ahead);
             let level = haze_level(t);
             let m = spread * t;
@@ -1428,20 +1440,18 @@ impl<'a> World<'a> {
                                 } else {
                                     Cover::Meadow
                                 };
-                                self.cover(pb, py, fa, fb, far_cover, z, mid, m, level, t);
+                                self.cover(pb, py, fa, fb, far_cover, z, mid, m, level, span);
                             }
                             if lb > la {
-                                self.cover(pb, py, la, lb, spec.cover, z, mid, m, level, t);
-                                if t > 0.08 && 0 <= outer_x && outer_x < w {
-                                    pb.put(outer_x, py, tint(shade(ground_style(spec.cover).2, 0.25), level));
-                                }
+                                self.cover(pb, py, la, lb, spec.cover, z, mid, m, level, span);
+                                pb.blend_px(outer_x, py, tint(shade(ground_style(spec.cover).2, 0.25), level), contrast(m * 0.4));
                             }
                         } else {
                             // Soften full-width horizontal cover changes with an organic staggered edge.
                             let mut alt_cover: Option<(Cover, f64, i64)> = None;
                             for &(s0, s1, _) in &self.sections {
                                 if ahead >= s0 && ahead < s1 {
-                                    if ahead - s0 < 5.0 && s0 > 0.5 {
+                                    if ahead - s0 < 5.0 {
                                         let prev = self.section(s0 - 0.1).side(k == 1).cover;
                                         if prev != spec.cover && !matches!(spec.cover, Cover::Water) && !matches!(prev, Cover::Water) {
                                             alt_cover = Some((prev, ahead - s0, trunc_i(self.d + s0)));
@@ -1451,7 +1461,7 @@ impl<'a> World<'a> {
                                 }
                             }
                             if let Some((prev_cover, dist_past, seed_b)) = alt_cover {
-                                self.cover(pb, py, a, b, spec.cover, z, mid, m, level, t);
+                                self.cover(pb, py, a, b, spec.cover, z, mid, m, level, span);
                                 let inv = if m > 0.0 { 1.0 / (m * 4.0) } else { 0.0 };
                                 let (_, _, pa, pb_tone) = ground_style(prev_cover);
                                 let prev_fill = tint(shade_to(pa, 0.5, pb_tone), level);
@@ -1463,11 +1473,11 @@ impl<'a> World<'a> {
                                     }
                                 }
                             } else {
-                                self.cover(pb, py, a, b, spec.cover, z, mid, m, level, t);
+                                self.cover(pb, py, a, b, spec.cover, z, mid, m, level, span);
                             }
                         }
-                        if t > 0.1 && 0 <= cover_x && cover_x < w && !matches!(spec.cover, Cover::Shops | Cover::Lot | Cover::Water) {
-                            pb.put(cover_x, py, tint(shade(ground_style(spec.cover).2, 0.28), level));
+                        if !matches!(spec.cover, Cover::Shops | Cover::Lot | Cover::Water) {
+                            pb.blend_px(cover_x, py, tint(shade(ground_style(spec.cover).2, 0.28), level), contrast(m * 0.4));
                         }
                     }
                     let (a, b) = (spans[1].0.max(0), w.min(spans[1].1));
@@ -1476,8 +1486,9 @@ impl<'a> World<'a> {
                             pb.fill_row(py, a, b, tint(WALK, level));
                         } else {
                             pb.fill_row(py, a, b, tint(VERGE[0], level));
-                            if t > 0.12 && m > 0.0 {
-                                let fleck = tint(VERGE[1], level);
+                            let contrast = contrast(1.2 * m.min(span.recip()));
+                            if contrast > 0.0 {
+                                let fleck = tint(mix(VERGE[0], VERGE[1], contrast), level);
                                 let depth = trunc_i(z / 1.2);
                                 for x in a..b {
                                     let cell = trunc_i((x as f64 - mid) / fmax(1.0, m * 1.4));
@@ -1513,26 +1524,22 @@ impl<'a> World<'a> {
                     } else {
                         asphalt(pb, py, a, b, surface, z, beyond - ahead, mid, m, level);
                     }
-                    if t > 0.07 && !section.bridge && section.road != Road::Path {
-                        // worn wheel tracks and a crumbling edge
+                    if !section.bridge && section.road != Road::Path {
                         let track = tint(shade(surface, 0.10), level);
-                        let worn = 1i64.max(trunc_i(wide * 0.15));
-                        let lanes = if style.centre != Centre::None { [-0.5, 0.5] } else { [-0.4, 0.4] };
-                        for lane in lanes {
-                            let x = trunc_i(mid + lane * wide - worn as f64 / 2.0);
-                            if a <= x && x + worn <= b {
-                                pb.fill_row(py, x, x + worn, track);
-                            }
+                        let worn = wide * 0.15;
+                        let lane = if style.centre != Centre::None { 0.5 } else { 0.4 };
+                        for x in [mid - lane * wide, mid + lane * wide] {
+                            pb.stroke(py, x - worn / 2.0, x + worn / 2.0, track, contrast(worn));
                         }
                         if !style.edges {
                             let crumb = tint(shade_to(surface, 0.22, rgb(92, 98, 76)), level);
-                            pb.put(a, py, crumb);
-                            pb.put(b - 1, py, crumb);
+                            pb.blend_px(a, py, crumb, contrast(worn));
+                            pb.blend_px(b - 1, py, crumb, contrast(worn));
                         }
                     }
-                    if section.canopy == Canopy::Tunnel && t > 0.12 {
-                        // sun through the leaves
-                        let patch = tint(shade_to(surface, 0.30, rgb(150, 150, 130)), level);
+                    let dapple = contrast(2.6 / span).min(contrast(m * 0.8));
+                    if section.canopy == Canopy::Tunnel && dapple > 0.0 {
+                        let patch = tint(shade_to(surface, 0.30 * dapple, rgb(150, 150, 130)), level);
                         let cell = trunc_i(z / 2.6);
                         let pw = 1i64.max(trunc_i(m * 0.8));
                         for n in 0..3 {
@@ -1546,34 +1553,38 @@ impl<'a> World<'a> {
                             }
                         }
                     }
-                    let line = 1i64.max(trunc_i(m * 0.25));
-                    if style.edges && wide >= 4.0 {
+                    let line = 0.25 * m;
+                    if style.edges {
                         let white = tint(rgb(234, 234, 226), level);
-                        for x in 0i64.max(left + line)..w.min(left + 2 * line) {
-                            pb.put(x, py, white);
-                        }
-                        for x in 0i64.max(right - 2 * line)..w.min(right - line) {
-                            pb.put(x, py, white);
+                        let inset = wide - 1.5 * line;
+                        let half = line.max(0.8) * 0.5;
+                        for x in [mid - inset, mid + inset] {
+                            pb.stroke(py, x - half, x + half, white, contrast(wide * 0.5));
                         }
                     }
-                    if style.centre == Centre::Double || (style.centre == Centre::Dash && imod(trunc_i(z / 4.5), 2) == 0) {
-                        let yellow = tint(YELLOW_PAINT, level);
-                        let start = trunc_i(mid - line as f64 / 2.0);
-                        // Up close a double line is two lines.
-                        let split = style.centre == Centre::Double && line >= 2;
-                        let (from, to) = if split { (start - 1, start + line + 1) } else { (start, start + line) };
-                        for x in 0i64.max(from)..w.min(to) {
-                            if !split || x < start + (line - 1) / 2 || x > start + line / 2 {
-                                pb.put(x, py, yellow);
+                    let yellow = tint(YELLOW_PAINT, level);
+                    match style.centre {
+                        Centre::Double => {
+                            let half = line.max(1.0) * 0.5;
+                            let gap = (line - 1.0).max(0.0) * 0.25;
+                            // Both stripes can share a pixel. Add their areas before blending.
+                            let outer = half + gap;
+                            for x in (mid - outer).floor() as i64..(mid + outer).ceil() as i64 {
+                                let left = x as f64 - mid;
+                                let overlap = |r: f64| ((left + 1.0).min(r) - left.max(-r)).max(0.0);
+                                pb.blend_px(x, py, yellow, overlap(outer) - overlap(gap));
                             }
                         }
+                        Centre::Dash => {
+                            let half = line.max(0.9) * 0.5;
+                            pb.stroke(py, mid - half, mid + half, yellow, dash(z, span, 4.5, 9.0));
+                        }
+                        Centre::None => {}
                     }
-                    if style.apron == Apron::Walk && t > 0.08 {
+                    if style.apron == Apron::Walk {
                         let kerb = tint(rgb(206, 202, 190), level);
                         for x in [left - 1, right] {
-                            if 0 <= x && x < w {
-                                pb.put(x, py, kerb);
-                            }
+                            pb.blend_px(x, py, kerb, contrast(m * 0.4));
                         }
                     }
                 }
@@ -1784,12 +1795,15 @@ impl<'a> World<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cover(&self, pb: &mut PixelBuffer, y: i64, a: i64, b: i64, cover: Cover, z: f64, mid: f64, m: f64, level: i64, t: f64) {
+    fn cover(&self, pb: &mut PixelBuffer, y: i64, a: i64, b: i64, cover: Cover, z: f64, mid: f64, m: f64, level: i64, span: f64) {
         let (pattern, stripe, tone_a, tone_b) = ground_style(cover);
+        let density = m.min(span.recip());
         match pattern {
             Pattern::Rows => {
-                if m * stripe >= 2.0 {
-                    let (first, second) = (tint(tone_a, level), tint(tone_b, level));
+                let contrast = contrast(m * stripe);
+                if contrast > 0.0 {
+                    let average = mix(tone_a, tone_b, 0.5);
+                    let [first, second] = [tone_a, tone_b].map(|c| tint(mix(average, c, contrast), level));
                     let inv = 1.0 / (m * stripe);
                     for x in a..b {
                         pb.put(x, y, if trunc_i((x as f64 - mid) * inv) & 1 != 0 { first } else { second });
@@ -1800,29 +1814,33 @@ impl<'a> World<'a> {
             }
             Pattern::Bands => {
                 if cover == Cover::Woods {
-                    let base = tint(tone_a, level);
-                    let mid_g = tint(tone_b, level);
-                    let lit_g = tint(rgb(48, 92, 50), level);
-                    let shade_g = tint(rgb(20, 48, 28), level);
-                    pb.fill_row(y, a, b, base);
-                    // A far hillside shows whole crowns, not leaves.
-                    let clump = if t < 0.12 { 14.0 } else { 3.5 };
-                    let depth = trunc_i(z / clump);
-                    let inv = 1.0 / fmax(4.0, m * clump);
-                    for x in a..b {
-                        let cell = trunc_i((x as f64 - mid) * inv);
-                        let k = hash2(depth * 71 + cell, 43);
-                        match imod(k, 5) {
-                            0 if t >= 0.12 => pb.put(x, y, lit_g),
-                            0 | 1 | 2 => pb.put(x, y, mid_g),
-                            3 => pb.put(x, y, shade_g),
-                            _ => {}
+                    // Keep both patches of forest floor fixed to the road as their detail fades.
+                    let [base, leaf, lit, dark] = [tone_a, tone_b, rgb(48, 92, 50), rgb(20, 48, 28)].map(|c| tint(c, level));
+                    let fine = contrast(3.5 * density);
+                    let coarse = contrast(14.0 * density);
+                    let pattern = |size: f64, light| {
+                        let depth = trunc_i(z / size);
+                        let inv = 1.0 / (m * size);
+                        move |x: i64| {
+                            let cell = trunc_i((x as f64 - mid) * inv);
+                            match imod(hash2(depth * 71 + cell, 43), 5) {
+                                0 => light,
+                                1 | 2 => leaf,
+                                3 => dark,
+                                _ => base,
+                            }
                         }
+                    };
+                    let (crowns, leaves) = (pattern(14.0, leaf), pattern(3.5, lit));
+                    for x in a..b {
+                        let far = if fine < 1.0 { mix(base, crowns(x), coarse) } else { base };
+                        pb.put(x, y, if fine > 0.0 { mix(far, leaves(x), fine) } else { far });
                     }
                 } else if matches!(cover, Cover::Lot | Cover::Industrial) {
                     pb.fill_row(y, a, b, tint(tone_a, level));
-                    if t > 0.1 && m > 0.0 {
-                        let patch = tint(tone_b, level);
+                    let contrast = contrast(2.2 * density);
+                    if contrast > 0.0 {
+                        let patch = tint(mix(tone_a, tone_b, contrast), level);
                         let depth = trunc_i(z / 2.2);
                         let inv = 1.0 / fmax(1.0, m * 2.4);
                         for x in a..b {
@@ -1833,40 +1851,43 @@ impl<'a> World<'a> {
                         }
                     }
                 } else {
-                    pb.fill_row(y, a, b, tint(if trunc_i(z / stripe) & 1 != 0 { tone_a } else { tone_b }, level));
-                    if cover == Cover::Water && t > 0.1 {
+                    let band = mix(tone_a, tone_b, dash(z, span, stripe, stripe * 2.0));
+                    pb.fill_row(y, a, b, tint(band, level));
+                    let contrast = contrast(0.6 * density);
+                    if cover == Cover::Water && contrast > 0.0 {
                         for side in [-1, 1] {
                             let seed = hash2(trunc_i(z * 1.7), side);
                             let x = trunc_i(mid + side as f64 * m * (4 + imod(seed >> 3, 50)) as f64);
                             if imod(seed, 2) == 0 && a <= x && x < b {
-                                pb.fill_row(y, x, b.min(x + 3), tint(rgb(176, 208, 224), level));
+                                pb.fill_row(y, x, b.min(x + 3), tint(mix(band, rgb(176, 208, 224), contrast), level));
                             }
                         }
                     }
                 }
             }
             Pattern::Tufts => {
-                let base = if trunc_i(z / stripe) & 1 != 0 { tone_a } else { shade_to(tone_a, 0.07, tone_b) };
+                let base = mix(tone_a, tone_b, 0.07 * dash(z, span, stripe, stripe * 2.0));
                 pb.fill_row(y, a, b, tint(base, level));
-                if t < 0.1 || m <= 0.0 {
+                let contrast = contrast(0.8 * density);
+                if contrast == 0.0 {
                     return;
                 }
                 // Tufts sit at fixed spots on the ground, so they slide towards the rider.
                 let depth = trunc_i(z / 0.8);
                 let tuft = tint(shade_to(tone_a, 0.6, tone_b), level);
-                let wide = if m > 2.2 { 2 } else { 1 };
+                let wide = (m * 0.6).clamp(1.0, 2.0);
                 for cell in trunc_i((a as f64 - mid) / m / 5.0)..trunc_i((b as f64 - mid) / m / 5.0) + 1 {
                     let k = hash2(depth * 131 + cell, 7);
                     if imod(k, 3) != 0 {
                         continue;
                     }
-                    let x = trunc_i(mid + (cell as f64 + imod(k >> 4, 16) as f64 / 16.0) * 5.0 * m);
-                    if a <= x && x + wide <= b {
+                    let x = mid + (cell as f64 + imod(k >> 4, 16) as f64 / 16.0) * 5.0 * m;
+                    if x >= a as f64 && x + wide <= b as f64 {
                         let mut tone = tuft;
                         if cover == Cover::Meadow && imod(k, 5) == 0 {
                             tone = tint(if k & 64 != 0 { rgb(238, 220, 118) } else { rgb(236, 240, 244) }, level);
                         }
-                        pb.fill_row(y, x, x + wide, tone);
+                        pb.stroke(y, x, x + wide, tone, contrast);
                     }
                 }
             }
@@ -2995,5 +3016,30 @@ impl<'a> World<'a> {
         brush.floors = mark.floors;
         brush.spin = self.elapsed + mark.distance as f64;
         paint(painter, &mut brush, hash2(mark.distance, mark.setback), mark.side);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pavement_fades_with_its_projected_size() {
+        let tones = [rgb(40, 40, 40), rgb(100, 100, 100), rgb(200, 200, 200)];
+        let row = |span| {
+            let mut frame = PixelBuffer::new(240, 1);
+            blocks(&mut frame, 0, 0, 240, tones, 1.2, 20.0, span, 0.0, 10.0, 0, 7);
+            frame.px[..240].iter().map(|c| c.0).max().unwrap()
+        };
+        assert!(row(0.6) > row(1.2));
+        assert!(row(1.2) > row(2.4));
+        assert!(row(2.4) > row(4.0));
+    }
+
+    #[test]
+    fn road_paint_covers_fractional_and_multiple_dashes() {
+        assert_eq!(dash(4.5, 0.5, 4.5, 9.0), 0.5);
+        assert_eq!(dash(0.0, 1.0, 4.5, 9.0), 0.5);
+        assert_eq!(dash(22.0, 36.0, 4.5, 9.0), 0.5);
     }
 }

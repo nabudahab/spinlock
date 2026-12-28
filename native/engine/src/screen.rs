@@ -11,7 +11,7 @@ use crate::sprites::{draw_tree_faded, TreeKind};
 use crate::terrain::{Position, Route};
 use crate::view::{tree_opacity, RoadView, NEAR, TREE_BACK};
 use crate::workout::{StepView, Workout};
-use crate::world::{haze, road_width, Geometry, Scene, World};
+use crate::world::{dash, contrast, haze, road_width, Geometry, Scene, World};
 
 pub const SKY_ZENITH: Rgb = rgb(16, 46, 118);
 pub const SKY_HORIZON: Rgb = rgb(168, 212, 238);
@@ -554,59 +554,58 @@ pub(crate) fn render_scene(
                 }
             }
         }
-        let sharp_turn = geo.turn(60.0).abs() > 0.2;
+        let turn = crate::view::smooth((geo.turn(60.0).abs() - 0.12) / 0.16);
+        let mut beyond = road_view.far;
         for (py, t, z_ahead) in road_view.rows() {
+            let span = (beyond - z_ahead).max(0.001);
+            beyond = z_ahead;
             let z = d + z_ahead;
             let mid = geo.middle(t);
             let wide = geo.half(t);
-            let band = imod(trunc_i(z / 7.5), 2);
-            let stripe = imod(trunc_i(z / 4.0), 2);
+            let stripe = dash(z, span, 4.0, 8.0);
             let fog = haze(t) / 8.0;
-            let grass_base = if band == 0 { rgb(68, 152, 72) } else { rgb(54, 134, 60) };
+            let grass_base = mix(rgb(54, 134, 60), rgb(68, 152, 72), dash(z, span, 7.5, 15.0));
             let grass = mix(grass_base, rgb(140, 182, 146), fog);
-            let road_base = if stripe == 0 { rgb(44, 48, 58) } else { rgb(50, 54, 66) };
+            let road_base = mix(rgb(50, 54, 66), rgb(44, 48, 58), stripe);
             let road = mix(road_base, rgb(124, 134, 154), fog);
-            let wheel_track = mix(rgb(38, 42, 52), rgb(124, 134, 154), fog);
+            let wheel_track = mix(road, mix(rgb(38, 42, 52), rgb(124, 134, 154), fog), contrast(wide * 0.16));
             let edge_line = mix(rgb(238, 242, 248), rgb(156, 168, 184), fog);
-            let curb_a = if sharp_turn { rgb(206, 56, 52) } else { rgb(112, 110, 102) };
-            let curb_b = if sharp_turn { rgb(242, 240, 234) } else { rgb(126, 122, 112) };
-            let curb = mix(if stripe == 0 { curb_a } else { curb_b }, rgb(138, 154, 148), fog);
+            let curb_a = mix(rgb(112, 110, 102), rgb(206, 56, 52), turn);
+            let curb_b = mix(rgb(126, 122, 112), rgb(242, 240, 234), turn);
+            let curb = mix(mix(curb_b, curb_a, stripe), rgb(138, 154, 148), fog);
             let center_dash = mix(GOLD, rgb(186, 182, 162), fog);
             let edge_w = 0.8 + t * 0.8;
             let curb_w = 0.8 + t * 1.4;
             let dash_w = 0.45 + t * 0.75;
+            let flower = contrast(0.35 / span);
+            let tuft = contrast(0.7 / span);
             let (gz, gz_prev) = (trunc_i(z * 1.4), trunc_i((z - 0.35) * 1.4));
             let inv_t = 0.75 / fmax(0.12, t);
             for px in 0..w {
-                let dist_c = (px as f64 - mid).abs();
-                let col = if dist_c < wide - edge_w {
-                    if dist_c < dash_w && stripe == 0 {
-                        center_dash
-                    } else if (dist_c - wide * 0.44).abs() < wide * 0.14 && t > 0.18 {
-                        wheel_track
-                    } else {
-                        road
-                    }
-                } else if dist_c < wide + 0.35 {
-                    edge_line
-                } else if dist_c < wide + curb_w && t > 0.10 {
-                    curb
-                } else {
+                let dist_c = (px as f64 + 0.5 - mid).abs();
+                let col = if dist_c < wide {
+                    if (dist_c - wide * 0.44).abs() < wide * 0.14 { wheel_track } else { road }
+                } else if tuft > 0.0 {
                     let hval = hash2(trunc_i((px as f64 - mid) * inv_t), gz);
-                    if imod(hval, 131) == 0 && t > 0.26 && gz_prev != gz {
-                        if hval & 1 != 0 {
-                            rgb(250, 236, 142)
-                        } else {
-                            rgb(240, 246, 255)
-                        }
-                    } else if imod(hval, 19) == 0 && t > 0.16 {
-                        mix(grass, rgb(96, 182, 92), 0.32)
+                    if imod(hval, 131) == 0 && gz_prev != gz {
+                        mix(grass, if hval & 1 != 0 { rgb(250, 236, 142) } else { rgb(240, 246, 255) }, flower)
+                    } else if imod(hval, 19) == 0 {
+                        mix(grass, rgb(96, 182, 92), 0.32 * tuft)
                     } else {
                         grass
                     }
+                } else {
+                    grass
                 };
                 pb.put(px, py, col);
             }
+            let left = mid - wide;
+            let right = mid + wide;
+            pb.stroke(py, left - curb_w, left, curb, contrast(wide * 0.1));
+            pb.stroke(py, right, right + curb_w, curb, contrast(wide * 0.1));
+            pb.stroke(py, left - 0.35, left + edge_w, edge_line, 1.0);
+            pb.stroke(py, right - edge_w, right + 0.35, edge_line, 1.0);
+            pb.stroke(py, mid - dash_w, mid + dash_w, center_dash, stripe);
         }
     }
 
