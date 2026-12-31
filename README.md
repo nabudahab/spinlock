@@ -1,6 +1,6 @@
 # <img src="assets/icon.png" width="64" height="64" alt="" /> Spinlock
 
-*a busy-waiting implementation for human beings*
+*a busy-wait implementation for human beings*
 
 Ride six Indiana courses or a seeded random circuit as a standalone native Rust binary (`spinlock`), with your choice of a **pixel-art graphical window** or a **2×-resolution true-color terminal view** (`▀`). Forked from [kalishert25/simple-power](https://github.com/kalishert25/simple-power). Indiana courses follow local fields, woods, towns, river crossings, and the Purdue campus ground plan in pixel art, complete with virtual pacers, lap banners and workout interval arches. The GUI fills its window with the pixel world and keeps live power, heart rate and cadence on a thin elevation line along the bottom edge; the terminal view adds glassmorphic HUD cards, an ERG compliance gauge, a sub-pixel route minimap, and 8×-resolution gradient elevation and interval charts.
 
